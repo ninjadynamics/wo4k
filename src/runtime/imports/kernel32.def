@@ -6,6 +6,7 @@ GetModuleFileNameW@12
 GetModuleHandleW@4
 SetCurrentDirectoryW@4
 GetFileAttributesW@4
+GetFileAttributesExW@12
 GetPrivateProfileIntW@16
 WritePrivateProfileStringW@16
 GetEnvironmentVariableW@12

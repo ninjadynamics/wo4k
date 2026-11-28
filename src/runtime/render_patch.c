@@ -93,7 +93,12 @@ static void update_projection(void) {
 }
 
 static BOOL equal(const BYTE *a,const BYTE *b,UINT n) {while(n--)if(*a++!=*b++)return FALSE;return TRUE;}
-static void copy(BYTE *a,const BYTE *b,UINT n) {while(n--)*a++=*b++;}
+static __attribute__((noinline)) void copy(BYTE *a,const BYTE *b,UINT n) {
+    if(a<=b || a>=b+n) {
+        while(n>=4){*(DWORD *)a=*(const DWORD *)b;a+=4;b+=4;n-=4;}
+    }
+    while(n--)*a++=*b++;
+}
 static void jump(BYTE *at,const void *to) {at[0]=0xe9;*(LONG *)(at+1)=(LONG)((const BYTE *)to-at-5);}
 static void *hook(UINT rva,const BYTE *expected,UINT n,const void *replacement) {
     BYTE *entry=game+rva,*trampoline;DWORD protection,ignored;
@@ -114,6 +119,7 @@ static void *hook(UINT rva,const BYTE *expected,UINT n,const void *replacement) 
 #include "menu_patch.c"
 #include "scene_lighting.c"
 #include "shadow_patch.c"
+#include "rt_lighting.c"
 #include "backdrop_patch.c"
 #include "rotation_patch.c"
 #include "exhaust_patch.c"

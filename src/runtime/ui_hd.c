@@ -7,6 +7,8 @@ enum {UI_HD_PAGE_COUNT=256};
 enum {UI_HD_STATE_COUNT=13};
 static UiHdPage ui_hd_pages[UI_HD_PAGE_COUNT];
 static UiHdPage ui_hd_opaque_pages[UI_HD_PAGE_COUNT];
+static UiHdPage ui_hd_shade_pages[UI_HD_PAGE_COUNT]; /* Purkinje desaturated shade (0.66x sat) */
+static UiHdPage ui_hd_sun_pages[UI_HD_PAGE_COUNT];   /* Hunt vibrant direct sun (1.22x sat) */
 static UiHdPage ui_hd_logo;
 #define UI_HD_LOGO_TAG 0x574f4c47u
 static UiNativeLoadFn old_ui_native_load;
@@ -30,9 +32,16 @@ static const GUID ui_hd_device2_iid={0x93281501,0x8cf8,0x11d0,{0x89,0xab,0x00,0x
 static BYTE ui_hd_instructions[1024*1024];
 static BYTE ui_hd_deferred[1024*1024];
 typedef struct UiHdDeferred {DWORD handle;UINT states[UI_HD_STATE_COUNT],count;} UiHdDeferred;
+static int ui_hd_last_slot;
+static int ui_hd_slot(DWORD handle) {
+    if(!handle)return -1;
+    if(ui_hd_last_slot>=0 && ui_hd_last_slot<UI_HD_PAGE_COUNT && ui_hd_pages[ui_hd_last_slot].handle==handle)
+        return ui_hd_last_slot;
+    for(UINT i=0;i<UI_HD_PAGE_COUNT;++i)if(ui_hd_pages[i].handle==handle){ui_hd_last_slot=(int)i;return (int)i;}
+    return -1;
+}
 static BOOL ui_hd_handle(DWORD handle) {
-    if(handle)for(UINT i=0;i<UI_HD_PAGE_COUNT;++i)if(handle==ui_hd_pages[i].handle)return TRUE;
-    return FALSE;
+    return ui_hd_slot(handle)>=0;
 }
 static BOOL ui_hd_frame_white(const BYTE *pixels,UINT width,UINT x,UINT y){
     const BYTE *p=pixels+(y*width+x)*4;
@@ -159,7 +168,20 @@ static BYTE *ui_hd_join_logo(const BYTE *atlas,UINT size,UINT *width,UINT *heigh
     }
     return joined;
 }
-static BOOL ui_hd_load(const char *filename,UINT index,UINT pages,BOOL cycled,BOOL advert,UiHdPage *page,UiHdPage *opaque) {
+static void ui_hd_scale_saturation(const BYTE *src,BYTE *dst,UINT count,float sat) {
+    for(UINT i=0;i<count;++i) {
+        const BYTE *s=src+i*4;BYTE *d=dst+i*4;
+        float r=(float)s[2],g=(float)s[1],b=(float)s[0]; /* D3D 32-bit BGRA */
+        float y=0.299f*r+0.587f*g+0.114f*b;
+        float nr=y+sat*(r-y),ng=y+sat*(g-y),nb=y+sat*(b-y);
+        d[2]=(BYTE)(nr<0?0:(nr>255?255:nr+0.5f));
+        d[1]=(BYTE)(ng<0?0:(ng>255?255:ng+0.5f));
+        d[0]=(BYTE)(nb<0?0:(nb>255?255:nb+0.5f));
+        d[3]=s[3];
+    }
+}
+static BOOL ui_hd_load(const char *filename,UINT index,UINT pages,BOOL cycled,BOOL advert,
+                       UiHdPage *page,UiHdPage *opaque,UiHdPage *shade,UiHdPage *sun) {
     BOOL logo=index==0 && startup_name(filename,"xllogo.tga");
     if(logo)ui_hd_release(&ui_hd_logo);
     UINT width=0;BYTE *pixels=hd_asset_pixels(filename,index,pages,&width);
@@ -170,9 +192,20 @@ static BOOL ui_hd_load(const char *filename,UINT index,UINT pages,BOOL cycled,BO
     BOOL ok=ui_hd_upload(pixels,width,width,page);
     if(ok && hd_world_name(filename)){
         page->world=TRUE;
+        /* Upload zero-haze Purkinje shade (0.66x) and Hunt sun (1.22x) sibling pages (keep original alpha). */
+        if(width<=1024) {
+            BYTE *variant=VirtualAlloc(0,width*width*4,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
+            if(variant) {
+                ui_hd_scale_saturation(pixels,variant,width*width,0.66f);
+                if(ui_hd_upload(variant,width,width,shade))shade->world=TRUE;
+                ui_hd_scale_saturation(pixels,variant,width*width,1.22f);
+                if(ui_hd_upload(variant,width,width,sun))sun->world=TRUE;
+                VirtualFree(variant,0,MEM_RELEASE);
+            }
+        }
         for(UINT i=0;i<width*width;++i)pixels[i*4+3]=255;
         ok=ui_hd_upload(pixels,width,width,opaque);opaque->world=TRUE;
-        if(!ok){ui_hd_release(page);ui_hd_release(opaque);}
+        if(!ok){ui_hd_release(page);ui_hd_release(opaque);ui_hd_release(shade);ui_hd_release(sun);}
     }
     if(ok && startup_name(filename,"hud2.tga"))page->hud_coverage=hud_coverage_create(pixels,width);
     if(ok && logo){
@@ -195,21 +228,31 @@ static void __cdecl ui_native_load(int unused,const char *filename,SHORT first,S
     UINT loaded=0;int cycled=palette_cycle_claim(filename,(UINT)first,(UINT)count);
     int advert=board_advert_claim(filename,(UINT)first,(UINT)count);
     for(UINT i=0;i<(UINT)count;++i){
-        UiHdPage fresh={0},opaque={0};
-        if(ui_hd_load(filename,i,(UINT)count,(int)i==cycled,(int)i==advert,&fresh,&opaque)){
+        UiHdPage fresh={0},opaque={0},shade={0},sun={0};
+        if(ui_hd_load(filename,i,(UINT)count,(int)i==cycled,(int)i==advert,&fresh,&opaque,&shade,&sun)){
             ++loaded;wo_render_event("ui_hd_loaded_slot",(UINT)first+i);wo_render_event("ui_hd_loaded_width",fresh.width);
         }
         ui_hd_commit_page((UINT)first+i,&fresh);
         ui_hd_release(ui_hd_opaque_pages+(UINT)first+i);ui_hd_opaque_pages[(UINT)first+i]=opaque;
+        ui_hd_release(ui_hd_shade_pages+(UINT)first+i);ui_hd_shade_pages[(UINT)first+i]=shade;
+        ui_hd_release(ui_hd_sun_pages+(UINT)first+i);ui_hd_sun_pages[(UINT)first+i]=sun;
     }
     IDirect3DDevice *device=*(IDirect3DDevice **)(game+0xc8d10);
     if(loaded && device)ui_hd_capture_states(device);
     UINT total=0;for(UINT i=0;i<UI_HD_PAGE_COUNT;++i)if(ui_hd_pages[i].handle)++total;
     if(loaded)wo_render_event("ui_hd_active_pages",total);
 }
-static int ui_hd_slot(DWORD handle) {
-    if(handle)for(UINT i=0;i<UI_HD_PAGE_COUNT;++i)if(ui_hd_pages[i].handle==handle)return (int)i;
-    return -1;
+static UINT ui_hd_world_sat_tier(const BYTE *triangle,const TLVertex *vertices,UINT count) {
+    if(!rt_dyn_sat_active || !vertices)return 0;
+    int score=0;
+    for(UINT k=0;k<3;++k) {
+        UINT idx=((const WORD *)triangle)[k];
+        if(idx>=count)return 0;
+        DWORD tag=*(const DWORD *)((const BYTE *)(vertices+idx)+12);
+        if(tag==RT_BAKED_SUN_TAG)++score;
+        else if(tag==RT_BAKED_SHADE_TAG)--score;
+    }
+    return score>=2?2:(score<=-2?1:0);
 }
 static BOOL ui_hd_logo_triangle(const BYTE *triangle,const TLVertex *vertices,UINT count) {
     if(!ui_hd_logo.handle || !vertices)return FALSE;
@@ -296,7 +339,7 @@ static BOOL ui_hd_flush(BYTE *out,UINT *written,UINT capacity,UINT *effective,co
     }
     return TRUE;
 }
-static UINT ui_hd_rewrite(const BYTE *input,UINT length,BYTE *out,UINT capacity,const TLVertex *vertices,UINT vertex_count) {
+static __attribute__((noinline)) UINT ui_hd_rewrite(const BYTE *input,UINT length,BYTE *out,UINT capacity,const TLVertex *vertices,UINT vertex_count) {
     UINT original[UI_HD_STATE_COUNT]={0,2,2,2,1,1,0,0,1,1,0,8,1},effective[UI_HD_STATE_COUNT];
     original[6]=ui_hd_original_key;original[7]=ui_hd_original_test;
     original[10]=ui_hd_original_ref;original[11]=ui_hd_original_func;
@@ -348,9 +391,68 @@ static UINT ui_hd_rewrite(const BYTE *input,UINT length,BYTE *out,UINT capacity,
                 wanted[6]=0;
                 if(original[6]){wanted[7]=1;wanted[10]=127;wanted[11]=5;}
                 if(!ui_hd_emit(out,&written,capacity,effective,wanted))return 0;
-                if(texture!=handle && !ui_hd_texture(out,&written,capacity,texture))return 0;
-                if(bytes>capacity-written)return 0;copy(out+written,input+offset,bytes);written+=bytes;
-                if(texture!=handle && !ui_hd_texture(out,&written,capacity,handle))return 0;
+                BOOL dyn_sat=rt_dyn_sat_active && original[6] && vertices &&
+                    ui_hd_shade_pages[slot].handle && ui_hd_sun_pages[slot].handle;
+                if(dyn_sat && !original[0] && count<=8192) {
+                    /* Group opaque world triangles into at most 3 contiguous tier batches
+                     * (mid / shade / sun) so texture binds drop from hundreds to <=2 per bucket. */
+                    static BYTE ui_hd_tri_tiers[8192];
+                    UINT tc[3]={0,0,0};
+                    const BYTE *src_tris=input+offset+4;
+                    for(UINT j=0;j<count;++j) {
+                        UINT tier=ui_hd_world_sat_tier(src_tris+j*8,vertices,vertex_count);
+                        ui_hd_tri_tiers[j]=(BYTE)tier;
+                        ++tc[tier];
+                    }
+                    DWORD th[3]={handle,ui_hd_shade_pages[slot].handle,ui_hd_sun_pages[slot].handle};
+                    if(tc[0]==count) {
+                        if(bytes>capacity-written)return 0;
+                        copy(out+written,input+offset,bytes);written+=bytes;
+                    } else if(tc[1]==count || tc[2]==count) {
+                        DWORD tex_h=tc[1]==count?th[1]:th[2];
+                        if(!ui_hd_texture(out,&written,capacity,tex_h))return 0;
+                        if(bytes>capacity-written)return 0;
+                        copy(out+written,input+offset,bytes);written+=bytes;
+                        if(!ui_hd_texture(out,&written,capacity,handle))return 0;
+                    } else {
+                        DWORD current=handle;
+                        BYTE *tier_dst[3]={0,0,0};
+                        for(UINT t=0;t<3;++t) {
+                            if(!tc[t])continue;
+                            if(current!=th[t] && !ui_hd_texture(out,&written,capacity,th[t]))return 0;
+                            current=th[t];
+                            UINT run=4+tc[t]*8;if(run>capacity-written)return 0;
+                            BYTE *p=out+written;p[0]=3;p[1]=8;*(WORD *)(p+2)=(WORD)tc[t];
+                            tier_dst[t]=p+4;written+=run;
+                        }
+                        for(UINT j=0;j<count;++j) {
+                            UINT t=ui_hd_tri_tiers[j];
+                            const DWORD *sp=(const DWORD *)(src_tris+j*8);
+                            DWORD *dp=(DWORD *)tier_dst[t];
+                            dp[0]=sp[0];dp[1]=sp[1];
+                            tier_dst[t]+=8;
+                        }
+                        if(current!=handle && !ui_hd_texture(out,&written,capacity,handle))return 0;
+                    }
+                } else if(dyn_sat) {
+                    DWORD current=handle;
+                    for(UINT first=0;first<count;) {
+                        UINT tier=ui_hd_world_sat_tier(input+offset+4+first*8,vertices,vertex_count);
+                        UINT last=first+1;
+                        while(last<count && ui_hd_world_sat_tier(input+offset+4+last*8,vertices,vertex_count)==tier)++last;
+                        DWORD tex_h=tier==1?ui_hd_shade_pages[slot].handle:(tier==2?ui_hd_sun_pages[slot].handle:handle);
+                        if(current!=tex_h && !ui_hd_texture(out,&written,capacity,tex_h))return 0;
+                        current=tex_h;
+                        UINT run=4+(last-first)*8;if(run>capacity-written)return 0;
+                        BYTE *p=out+written;p[0]=3;p[1]=8;*(WORD *)(p+2)=(WORD)(last-first);
+                        copy(p+4,input+offset+4+first*8,run-4);written+=run;first=last;
+                    }
+                    if(current!=handle && !ui_hd_texture(out,&written,capacity,handle))return 0;
+                } else {
+                    if(texture!=handle && !ui_hd_texture(out,&written,capacity,texture))return 0;
+                    if(bytes>capacity-written)return 0;copy(out+written,input+offset,bytes);written+=bytes;
+                    if(texture!=handle && !ui_hd_texture(out,&written,capacity,handle))return 0;
+                }
                 offset+=bytes;touched=TRUE;continue;
             }
             wanted[0]=1;wanted[1]=2;wanted[2]=6;wanted[3]=4;wanted[4]=original[4];

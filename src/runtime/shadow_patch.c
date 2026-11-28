@@ -275,6 +275,7 @@ static void __cdecl finish_transform(void) {
             scene_lighting_finish();
             clear_effect_tags(buffer,count,FALSE);
             hd_world_finish();
+            rt_clear_baked_tags(buffer,count);
         }
     }
     old_finish_transform();

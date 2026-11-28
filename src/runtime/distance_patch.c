@@ -39,6 +39,8 @@ static void restore_refs(const OperandRef *refs,UINT n) {
 }
 
 static void draw_complete_track(BYTE *camera) {
+    scene_light_prepare_frame();
+    rt_begin_track_frame();
     BYTE *track=*(BYTE **)(game+0x65f794);
     typedef BYTE *(__cdecl *DrawFn)(BYTE *,BYTE *,SHORT);
     DrawFn draw=(DrawFn)(game+0x1d2a0);
@@ -55,11 +57,15 @@ static void draw_complete_track(BYTE *camera) {
         int before=*(int *)(game+0x53f19c);
         draw(sections+i*156,skeleton,1);
         int after=*(int *)(game+0x53f19c);
+        UINT face_start=*(WORD *)(sections+i*156+0x8e);
         UINT faces=*(WORD *)(sections+i*156+0x90);
         if(before>=0 && after==before+1 && after<=DISTANCE_QUEUE_CAPACITY) {
             UINT vertices=*(UINT *)(render_entries+before*96+0x4c);
             track_vertices_last+=vertices;
-            if(vertices==faces*4) {++track_sections_last;track_faces_last+=faces;}
+            if(vertices==faces*4) {
+                ++track_sections_last;track_faces_last+=faces;
+                rt_subdivide_track_entry(render_entries+before*96,face_start,faces);
+            }
             else ++track_incomplete_last;
         } else ++track_incomplete_last;
         ++distance_sections;
