@@ -64,7 +64,10 @@ static void startup_path(WCHAR *path,const WCHAR *name) {
 }
 static IDirectDrawSurface *startup_read_png(UINT index) {
     WCHAR path[MAX_PATH];startup_path(path,index?L"notice.png":L"title.png");
-    UINT png_width=0,png_height=0;BYTE *pixels=read_art_png(path,&png_width,&png_height);
+    UINT png_width=0,png_height=0;
+    /* The title picture is far wider than most screens, which show its middle. */
+    double aspect=!index && startup_display_width && startup_display_height?(double)startup_display_width/startup_display_height:0;
+    BYTE *pixels=read_art_png_middle(path,&png_width,&png_height,aspect);
     if(!pixels)return 0;
     LONG width=(LONG)png_width,height=-(LONG)png_height;BOOL valid=TRUE;
     IDirectDrawSurface *surface=0;
@@ -73,11 +76,18 @@ static IDirectDrawSurface *startup_read_png(UINT index) {
         DDSURFACEDESC desc={0};desc.dwSize=sizeof(desc);
         desc.dwFlags=DDSD_CAPS|DDSD_WIDTH|DDSD_HEIGHT|DDSD_PIXELFORMAT;
         desc.dwWidth=(DWORD)width;desc.dwHeight=(DWORD)(-height);
-        desc.ddsCaps.dwCaps=DDSCAPS_OFFSCREENPLAIN|DDSCAPS_VIDEOMEMORY;
+        desc.ddsCaps.dwCaps=(index?DDSCAPS_OFFSCREENPLAIN:DDSCAPS_TEXTURE)|DDSCAPS_VIDEOMEMORY;
         desc.ddpfPixelFormat.dwSize=sizeof(desc.ddpfPixelFormat);desc.ddpfPixelFormat.dwFlags=DDPF_RGB;
         desc.ddpfPixelFormat.dwRGBBitCount=32;desc.ddpfPixelFormat.dwRBitMask=0x00ff0000;
         desc.ddpfPixelFormat.dwGBitMask=0x0000ff00;desc.ddpfPixelFormat.dwBBitMask=0x000000ff;
+        /* A texture is drawn from as it is. From a plain surface DDrawCompat first
+         * copies the shown part to one, and in a nearly full address space that
+         * failed (0x8876017c): the title stayed black. */
         HRESULT hr=dd->lpVtbl->CreateSurface(dd,&desc,&surface,0);
+        if(hr<0 && !index) {
+            desc.ddsCaps.dwCaps=DDSCAPS_OFFSCREENPLAIN|DDSCAPS_VIDEOMEMORY;
+            hr=dd->lpVtbl->CreateSurface(dd,&desc,&surface,0);
+        }
         if(hr<0) {
             desc.ddsCaps.dwCaps=DDSCAPS_OFFSCREENPLAIN|DDSCAPS_SYSTEMMEMORY;
             hr=dd->lpVtbl->CreateSurface(dd,&desc,&surface,0);

@@ -75,6 +75,11 @@ typedef struct RtScnObjRef {
     float baked_m[16];
 } RtScnObjRef;
 
+/* Where a BVH triangle came from, for what it looks like (ship_metal.c): a track
+ * face, or a scenery triangle whose light is filled in after the bake. */
+typedef struct RtTriSource { UINT face; float light[3]; WORD object, a, b, c; BYTE slot; } RtTriSource;
+static RtTriSource *rt_tri_source;
+
 /* Persistent VirtualAlloc pools (allocated once on first race, reused cleanly). */
 static RtTri *rt_tris;
 static int *rt_tri_idx;
@@ -122,6 +127,7 @@ typedef struct RtDynSmooth {
     BOOL valid;
 } RtDynSmooth;
 static RtDynSmooth rt_dyn_smooth[RT_DYN_SMOOTH_SLOTS];
+static float (*ship_face_tint)[3]; /* ship_metal.c: each track face's colour, linear; negative until drawn once */
 static SHORT rt_scn_hash[RT_SCN_HASH_SIZE]; /* O(1) object ptr -> rt_scn_objs index (-1 = not scenery) */
 
 static RtLocalLight rt_lights[RT_MAX_LIGHTS];
@@ -257,6 +263,8 @@ static BOOL rt_ensure_pools(void) {
     rt_tri_rad_a   = (float *)rt_valloc(RT_MAX_TRIS * 3 * sizeof(float));
     rt_tri_rad_b   = (float *)rt_valloc(RT_MAX_TRIS * 3 * sizeof(float));
     rt_tri_emit    = (float *)rt_valloc(RT_MAX_TRIS * 3 * sizeof(float));
+    rt_tri_source  = (RtTriSource *)rt_valloc(RT_MAX_TRIS * sizeof(RtTriSource));
+    ship_face_tint = (float (*)[3])rt_valloc(SCENE_TRACK_MAX_FACES * 3 * sizeof(float));
     rt_tr_verts    = (RtVec3 *)rt_valloc(16384 * sizeof(RtVec3));
     rt_road_ctrs   = (RtVec3 *)rt_valloc(SCENE_TRACK_MAX_FACES * sizeof(RtVec3));
     rt_track_colors= (DWORD *)rt_valloc(SCENE_TRACK_MAX_FACES * RT_GRID_VERTS * sizeof(DWORD));
@@ -272,7 +280,7 @@ static BOOL rt_ensure_pools(void) {
     rt_ship_verts  = (LitVertex *)rt_valloc(RT_SHIP_FRAME_VERTS * sizeof(LitVertex));
     rt_ship_norm_pool = (RtVec3 *)rt_valloc(RT_SHIP_NORM_MODELS * RT_SHIP_NORM_MAXV * sizeof(RtVec3));
     rt_pools_ready = rt_tris && rt_tri_idx && rt_nodes && rt_tri_rad_a && rt_tri_rad_b &&
-                     rt_tri_emit && rt_tr_verts && rt_road_ctrs && rt_track_colors &&
+                     rt_tri_emit && rt_tri_source && ship_face_tint && rt_tr_verts && rt_road_ctrs && rt_track_colors &&
                      rt_track_tags && rt_track_level && rt_scn_orig_rgb && rt_scn_world && rt_scn_norms &&
                      rt_scn_emissive && rt_frame_verts && rt_frame_tris && rt_frame_lists &&
                      rt_ship_verts && rt_ship_norm_pool;
@@ -280,12 +288,14 @@ static BOOL rt_ensure_pools(void) {
 }
 
 /* --- BVH build & traversal --- */
+static RtTriSource rt_push_source;
 static void rt_push_tri(RtVec3 a, RtVec3 b, RtVec3 c, float albedo, BYTE is_track) {
     if (rt_tri_count >= RT_MAX_TRIS) return;
     RtVec3 e1 = rv3_sub(b, a), e2 = rv3_sub(c, a);
     RtVec3 cr = rv3_cross(e1, e2);
     float l = light_sqrt(rv3_dot(cr, cr));
     if (l < 1.0f) return;
+    rt_tri_source[rt_tri_count] = rt_push_source;
     RtTri *t = rt_tris + rt_tri_count++;
     t->v0 = a; t->e1 = e1; t->e2 = e2;
     t->n = rv3_mul(cr, 1.0f / l);
@@ -968,6 +978,18 @@ static void rt_restore_scenery(void) {
     }
 }
 
+/* The level's memory is about to be reused: no restoring, nothing to look up. */
+static void ship_scenery_colours(void);
+static void ship_probes_reset(void);
+static void rt_forget_level(void) {
+    rt_baked_valid = FALSE;
+    rt_baked_track_ptr = 0;
+    rt_baked_scn_head = 0;
+    rt_baked_face_count = 0;
+    rt_scn_obj_count = 0;
+    rt_scn_vert_total = 0;
+}
+
 /* Collect live TRACK + SCENE.PRM geometry, build BVH, and run 4-bounce GI bake. */
 static void rt_prepare_track(UINT slot) {
     if (!game) return;
@@ -1057,6 +1079,7 @@ static void rt_prepare_track(UINT slot) {
         UINT v0 = *(const WORD *)(fp + 0), v1 = *(const WORD *)(fp + 2);
         UINT v2 = *(const WORD *)(fp + 4), v3 = *(const WORD *)(fp + 6);
         if (v0 >= (UINT)vcnt || v1 >= (UINT)vcnt || v2 >= (UINT)vcnt || v3 >= (UINT)vcnt) continue;
+        rt_push_source.face = i;
         rt_push_tri(rt_tr_verts[v0], rt_tr_verts[v1], rt_tr_verts[v2], 0.58f, 1);
         rt_push_tri(rt_tr_verts[v0], rt_tr_verts[v2], rt_tr_verts[v3], 0.58f, 1);
         RtVec3 fc = rv3_mul(rv3_add(rv3_add(rt_tr_verts[v0], rt_tr_verts[v1]),
@@ -1131,6 +1154,9 @@ static void rt_prepare_track(UINT slot) {
                     float area2 = light_sqrt(rv3_dot(cr, cr));
                     if (area2 < 1.0f) continue;
 
+                    rt_push_source.face = 0xffffffffu;
+                    rt_push_source.object = (WORD)oi; rt_push_source.slot = (BYTE)s;
+                    rt_push_source.a = (WORD)ia; rt_push_source.b = (WORD)ib; rt_push_source.c = (WORD)ic;
                     if (!non_caster) rt_push_tri(p0, p1, p2, 0.52f, 0);
 
                     /* Orient face normal toward nearest road center + sky so cave/cliff walls never invert */
@@ -1200,6 +1226,7 @@ static void rt_prepare_track(UINT slot) {
     }
     rt_run_pass(2, (UINT)fcnt);
     rt_run_pass(3, rt_scn_obj_count);
+    ship_scenery_colours();
 
     /* Keep base TRACK.TRF face RGBs synced to center sample (for any non-subdivided fallback) */
     for (UINT f = 0; f < (UINT)fcnt; ++f) {
@@ -1218,6 +1245,7 @@ static void rt_prepare_track(UINT slot) {
     rt_baked_gen = scene_yaml_gen;
     rt_ship_norm_count = 0;
     for (UINT s = 0; s < RT_DYN_SMOOTH_SLOTS; ++s) rt_dyn_smooth[s].valid = FALSE;
+    ship_probes_reset();
     scene_track_applied_slot = slot;
     scene_track_applied_gen = scene_yaml_gen;
 
@@ -1227,6 +1255,7 @@ static void rt_prepare_track(UINT slot) {
     wo_render_event("render_rt_bounces", bounces + 1);
 }
 
+static void ship_track_tints(const BYTE *entry, UINT face_start, UINT face_count);
 /* --- Per-frame Static Per-Face Track Subdivision right inside draw_complete_track --- */
 static void rt_begin_track_frame(void) {
     rt_frame_vert_used = 0;
@@ -1264,6 +1293,7 @@ static void rt_write_1x1_inplace(LitVertex *src_v, UINT face_start, UINT face_co
 }
 
 static void rt_subdivide_track_entry(BYTE *entry, UINT face_start, UINT face_count) {
+    if (rt_baked_valid) ship_track_tints(entry, face_start, face_count);
     if (!rt_baked_valid || !entry || !face_count || face_start + face_count > rt_baked_face_count) return;
     LitVertex *src_v = *(LitVertex **)(entry + 0x48);
     UINT src_vc = *(const UINT *)(entry + 0x4c);
@@ -1418,6 +1448,25 @@ static void rt_subdivide_track_entry(BYTE *entry, UINT face_start, UINT face_cou
     *(UINT *)(entry + 0x4c) = need_v;
     *(ShadowList **)(entry + 0x50) = dst_lists;
 }
+
+/* World-space camera, Y-up, in the same interpolated pose the ships draw in.
+ * Defined in refresh_patch.c, which is included later. */
+static BOOL refresh_pose_valid;
+static float refresh_alpha;
+static float camera_previous[3],camera_current[3];
+static DWORD ui_present_serial;
+static BOOL ship_shine_eye(RtVec3 *eye) {
+    const BYTE *camera = refresh_camera();
+    if (!camera) return FALSE;
+    float t[3];
+    for (UINT i = 0; i < 3; ++i)
+        t[i] = refresh_active && refresh_pose_valid
+            ? camera_previous[i] + (camera_current[i] - camera_previous[i]) * refresh_alpha
+            : (float)((const LONG *)(camera + 0x14))[i];
+    *eye = rv3(-t[0], t[1], -t[2]); /* the skeleton holds the negated position, Y-down */
+    return TRUE;
+}
+#include "ship_metal.c"
 
 /* --- Real-Time BVH Ray-Traced Lighting for ALL Moving 3D Objects (~0.05 ms total) ---
  * Covers:
@@ -1746,6 +1795,9 @@ static void rt_light_ship_entry(const BYTE *object, int before) {
             nl_rgb[slot_k][2] = L->b * atten;
         }
     }
+
+    /* Race ships are metal (ship_metal.c), where their pages and mesh are ready. */
+    if (matched_ship >= 0 && ship_metal_draw(before, object, matched_ship, src_v, vc, p, probe, sun_vis, nl_dir, nl_rgb, nl_count)) return;
 
     /* 4. Shade a non-destructive per-frame copy of the moving object's LitVertex array */
     LitVertex *dst_v = rt_ship_verts + rt_ship_vert_used;

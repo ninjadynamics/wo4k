@@ -180,7 +180,11 @@ static void ui_hd_scale_saturation(const BYTE *src,BYTE *dst,UINT count,float sa
         d[3]=s[3];
     }
 }
-static BOOL ui_hd_load(const char *filename,UINT index,UINT pages,BOOL cycled,BOOL advert,
+static void ship_page_loaded(UINT slot,const char *filename,UINT page,UINT pages);
+static void ship_page_fallback(UINT slot);
+static BOOL ship_paint_sheet(const char *filename,UINT page);
+static void ship_metal_build(UINT slot,UINT page,const BYTE *pixels,UINT width);
+static BOOL ui_hd_load(UINT slot,const char *filename,UINT index,UINT pages,BOOL cycled,BOOL advert,
                        UiHdPage *page,UiHdPage *opaque,UiHdPage *shade,UiHdPage *sun) {
     BOOL logo=index==0 && startup_name(filename,"xllogo.tga");
     if(logo)ui_hd_release(&ui_hd_logo);
@@ -190,6 +194,7 @@ static BOOL ui_hd_load(const char *filename,UINT index,UINT pages,BOOL cycled,BO
     if(!pixels)return FALSE;
     if(startup_name(filename,"testmenu.tga"))ui_hd_measure_frame(pixels,width,index,&page->frame_art);
     BOOL ok=ui_hd_upload(pixels,width,width,page);
+    if(ok && ship_paint_sheet(filename,index))ship_metal_build(slot,index,pixels,width);
     if(ok && hd_world_name(filename)){
         page->world=TRUE;
         /* Upload Purkinje shade (0.82x) and soft-shade (0.91x) sibling pages (capped at 1.00x native max). */
@@ -229,9 +234,11 @@ static void __cdecl ui_native_load(int unused,const char *filename,SHORT first,S
     int advert=board_advert_claim(filename,(UINT)first,(UINT)count);
     for(UINT i=0;i<(UINT)count;++i){
         UiHdPage fresh={0},opaque={0},shade={0},sun={0};
-        if(ui_hd_load(filename,i,(UINT)count,(int)i==cycled,(int)i==advert,&fresh,&opaque,&shade,&sun)){
+        ship_page_loaded((UINT)first+i,filename,i,(UINT)count);
+        if(ui_hd_load((UINT)first+i,filename,i,(UINT)count,(int)i==cycled,(int)i==advert,&fresh,&opaque,&shade,&sun)){
             ++loaded;wo_render_event("ui_hd_loaded_slot",(UINT)first+i);wo_render_event("ui_hd_loaded_width",fresh.width);
         }
+        ship_page_fallback((UINT)first+i);
         ui_hd_commit_page((UINT)first+i,&fresh);
         ui_hd_release(ui_hd_opaque_pages+(UINT)first+i);ui_hd_opaque_pages[(UINT)first+i]=opaque;
         ui_hd_release(ui_hd_shade_pages+(UINT)first+i);ui_hd_shade_pages[(UINT)first+i]=shade;
@@ -239,6 +246,7 @@ static void __cdecl ui_native_load(int unused,const char *filename,SHORT first,S
     }
     IDirect3DDevice *device=*(IDirect3DDevice **)(game+0xc8d10);
     if(loaded && device)ui_hd_capture_states(device);
+    ship_sky_load();
     UINT total=0;for(UINT i=0;i<UI_HD_PAGE_COUNT;++i)if(ui_hd_pages[i].handle)++total;
     if(loaded)wo_render_event("ui_hd_active_pages",total);
 }

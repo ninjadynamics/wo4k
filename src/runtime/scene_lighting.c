@@ -36,6 +36,10 @@ typedef struct SceneTrackProfile {
     float rt_sky_fill;   /* 0.0..2.0 ray-traced hemisphere sky fill */
     float rt_gi_bounce;  /* 0.0..2.0 multi-bounce GI intensity */
     float rt_sun_cone;   /* 0.01..0.25 soft-penumbra solar disc radius */
+    float rt_ship_metal; /* 0..2 light of the surroundings on the metal ships; 0 = the game's ships */
+    float rt_ship_shine; /* 0..2 sun and lamp highlights on them */
+    float rt_ship_round; /* 0..1 how far their panels shade as one rounded surface */
+    float rt_ship_exhaust; /* 0..2 exhaust light on the hull; 0 = off */
     UINT rt_dynamic_sat; /* 0=off, 1=real-life Purkinje shade + Hunt sunlight saturation */
 } SceneTrackProfile;
 
@@ -123,7 +127,7 @@ static void scene_profile_neutral(SceneTrackProfile *p) {
     p->shadow_floor=0.06f;p->shadow_ceil=0.22f;
     p->rt_mode=SCENE_RT_OFF;p->rt_bounces=3;
     p->rt_sun_boost=1.18f;p->rt_sky_fill=0.70f;p->rt_gi_bounce=0.55f;
-    p->rt_sun_cone=0.060f;p->rt_dynamic_sat=1;
+    p->rt_sun_cone=0.060f;p->rt_ship_metal=1;p->rt_ship_shine=1;p->rt_ship_round=0.6f;p->rt_ship_exhaust=1;p->rt_dynamic_sat=1;
 }
 static UINT scene_track_slot_for_id(UINT track_id) {
     for(UINT i=1;i<SCENE_TRACK_SLOTS;++i)if(scene_track_ids[i]==track_id)return i;
@@ -134,8 +138,14 @@ static UINT scene_current_track_slot(void) {
     const BYTE *config=*(const BYTE *const *)(game+0x517958);
     return config?scene_track_slot_for_id(config[1]):0;
 }
+/* A level load draws its own frames (a loading screen) with the race flags of
+ * the previous race still set, while it overwrites that level's track, object
+ * list and vertices. Nothing is lit or baked from the first such frame until a
+ * track is drawn again, and the old level's bake is forgotten: reading the list
+ * being overwritten crashed, and the next level can land on the same addresses. */
+static BOOL scene_level_loading;
 static BOOL scene_light_racing(void) {
-    return installed && refresh_race && *(DWORD *)(game+0x8c98c) && !*(DWORD *)(game+0x8c9d4);
+    return installed && refresh_race && !scene_level_loading && *(DWORD *)(game+0x8c98c) && !*(DWORD *)(game+0x8c9d4);
 }
 /* Build the 256-entry hue-preserving intensity LUT for the active track. */
 static void scene_light_rebuild_for(UINT slot) {
@@ -297,6 +307,10 @@ static void yaml_apply_field(SceneTrackProfile *p,const char *key,UINT klen,cons
     else if(yaml_ieq(key,klen,"rt_sky_fill")) {if(yaml_parse_float(&vp,end,&f))p->rt_sky_fill=light_clamp(f,0.0f,2.0f);}
     else if(yaml_ieq(key,klen,"rt_gi_bounce")) {if(yaml_parse_float(&vp,end,&f))p->rt_gi_bounce=light_clamp(f,0.0f,2.0f);}
     else if(yaml_ieq(key,klen,"rt_sun_cone")) {if(yaml_parse_float(&vp,end,&f))p->rt_sun_cone=light_clamp(f,0.01f,0.25f);}
+    else if(yaml_ieq(key,klen,"rt_ship_shine")) {if(yaml_parse_float(&vp,end,&f))p->rt_ship_shine=light_clamp(f,0.0f,2.0f);}
+    else if(yaml_ieq(key,klen,"rt_ship_metal")) {if(yaml_parse_float(&vp,end,&f))p->rt_ship_metal=light_clamp(f,0.0f,2.0f);}
+    else if(yaml_ieq(key,klen,"rt_ship_round")) {if(yaml_parse_float(&vp,end,&f))p->rt_ship_round=light_clamp(f,0.0f,1.0f);}
+    else if(yaml_ieq(key,klen,"rt_ship_exhaust")) {if(yaml_parse_float(&vp,end,&f))p->rt_ship_exhaust=light_clamp(f,0.0f,2.0f);}
     else if(yaml_ieq(key,klen,"rt_dynamic_sat")) {
         UINT vlen=(UINT)(end-val);
         while(vlen && yaml_space(val[vlen-1]))--vlen;
@@ -520,6 +534,12 @@ static BOOL scene_any_dynamic_sat(void) {
         if(scene_profiles[i].rt_dynamic_sat)return TRUE;
     return FALSE;
 }
+static void rt_forget_level(void);
+static void scene_level_load_frame(void) {
+    scene_level_loading=TRUE;
+    rt_forget_level();
+    scene_track_faces_ptr=0;scene_track_face_count=0;scene_track_applied_gen=0;
+}
 static void scene_light_prepare_frame(void) {
     if(scene_light_capture==SCENE_CAPTURE_LIT || !scene_light_racing())return;
     if(scene_yaml_path[0]) {
@@ -560,7 +580,7 @@ static void scene_lighting_finish(void) {
             }
             continue;
         }
-        if(scene_light_usage[i]!=1 || tag==TRAIL_VERTEX_TAG || tag==SPRITE_VERTEX_TAG)continue;
+        if(scene_light_usage[i]!=1 || tag==TRAIL_VERTEX_TAG || tag==SPRITE_VERTEX_TAG || tag==SHIP_METAL_TAG)continue;
         /* RT-baked vertices already carry the full post-tone-curve RGB; skip double LUT unless F9 capture. */
         if(!scene_light_capture && rt_is_baked_tag(tag))continue;
         DWORD colour=*(DWORD *)(v+16);

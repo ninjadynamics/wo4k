@@ -97,23 +97,37 @@ static UINT effect_triangle_kind(const BYTE *triangle,const BYTE *vertices,UINT 
     UINT first=((const WORD *)triangle)[0];
     if(first>=count)return 0;
     DWORD wanted=screen?FLARE_VERTEX_TAG:*(const DWORD *)(vertices+first*32+12);
-    if(!screen && wanted!=TRAIL_VERTEX_TAG && wanted!=SKY_VERTEX_TAG && wanted!=SPRITE_VERTEX_TAG && wanted!=PS1_ADD_VERTEX_TAG && wanted!=PS1_SUB_VERTEX_TAG)return 0;
+    if(!screen && wanted!=TRAIL_VERTEX_TAG && wanted!=SKY_VERTEX_TAG && wanted!=SPRITE_VERTEX_TAG && wanted!=PS1_ADD_VERTEX_TAG && wanted!=PS1_SUB_VERTEX_TAG && wanted!=SHIP_METAL_TAG && wanted!=SHIP_GLEAM_TAG && wanted!=SHIP_MIRROR_TAG)return 0;
     for(UINT corner=0;corner<3;++corner) {
         UINT index=((const WORD *)triangle)[corner];
         if(index>=count || *(const DWORD *)(vertices+index*32+(screen?24:12))!=wanted)return 0;
     }
-    return screen?3:(wanted==SKY_VERTEX_TAG?4:(wanted==SPRITE_VERTEX_TAG?5:(wanted==PS1_ADD_VERTEX_TAG?7:(wanted==PS1_SUB_VERTEX_TAG?8:2))));
+    return screen?3:(wanted==SKY_VERTEX_TAG?4:(wanted==SPRITE_VERTEX_TAG?5:(wanted==PS1_ADD_VERTEX_TAG?7:(wanted==PS1_SUB_VERTEX_TAG?8:(wanted==SHIP_MIRROR_TAG?9:(wanted==SHIP_GLEAM_TAG?10:(wanted==SHIP_METAL_TAG?11:2)))))));
 }
 static void clear_effect_tags(BYTE *vertices,UINT count,BOOL screen) {
     for(UINT i=0;i<count;++i) {
         DWORD *tag=(DWORD *)(vertices+i*32+(screen?24:12));
-        if(*tag==(screen?FLARE_VERTEX_TAG:TRAIL_VERTEX_TAG) || (!screen && (*tag==SKY_VERTEX_TAG || *tag==SPRITE_VERTEX_TAG || *tag==PS1_ADD_VERTEX_TAG || *tag==PS1_SUB_VERTEX_TAG)))*tag=0;
+        if(*tag==(screen?FLARE_VERTEX_TAG:TRAIL_VERTEX_TAG) || (!screen && (*tag==SKY_VERTEX_TAG || *tag==SPRITE_VERTEX_TAG || *tag==PS1_ADD_VERTEX_TAG || *tag==PS1_SUB_VERTEX_TAG || *tag==SHIP_METAL_TAG || *tag==SHIP_GLEAM_TAG || *tag==SHIP_MIRROR_TAG)))*tag=0;
     }
 }
 static const UINT trail_values[6]={1,5,2,4,0,1};
 static const UINT flare_values[6]={1,2,2,2,0,1};
 static const UINT backdrop_values[6]={0,2,2,2,0,0};
 static const UINT ps1_add_values[6]={1,2,2,2,0,1};
+/* The layers of a metal ship (ship_metal.c): the hull, plainly opaque, and
+ * screen + screen * sky. */
+static const UINT ship_hull_values[6]={0,2,2,2,1,1};
+static const UINT ship_mirror_values[6]={1,9,2,2,0,1};
+/* Their pages have mipmaps; afterwards the world's own filter. */
+static BOOL ship_filter(BYTE *out,UINT *written,UINT capacity,UINT filter,BOOL hull,BOOL sheen){
+    UINT states=hull?2:1;
+    if(*written>capacity || capacity-*written<4+states*8)return FALSE;
+    BYTE *p=out+*written;p[0]=8;p[1]=8;*(WORD *)(p+2)=(WORD)states;
+    *(DWORD *)(p+4)=18;*(DWORD *)(p+8)=filter;
+    /* SPECULARENABLE, which the game leaves off: the hull's own vertices only. */
+    if(hull){*(DWORD *)(p+12)=29;*(DWORD *)(p+16)=sheen;}
+    *written+=4+states*8;return TRUE;
+}
 static const UINT ps1_invert_values[6]={1,10,1,2,0,1};
 static WORD ps1_white_indices[16384];
 static UINT ps1_white_vertices(BYTE *buffer,UINT count,UINT capacity,WORD *indices){
@@ -154,7 +168,7 @@ static UINT effect_rewrite_failed(void){++effect_rewrite_failures;return 0;}
 static UINT rewrite_effect_material_ps1(const BYTE *input,UINT length,BYTE *output,UINT capacity,DWORD handle15,DWORD handle16,
                                    const BYTE *vertices,UINT vertex_count,BOOL screen,const WORD *white_indices) {
     UINT original[6]={0,2,2,2,1,1},effective[6]={0,2,2,2,1,1};
-    DWORD texture=0;UINT offset=0,written=0,reset_at=0;BOOL touched=FALSE,reset_done=screen;
+    DWORD texture=0;UINT offset=0,written=0,reset_at=0,filter=1;BOOL touched=FALSE,reset_done=screen;
     if(!screen) {
         /* Reset the HD UI's alpha-test rejection, independently of lighting.
          * Preserve native COLORKEYENABLE: world foliage/billboards use keyed
@@ -185,6 +199,7 @@ static UINT rewrite_effect_material_ps1(const BYTE *input,UINT length,BYTE *outp
             for(UINT j=0;j<n;++j) {
                 UINT state=*(const UINT *)(input+offset+4+j*8),value=*(const UINT *)(input+offset+8+j*8);
                 if(state==1)texture=value;
+                if(state==18)filter=value;
                 for(UINT i=0;i<6;++i)if(state==shadow_states[i])original[i]=effective[i]=value;
             }
         }
@@ -220,6 +235,21 @@ static UINT rewrite_effect_material_ps1(const BYTE *input,UINT length,BYTE *outp
                            !ps1_texture_state(output,&written,capacity,0) ||
                            !emit_material(output,&written,capacity,effective,ps1_invert_values) ||
                            !ps1_triangle(output,&written,capacity,source,white_indices,vertex_count) ||
+                           !ps1_texture_state(output,&written,capacity,texture))return effect_rewrite_failed();
+                    }
+                    touched=TRUE;first=last;continue;
+                }
+                if(kind>=9){
+                    /* Without its page a layer draws nothing, rather than a wrong texture. */
+                    DWORD own=kind==9?ship_sky_handle:ship_metal_handle(texture);
+                    if(own){
+                        UINT run=(last-first)*8;
+                        if(!ps1_texture_state(output,&written,capacity,own) || !ship_filter(output,&written,capacity,6,kind==11,TRUE) ||
+                           !emit_material(output,&written,capacity,effective,kind==9?ship_mirror_values:(kind==10?ps1_add_values:ship_hull_values)) ||
+                           written+4+run>capacity)return effect_rewrite_failed();
+                        output[written]=3;output[written+1]=8;*(WORD *)(output+written+2)=(WORD)(last-first);
+                        copy(output+written+4,triangle,run);written+=4+run;
+                        if(!ship_filter(output,&written,capacity,filter,kind==11,FALSE) ||
                            !ps1_texture_state(output,&written,capacity,texture))return effect_rewrite_failed();
                     }
                     touched=TRUE;first=last;continue;

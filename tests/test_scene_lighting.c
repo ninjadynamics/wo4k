@@ -1,3 +1,5 @@
+static UINT fixture_tracks;
+static void __cdecl fixture_old_track(BYTE *camera){(void)camera;++fixture_tracks;}
 static UINT scene_finish_calls;
 static BOOL scene_expect_world_reset=TRUE;
 static BYTE lockon_drawn_green;
@@ -331,7 +333,7 @@ static __attribute__((noinline)) void test_scene_lighting(BYTE *image,const WCHA
     /* Verify real-time BVH ship lighting:
      * Shared ship model rendered at ship 0 (under roof at X=500) vs ship 1 (open sun at X=4500)
      * must shade independently into SHADE vs SUN without mutating the shared source vertices. */
-    static BYTE ship_obj[64],ship_skel[80],ship_table[15*240],ship_entries[2*96];
+    static BYTE ship_obj[64],ship_skel[80],ship_table[15*240],ship_entries[6*96];
     static LitVertex ship_v[5];
     static ShadowTriangle ship_t[2];
     static ShadowList ship_lists[32];
@@ -381,6 +383,192 @@ static __attribute__((noinline)) void test_scene_lighting(BYTE *image,const WCHA
     UINT s0_r=(s0_v[0].color>>16)&255,s1_r=(s1_v[0].color>>16)&255;
     if(s0_v==ship_v || s1_v==ship_v || s0_v==s1_v || ship_v[0].color!=0xffb0b0b0 || ship_v[0].reserved!=0)ExitProcess(169);
     if(s1_r<=s0_r+35 || s0_v[0].reserved!=RT_BAKED_SHADE_TAG || s1_v[0].reserved!=RT_BAKED_MID_TAG)ExitProcess(170);
+    /* Metal ships: the hull is replaced by its re-cut mesh with no flat colour override, its other
+     * layers are queued blended behind it, the stream swaps page and states for them and puts every
+     * one back; without pages, or switched off, the ship draws as it did. */
+    {
+        static BYTE metal_cam[0x50],metal_out[1024];
+        SceneTrackProfile *mp=(SceneTrackProfile *)rt_ctx.prof;float keep_metal=mp->rt_ship_metal;
+        BYTE *old_cam=*(BYTE **)(image+0x517bf0);BOOL old_pose=refresh_pose_valid,old_dist=distance_active;
+        WORD old_sets=*(WORD *)(image+0xc8620);DWORD old_handle=((DWORD *)(image+0xc7910))[0];
+        refresh_pose_valid=FALSE;distance_active=TRUE;*(BYTE **)(image+0x517bf0)=metal_cam;*(WORD *)(image+0xc8620)=0;
+        ((SHORT *)metal_cam)[0]=((SHORT *)metal_cam)[4]=((SHORT *)metal_cam)[8]=4096;
+        ((LONG *)(metal_cam+0x14))[0]=-4500;((LONG *)(metal_cam+0x14))[1]=1600;((LONG *)(metal_cam+0x14))[2]=-500;
+        ((DWORD *)(image+0xc7910))[0]=5;
+        *(float *)(image+0x8b210+40)=1;
+        UINT lum[2]={0,0},tris=ship_lists[0].count;
+        for(UINT k=0;k<5;++k){
+            BOOL metal=k>=2;LONG px=k==3?500:4500; /* 3: under the roof */
+            mp->rt_ship_metal=k==0?0:1;
+            ship_metal_pages[0].handle=k==1?0:88;
+            ((LONG *)(metal_cam+0x14))[0]=-px;((LONG *)(ship_skel+0x14))[0]=px;
+            ((LONG *)(ship_skel+0x14))[1]=-100;((LONG *)(ship_skel+0x14))[2]=500;
+            for(UINT f=0;f<(k==3?12u:1u);++f){
+                ++ui_present_serial;rt_begin_track_frame();
+                for(UINT i=0;i<sizeof(ship_entries);++i)ship_entries[i]=0;
+                float *em=(float *)ship_entries;em[0]=em[5]=em[10]=em[15]=1;em[14]=0.37f;
+                *(LitVertex **)(ship_entries+0x48)=ship_v;*(UINT *)(ship_entries+0x4c)=5;*(UINT *)(ship_entries+0x58)=1;
+                *(ShadowList **)(ship_entries+0x50)=ship_lists;*(int *)(image+0x53f19c)=1;
+                rt_light_ship_entry(ship_obj,0);
+            }
+            const LitVertex *hv=*(LitVertex **)(ship_entries+0x48);
+            if(ship_metal_owns(hv)!=metal)ExitProcess(228);
+            if(!metal){if(*(int *)(image+0x53f19c)!=1 || *(UINT *)(ship_entries+0x58)!=1)ExitProcess(229);continue;}
+            const ShadowList *hl=*(ShadowList **)(ship_entries+0x50);
+            if(*(UINT *)(ship_entries+0x58) || *(UINT *)(ship_entries+0x54) || *(UINT *)(ship_entries+0x4c)!=tris*SHIP_PTS ||
+               hl[0].count!=tris*SHIP_CUTS || render_stage(ship_entries)!=1)ExitProcess(230);
+            for(UINT i=0;i<tris*SHIP_PTS;++i)if(hv[i].reserved!=SHIP_METAL_TAG || hv[i].specular || hv[i].color<0xff000000)ExitProcess(231);
+            if(k>=3)lum[k-3]=(hv[0].color>>16&255)+(hv[0].color>>8&255)+(hv[0].color&255);
+            for(int e=1;e<*(int *)(image+0x53f19c);++e){
+                const BYTE *x=ship_entries+e*96;const LitVertex *xv=*(LitVertex *const *)(x+0x48);
+                if(*(UINT *)(x+0x54)!=1 || *(UINT *)(x+0x58) || render_stage(x)!=2 || !ship_metal_owns(xv) ||
+                   (xv[0].reserved!=SHIP_GLEAM_TAG && xv[0].reserved!=SHIP_MIRROR_TAG))ExitProcess(232);
+            }
+        }
+        if(lum[1]<=lum[0]+20)ExitProcess(233); /* open sky lights it more than the roof does */
+        for(UINT k=0;k<3;++k){
+            DWORD tag=k==0?SHIP_METAL_TAG:(k==1?SHIP_GLEAM_TAG:SHIP_MIRROR_TAG),want=k==2?77:88,seen=0,tex=0,st[48];
+            for(UINT i=0;i<48;++i)st[i]=0;
+            st[19]=st[20]=2;st[14]=1;ship_sky_handle=77;
+            LitVertex mv[3];for(UINT i=0;i<3;++i){mv[i]=(LitVertex){0};mv[i].reserved=tag;}
+            BYTE in[128];UINT n=scene_test_state(in,18,2);n+=scene_test_state(in+n,1,5);n+=scene_test_triangle(in+n,0,1,2);
+            UINT m=rewrite_effect_material(in,n,metal_out,sizeof(metal_out),0,0,(const BYTE *)mv,3,FALSE);
+            for(UINT at=0;at<m;){
+                UINT c=*(WORD *)(metal_out+at+2);
+                if(metal_out[at]==8)for(UINT i=0;i<c;++i){DWORD s=*(DWORD *)(metal_out+at+4+i*8),val=*(DWORD *)(metal_out+at+8+i*8);if(s==1)tex=val;else if(s<48)st[s]=val;}
+                if(metal_out[at]==3){
+                    ++seen;
+                    if(tex!=want || st[27]!=(k?1u:0u) || st[18]!=6 || st[29]!=(k?0u:1u))ExitProcess(234);
+                    if(k==0 && (st[19]!=2 || st[20]!=2 || st[14]!=1))ExitProcess(235);
+                    if(k==1 && (st[19]!=2 || st[20]!=2))ExitProcess(236);
+                    if(k==2 && (st[19]!=9 || st[20]!=2))ExitProcess(237);
+                }
+                at+=4+metal_out[at+1]*c;
+            }
+            if(seen!=1 || tex!=5 || st[27] || st[29] || st[18]!=2 || st[19]!=2 || st[20]!=2 || st[14]!=1)ExitProcess(238);
+            clear_effect_tags((BYTE *)mv,3,FALSE);if(mv[0].reserved)ExitProcess(239);
+        }
+        /* A canopy's panes are glass, its frame and paint are not. */
+        const BYTE pane[4]={255,230,220,255},frame[4]={90,10,5,255},grey[4]={180,180,178,255},red[4]={20,15,150,255},blue[4]={110,50,40,255},orange[4]={20,90,170,255};
+        if(ship_canopy_glass(24,pane)<0.95f || ship_canopy_glass(24,frame)>0.05f || ship_canopy_glass(28,grey)<0.95f ||
+           ship_canopy_glass(28,red)>0.05f || ship_canopy_glass(52,blue)<0.95f || ship_canopy_glass(52,orange)>0.05f)ExitProcess(240);
+        /* Grit stays a texture: no direction, never far from 1. */
+        float rows=0,columns=0;
+        for(int y=0;y<128;++y)for(int x=0;x<128;++x){
+            float g=ship_grit(x,y),gx=ship_grit(x+1,y)-g,gy=ship_grit(x,y+1)-g;
+            if(g<0.85f || g>1.15f)ExitProcess(241);
+            rows+=gx*gx;columns+=gy*gy;
+        }
+        if(rows>columns*1.25f || columns>rows*1.25f)ExitProcess(242);
+        for(UINT i=0;i<200;++i)if(ship_shown((i+1)*0.04f)<ship_shown(i*0.04f))ExitProcess(243);
+        if(ship_shown(1)<0.995f || ship_shown(1)>1.005f)ExitProcess(244);
+        /* The light never steps: rays that all change at once move it a little each frame, and a
+         * full turn of a mirrored direction changes it smoothly. */
+        {
+            ShipProbe *pr=ship_probe+14;float was[3],now[3],most=0;
+            ship_rays_init();
+            for(UINT i=0;i<SHIP_RAYS;++i)for(UINT q=0;q<3;++q)pr->light[i][q]=0.1f;
+            ship_probe_fit(pr,0,0,0,1);ship_probe_light(pr,rv3(0,1,0),was);
+            if(was[0]<0.08f || was[0]>0.12f)ExitProcess(252);
+            for(UINT i=0;i<SHIP_RAYS;++i)for(UINT q=0;q<3;++q)pr->light[i][q]=2.0f;
+            ship_probe_fit(pr,0,0,0,0.045f);ship_probe_light(pr,rv3(0,1,0),now);
+            if(now[0]-was[0]>0.10f || now[0]<=was[0])ExitProcess(253);
+            for(UINT i=0;i<SHIP_RAYS;++i)for(UINT q=0;q<3;++q)pr->light[i][q]=ship_ray[i].x>0.3f?1.5f:0.02f;
+            ship_probe_fit(pr,0,0,0,1);
+            for(UINT i=0;i<=720;++i){float sn,cs;rt_sincos(i*0.00872665f,&sn,&cs);ship_probe_light(pr,rv3(cs,0.2f*sn,sn),now);
+                if(i && rt_fabs(now[0]-was[0])>most)most=rt_fabs(now[0]-was[0]);was[0]=now[0];}
+            if(most>0.02f)ExitProcess(254);
+            pr->valid=FALSE;
+        }
+        /* Rounding: over a shallow crease both panels carry the same normal along their shared edge,
+         * over a right angle they keep their own; their points on it are the same to the last bit;
+         * and a panel bends more the rounder it is asked to be. */
+        {
+            static LitVertex rv[12];static ShadowTriangle rt[4]={{0,1,2,0},{3,4,5,0},{6,7,8,0},{9,10,11,0}};
+            static ShadowList rl[32];static BYTE ro[64];float bend[2];
+            for(UINT i=0;i<12;++i)rv[i]=(LitVertex){0};
+            /* 0: level; 1: 35 degrees down over x=0; 2, 3: a separate pair at a right angle */
+            rv[0].z=-.1f;rv[1].z=.1f;rv[2].x=.2f;
+            rv[3].z=.1f;rv[4].z=-.1f;rv[5].x=-.18f;rv[5].y=.126f;
+            for(UINT i=6;i<12;++i)rv[i].x=3;
+            rv[6].z=-.1f;rv[7].z=.1f;rv[8].x=3.2f;rv[9].z=.1f;rv[10].z=-.1f;rv[11].y=.2f;
+            rl[0].count=4;rl[0].triangles=rt;*(ShadowList **)(ro+0x1c)=rl;
+            for(UINT k=0;k<2;++k){
+                ++ui_present_serial;
+                const ShipMesh *rm=ship_mesh(ro,rv,12,k?1.0f:0.0f);
+                if(!rm || rm->tris!=4)ExitProcess(257);
+                const RtVec3 *rn=rm->normal,*rp=rm->pos;
+                /* edge 0-1 of the first is edge 1-0 of the second */
+                if(rp[3].x!=rp[SHIP_PTS+4].x || rp[3].y!=rp[SHIP_PTS+4].y || rp[3].z!=rp[SHIP_PTS+4].z)ExitProcess(258);
+                float same=rv3_dot(rn[3],rn[SHIP_PTS+4]),apart=rv3_dot(rn[2*SHIP_PTS+3],rn[3*SHIP_PTS+4]);
+                if(k && rt_fabs(same)<0.999f)ExitProcess(259);
+                if(k && rt_fabs(apart)>0.97f)ExitProcess(260);
+                bend[k]=rt_fabs(rv3_dot(rn[9],rm->face[0]));
+                for(UINT i=0;i<4*SHIP_PTS;++i){float l=rv3_dot(rn[i],rn[i]);if(l<0.99f || l>1.01f)ExitProcess(261);}
+            }
+            if(bend[1]>=bend[0])ExitProcess(262);
+        }
+        /* The title picture is kept as its shown middle, which then fills the screen. */
+        if(art_crop_width(7680,2160,16.0/9)!=3840 || art_crop_width(7680,2160,0)!=7680 || art_crop_width(1920,1080,32.0/9)!=1920)ExitProcess(255);
+        {ArtLayout al=startup_layout(3840,2160,640,480,3840,2160,FALSE);
+         if(al.source.left || al.source.right!=3840 || al.destination.left || al.destination.right!=640 || al.destination.bottom!=480)ExitProcess(256);}
+        /* The exhaust's light follows the flare, eased. */
+        exhaust_level[4]=0;exhaust_flare_serial[4]=0;++ui_present_serial;if(ship_exhaust_level(4))ExitProcess(245);
+        for(UINT i=0;i<60;++i){exhaust_flare_serial[4]=++ui_present_serial;ship_exhaust_level(4);}
+        if(exhaust_level[4]<0.95f)ExitProcess(246);
+        for(UINT i=0;i<60;++i){++ui_present_serial;ship_exhaust_level(4);}
+        if(exhaust_level[4]>0.05f)ExitProcess(247);
+        exhaust_level[4]=0;exhaust_flare_serial[4]=0;
+        /* It is intense and blue at the tail even on paint with no blue to show, fades forwards,
+         * never reaches the nose, is left out of the added layers, and out of a screen fade. */
+        {
+            static ShipMesh em;static ShipProbe ep;
+            float um[16]={0};um[0]=um[5]=um[10]=um[15]=1;
+            ShipShade es;BYTE *raw=(BYTE *)&es;for(UINT i=0;i<sizeof(es);++i)raw[i]=0;
+            es.m=um;es.eye_z=-3;es.turn[0]=es.turn[4]=es.turn[8]=1;es.probe=&ep;es.metal=1;es.exhaust=1;
+            const float at[3]={-380,-100,600};DWORD blue_at[4];LitVertex h,g;
+            for(UINT i=0;i<4;++i){
+                em.pos[0]=rv3(0,-100.0f/4096.0f,(i<3?at[i]:-380.0f)/4096.0f);em.normal[0]=rv3(0,0,-1);em.open[0]=1;
+                image[0x519290]=i==3;
+                ship_shade_point(&es,&em,0,&h,&g,0);
+                if(g.specular || h.specular>>24)ExitProcess(263);
+                blue_at[i]=h.specular&255;
+                if(i==0 && (blue_at[0]<60 || (h.specular>>16&255)*3>blue_at[0] || (h.color&255)<200))ExitProcess(264);
+            }
+            image[0x519290]=0;
+            if(blue_at[1]>=blue_at[0] || blue_at[2] || blue_at[3])ExitProcess(265);
+        }
+        ship_metal_pages[0].handle=0;ship_sky_handle=0;mp->rt_ship_metal=keep_metal;
+        for(UINT i=0;i<sizeof(ship_entries);++i)ship_entries[i]=0;
+        *(ShadowList **)(ship_entries+0x50)=ship_lists;*(ShadowList **)(ship_entries+96+0x50)=ship_lists;
+        *(WORD *)(image+0xc8620)=old_sets;((DWORD *)(image+0xc7910))[0]=old_handle;*(float *)(image+0x8b210+40)=0;
+        *(BYTE **)(image+0x517bf0)=old_cam;refresh_pose_valid=old_pose;distance_active=old_dist;
+    }
+
+    /* A level load draws frames with the last race's flags still set while it overwrites the object
+     * list: those must not read it (the pointer here faults), bake or light anything. The next race
+     * bakes afresh even when the level lands on the very same addresses. */
+    {
+        static BYTE *bad_list[1]={(BYTE *)0xff606162u};
+        BYTE **saved_list=*(BYTE ***)(image+0x6650fc);BOOL was_race=refresh_race,was_dist=distance_active;
+        DWORD was_view=*(DWORD *)(image+0x8c98c),was_menu=*(DWORD *)(image+0x8c9d4);
+        refresh_race=TRUE;*(DWORD *)(image+0x8c98c)=1;*(DWORD *)(image+0x8c9d4)=0;
+        rt_prepare_track(sag);if(!rt_baked_valid || !scene_light_racing())ExitProcess(221);
+        scene_level_load_frame();
+        *(BYTE ***)(image+0x6650fc)=bad_list;
+        if(scene_light_racing() || rt_baked_valid || rt_scn_obj_count)ExitProcess(222);
+        scene_light_prepare_frame();scene_lighting_finish();
+        *(LitVertex **)(ship_entries+0x48)=ship_v;*(int *)(image+0x53f19c)=1;rt_light_ship_entry(ship_obj,0);
+        if(rt_baked_valid || *(LitVertex **)(ship_entries+0x48)!=ship_v)ExitProcess(223);
+        *(BYTE ***)(image+0x6650fc)=saved_list;
+        distance_active=FALSE;old_new_track=fixture_old_track;fixture_tracks=0;new_track(0);
+        if(scene_level_loading || fixture_tracks!=1 || !scene_light_racing())ExitProcess(224);
+        rt_prepare_track(sag);if(!rt_baked_valid)ExitProcess(225);
+        scene_level_load_frame();old_all_track=fixture_old_track;all_track(0);
+        if(scene_level_loading || fixture_tracks!=2)ExitProcess(226);
+        rt_prepare_track(sag);if(!rt_baked_valid)ExitProcess(227);
+        distance_active=was_dist;refresh_race=was_race;*(DWORD *)(image+0x8c98c)=was_view;*(DWORD *)(image+0x8c9d4)=was_menu;
+    }
 
     /* Verify non-ship dynamic object (e.g. rescue droid / rocket) shades live under roof vs open sky,
      * while self-lit FX objects (e.g. "flare01") are left completely untouched. */

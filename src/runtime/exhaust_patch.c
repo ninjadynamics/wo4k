@@ -11,11 +11,21 @@ static FinishFn old_finish_render;
 static int flare_depth,trail_depth;
 static int flare_integer_x,flare_integer_y;
 static float flare_x,flare_y;
-static UINT glow_aft_offset=12;
-static UINT glow_up_offset=8;
 static DWORD exhaust_flares,exhaust_trails,exhaust_material_buffers;
 static DWORD glow_mesh_attachment_hits,glow_mesh_attachment_fallbacks;
 
+/* The flare of a ship was drawn lately: its light on the hull follows, eased. */
+static DWORD exhaust_flare_serial[15],exhaust_level_serial[15];
+static float exhaust_level[15];
+static float ship_exhaust_level(int ship) {
+    if(ship<0 || ship>=15)return 0;
+    if(exhaust_level_serial[ship]!=ui_present_serial) {
+        BOOL lit=exhaust_flare_serial[ship] && ui_present_serial-exhaust_flare_serial[ship]<=2;
+        exhaust_level_serial[ship]=ui_present_serial;
+        exhaust_level[ship]+=((lit?1.0f:0.0f)-exhaust_level[ship])*0.10f;
+    }
+    return exhaust_level[ship];
+}
 static float glow_ship_matrix[15][16];
 static DWORD glow_ship_frame[15];
 static BOOL glow_ship_valid[15];
@@ -249,6 +259,7 @@ static void __cdecl __attribute__((noinline)) draw_flare(int x,int y,int distanc
     if(bias>0.98f && bias<1)z/=bias;
     if(ship>=0 && ship<15 && *(const BYTE *const *)entry==game+0x3183b) {
         const BYTE *ships=*(const BYTE *const *)(game+0x518030);
+        exhaust_flare_serial[ship]=ui_present_serial;
         BOOL attached=project_ship_glow(ship,&flare_x,&flare_y,&z);
         if(ship==*(SHORT *)(game+0x664820)) {
             if(attached) {if(!(glow_mesh_attachment_hits++%300))wo_render_event("glow_mesh_attachment_hits",glow_mesh_attachment_hits);}

@@ -48,6 +48,18 @@ static BYTE *refresh_camera(void);
 #define FLARE_VERTEX_TAG 0x574f474cu
 #define SKY_VERTEX_TAG 0x574f534bu
 #define SPRITE_VERTEX_TAG 0x574f5350u
+#define SHIP_METAL_TAG 0x574f534du
+#define SHIP_GLEAM_TAG 0x574f5347u
+#define SHIP_MIRROR_TAG 0x574f5352u
+/* ship_metal_texture.c: pages by the game's texture handle or slot, 0 where there is none. */
+static DWORD ship_sky_handle;
+static void ship_sky_load(void);
+static void ship_sky_at(float x,float z,float *rgb);
+static DWORD ship_metal_handle(DWORD texture);
+static BOOL ship_metal_ready(UINT slot);
+static BOOL ship_slot_canopy(UINT slot,float u,float v);
+static BOOL ship_page_colour(UINT slot,float u,float v,float *rgb);
+static float ship_exhaust_level(int ship);
 #define PS1_ADD_VERTEX_TAG 0x574f4131u
 #define PS1_SUB_VERTEX_TAG 0x574f5332u
 static void fix_queued_matrix(int before,const BYTE *skeleton);
@@ -121,6 +133,7 @@ static void *hook(UINT rva,const BYTE *expected,UINT n,const void *replacement) 
 #include "scene_lighting.c"
 #include "shadow_patch.c"
 #include "rt_lighting.c"
+#include "ship_menu_metal.c"
 #include "backdrop_patch.c"
 #include "rotation_patch.c"
 #include "exhaust_patch.c"
@@ -139,6 +152,7 @@ static void *hook(UINT rva,const BYTE *expected,UINT n,const void *replacement) 
 #include "movie_frames.c"
 #include "dx_error.c"
 #include "ui_hd.c"
+#include "ship_metal_texture.c"
 #include "credits_patch.c"
 #include "sprite_patch.c"
 #include "hud_layout.c"
@@ -364,7 +378,8 @@ static void __cdecl render_object(BYTE *object,int mode,BYTE *rgb) {
     if(installed && object) {
         fix_queued_matrix(before,*(BYTE **)(object+0x30));
         capture_ship_glow_matrix(object,before);
-        if(!is_backdrop)rt_light_ship_entry(object,before);
+        if(menu_model_depth)ship_menu_metal(object,before);
+        else if(!is_backdrop)rt_light_ship_entry(object,before);
     }
 }
 static void __cdecl render_skeleton(BYTE *skeleton,void *vertices,int count,void *triangles,void *quads,int quad_count,int mode) {

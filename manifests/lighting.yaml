@@ -26,6 +26,13 @@
 #   shadow_floor:   0..1 baked luminance below which sun is occluded (tunnels)
 #   shadow_ceil:    0..1 baked luminance above which sun reaches full strength
 #
+# Metal ships (race ships and the menus' ship):
+#   rt_ship_metal:  0..2 light of the surroundings on the ships, coloured raw metal
+#                   (0 = the game's own ships; the menus' ship uses the defaults)
+#   rt_ship_shine:  0..2 sun and lamp highlights on that metal (0 = none)
+#   rt_ship_round:  0..1 how far their panels shade as one rounded surface (0 = flat)
+#   rt_ship_exhaust: 0..2 blue light of a ship's exhaust on its own hull (0 = none)
+#
 # Dynamic saturation (Purkinje-only, strictly capped <= 1.00x native saturation):
 #   rt_dynamic_sat: true | false (0.66x deep shade / 0.84x soft shade / 1.00x lit)
 #
@@ -33,6 +40,10 @@
 #   rt_mode:        off | day_full | day_preserve | night_local
 
 defaults:
+  rt_ship_metal: 1.00
+  rt_ship_shine: 1.00
+  rt_ship_round: 0.60
+  rt_ship_exhaust: 1.00
   shadows: 65
   highlights: 100
   exposure: 1.70

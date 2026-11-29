@@ -72,9 +72,11 @@ static void draw_complete_track(BYTE *camera) {
     }
 }
 static void __cdecl new_track(BYTE *camera) {
+    scene_level_loading=FALSE;
     if(distance_active)draw_complete_track(camera);else old_new_track(camera);
 }
 static void __cdecl all_track(BYTE *camera) {
+    scene_level_loading=FALSE;
     if(distance_active)draw_complete_track(camera);else old_all_track(camera);
 }
 
@@ -110,6 +112,7 @@ static void retain_current_matrices(void) {
 static UINT render_stage(const BYTE *entry) {
     const void *vertices=*(const void *const *)(entry+0x48);
     if(backdrop_count && vertices==backdrop_vertices)return 0;
+    if(ship_metal_owns(vertices) && *(UINT *)(entry+0x54))return 2; /* on the finished hulls, under the effects */
     if(*(UINT *)(entry+0x54))return 3;
     UINT count=*(UINT *)(entry+0x40);const BYTE *sprites=*(const BYTE *const *)(entry+0x44);
     if(sprites && count<=32)for(UINT i=0;i<count;++i){

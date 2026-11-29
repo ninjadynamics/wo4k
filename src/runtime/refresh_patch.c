@@ -49,6 +49,7 @@ static void advance_ui_clock(double seconds) {
 static RefreshVoidFn old_ui_particles;
 static RefreshVoidFn old_loading_ui;
 static void __cdecl loading_ui(void) {
+    scene_level_load_frame();
     if(!refresh_active) {old_loading_ui();return;}
     BYTE bars[47];copy(bars,game+0x65aee0,47);
     *(SHORT *)(game+0x65af70)+=(SHORT)(ui_steps-1);
