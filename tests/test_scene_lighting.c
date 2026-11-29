@@ -1,5 +1,22 @@
 static UINT scene_finish_calls;
 static BOOL scene_expect_world_reset=TRUE;
+static BYTE lockon_drawn_green;
+static void __cdecl fixture_target_line(float z,const BYTE *p,int blend) {
+    (void)z;(void)p;(void)blend;
+    BYTE *buf=*(BYTE **)(game+0x87038);
+    if(buf)*(UINT *)(buf+0x39214)+=4;
+}
+static void __cdecl fixture_lockon_effects(void *camera) {
+    (void)camera;
+    /* Mimic native 0x431ce7: decrement nonzero green by 28 before drawing, then advance bank & spin. */
+    for(UINT i=0;i<32;++i) {
+        BYTE *g=game+0x5163c5+i*16;
+        if(*g)*g=(BYTE)(*g-28);
+    }
+    lockon_drawn_green=game[0x5163c5+1*64]; /* bank 1 trail green seen during draw */
+    *(DWORD *)(game+0x8c96c)+=128;
+    game[0x8c974]=(BYTE)((game[0x8c974]+1)&7);
+}
 static void __cdecl fixture_scene_finish(void){
     ++scene_finish_calls;
     if(scene_expect_world_reset){
@@ -183,10 +200,10 @@ static __attribute__((noinline)) void test_scene_lighting(BYTE *image,const WCHA
         const WCHAR *tail=L"\\..\\manifests\\lighting.yaml";while(*tail)yaml_file[at++]=*tail++;
         yaml_file[at]=0;
         if(GetFileAttributesW(yaml_file)!=INVALID_FILE_ATTRIBUTES) {
-            if(!scene_light_load_yaml_file(yaml_file,FALSE) || scene_shadow_lift || scene_highlights!=100)ExitProcess(159);
-            /* All 8 retail tracks must have multi-bounce RT & dynamic saturation active. */
+            if(!scene_light_load_yaml_file(yaml_file,FALSE) || scene_shadow_lift>150 || scene_highlights!=100)ExitProcess(159);
+            /* Shipped config enables baked RT and Purkinje dynamic saturation (capped <=1.0x). */
             for(UINT s=1;s<SCENE_TRACK_SLOTS;++s) {
-                if(scene_profiles[s].rt_mode==SCENE_RT_OFF || scene_profiles[s].rt_bounces<3 || !scene_profiles[s].rt_dynamic_sat)ExitProcess(160);
+                if(scene_profiles[s].rt_mode==SCENE_RT_OFF || !scene_profiles[s].rt_dynamic_sat)ExitProcess(160);
             }
         }
     }
@@ -250,14 +267,15 @@ static __attribute__((noinline)) void test_scene_lighting(BYTE *image,const WCHA
     DWORD sh_c=rt_track_colors[0*RT_GRID_VERTS+12],su_c=rt_track_colors[1*RT_GRID_VERTS+12];
     UINT sh_r=(sh_c>>16)&255,su_r=(su_c>>16)&255;
     if(su_r<=sh_r+55 || sh_r!=((sh_c>>8)&255) || su_r!=((su_c>>8)&255))ExitProcess(164);
-    if(rt_track_tags[0*RT_GRID_VERTS+12]!=1 || rt_track_tags[1*RT_GRID_VERTS+12]!=2)ExitProcess(165);
-    /* Verify adaptive track subdivision:
-     * 1) Uniformly sunlit face 1 stays 1x1 in-place (4 verts, 2 tris) with baked SUN tag.
-     * 2) Shadow-edge face (level 2) close to camera subdivides 4x4 (25 verts, 32 tris).
-     * 3) Far-distance face (d > 8.5 D3D units) drops to 1x1 in-place even at level 2. */
+    if(rt_track_tags[0*RT_GRID_VERTS+12]!=1 || rt_track_tags[1*RT_GRID_VERTS+12]!=0)ExitProcess(165);
+    /* Verify static per-face track subdivision (zero camera-distance LOD popping):
+     * 1) Uniformly sunlit face 1 stays 1x1 in-place (4 verts, 2 tris) with baked 1.0x MID tag.
+     * 2) Shadow-edge face (level 2) subdivides 4x4 (25 verts, 32 tris) near camera.
+     * 3) Same level-2 face far from camera (>8.5 D3D units) STILL subdivides 4x4 identically.
+     * 4) Mixed section (levels 0, 1, 2) emits per-face counts (4 + 9 + 25 = 38 verts, 42 tris). */
     static BYTE sub_entry[96];
-    static LitVertex sub_src_v[4];
-    static ShadowTriangle sub_src_t[2];
+    static LitVertex sub_src_v[12];
+    static ShadowTriangle sub_src_t[6];
     static ShadowList sub_src_lists[32];
     for(UINT i=0;i<96;++i)sub_entry[i]=0;
     for(UINT i=0;i<32;++i){sub_src_lists[i].count=0;sub_src_lists[i].triangles=0;}
@@ -271,7 +289,7 @@ static __attribute__((noinline)) void test_scene_lighting(BYTE *image,const WCHA
     WORD saved_sets=*(WORD *)(image+0xc8620);*(WORD *)(image+0xc8620)=0;
     rt_begin_track_frame();
     rt_subdivide_track_entry(sub_entry,1,1);
-    if(*(UINT *)(sub_entry+0x4c)!=4 || sub_src_v[0].reserved!=RT_BAKED_SUN_TAG)ExitProcess(166);
+    if(*(UINT *)(sub_entry+0x4c)!=4 || sub_src_v[0].reserved!=RT_BAKED_MID_TAG)ExitProcess(166);
     /* Force level 2 (shadow edge) close to camera -> must subdivide 4x4 (25 verts, 32 tris). */
     rt_track_level[1]=2;
     rt_begin_track_frame();
@@ -279,13 +297,338 @@ static __attribute__((noinline)) void test_scene_lighting(BYTE *image,const WCHA
     ShadowList *out_lists=*(ShadowList **)(sub_entry+0x50);
     LitVertex *out_verts=*(LitVertex **)(sub_entry+0x48);
     if(*(UINT *)(sub_entry+0x4c)!=RT_GRID_VERTS || !out_lists || out_lists[0].count!=RT_SUB_TRIS ||
-       !out_verts || out_verts[12].x<0.49f || out_verts[12].x>0.51f || out_verts[12].reserved!=RT_BAKED_SUN_TAG)ExitProcess(167);
-    /* Same level-2 face far from camera (>8.5 D3D units) -> must stay 1x1 in-place. */
+       !out_verts || out_verts[12].x<0.49f || out_verts[12].x>0.51f || out_verts[12].reserved!=RT_BAKED_MID_TAG)ExitProcess(167);
+    /* Same level-2 face far from camera (>8.5 D3D units) -> must stay 4x4 (no distance LOD pop). */
     sub_src_v[0].x=12.0f;sub_src_v[1].x=13.0f;sub_src_v[2].x=13.0f;sub_src_v[3].x=12.0f;
     *(LitVertex **)(sub_entry+0x48)=sub_src_v;*(UINT *)(sub_entry+0x4c)=4;*(ShadowList **)(sub_entry+0x50)=sub_src_lists;
     rt_begin_track_frame();
     rt_subdivide_track_entry(sub_entry,1,1);
-    if(*(UINT *)(sub_entry+0x4c)!=4 || sub_src_v[0].reserved!=RT_BAKED_SUN_TAG)ExitProcess(168);
+    out_lists=*(ShadowList **)(sub_entry+0x50);
+    out_verts=*(LitVertex **)(sub_entry+0x48);
+    if(*(UINT *)(sub_entry+0x4c)!=RT_GRID_VERTS || !out_lists || out_lists[0].count!=RT_SUB_TRIS ||
+       !out_verts || out_verts[12].x<12.49f || out_verts[12].x>12.51f || out_verts[12].reserved!=RT_BAKED_MID_TAG)ExitProcess(168);
+    /* Mixed 3-face section (level 0 + level 1 + level 2) -> emits 4 + 9 + 25 = 38 verts, 2 + 8 + 32 = 42 tris. */
+    rt_track_level[0]=0;rt_track_level[1]=1;rt_track_level[2]=2;
+    for(UINT q=0;q<3;++q) {
+        float ox=20.0f+(float)q*2.0f;
+        sub_src_v[q*4+0]=(LitVertex){ox,      0,0,0,0xffffffff,0,0.0f,0.0f};
+        sub_src_v[q*4+1]=(LitVertex){ox+1.0f, 0,0,0,0xffffffff,0,1.0f,0.0f};
+        sub_src_v[q*4+2]=(LitVertex){ox+1.0f, 0,1,0,0xffffffff,0,1.0f,1.0f};
+        sub_src_v[q*4+3]=(LitVertex){ox,      0,1,0,0xffffffff,0,0.0f,1.0f};
+        sub_src_t[q*2+0]=(ShadowTriangle){(WORD)(q*4+2),(WORD)(q*4+1),(WORD)(q*4+0),7};
+        sub_src_t[q*2+1]=(ShadowTriangle){(WORD)(q*4+3),(WORD)(q*4+2),(WORD)(q*4+0),7};
+    }
+    sub_src_lists[0].count=6;sub_src_lists[0].triangles=sub_src_t;
+    *(LitVertex **)(sub_entry+0x48)=sub_src_v;*(UINT *)(sub_entry+0x4c)=12;*(ShadowList **)(sub_entry+0x50)=sub_src_lists;
+    rt_begin_track_frame();
+    rt_subdivide_track_entry(sub_entry,0,3);
+    out_lists=*(ShadowList **)(sub_entry+0x50);
+    out_verts=*(LitVertex **)(sub_entry+0x48);
+    if(*(UINT *)(sub_entry+0x4c)!=38u || !out_lists || out_lists[0].count!=42u ||
+       !out_verts || out_verts[4+4].x<22.49f || out_verts[4+4].x>22.51f ||
+       out_verts[4+9+12].x<24.49f || out_verts[4+9+12].x>24.51f)ExitProcess(175);
+
+    /* Verify real-time BVH ship lighting:
+     * Shared ship model rendered at ship 0 (under roof at X=500) vs ship 1 (open sun at X=4500)
+     * must shade independently into SHADE vs SUN without mutating the shared source vertices. */
+    static BYTE ship_obj[64],ship_skel[80],ship_table[15*240],ship_entries[2*96];
+    static LitVertex ship_v[5];
+    static ShadowTriangle ship_t[2];
+    static ShadowList ship_lists[32];
+    for(UINT i=0;i<sizeof(ship_obj);++i)ship_obj[i]=0;
+    for(UINT i=0;i<sizeof(ship_skel);++i)ship_skel[i]=0;
+    for(UINT i=0;i<sizeof(ship_table);++i)ship_table[i]=0;
+    for(UINT i=0;i<sizeof(ship_entries);++i)ship_entries[i]=0;
+    for(UINT i=0;i<32;++i){ship_lists[i].count=0;ship_lists[i].triangles=0;}
+    /* Top-facing hull quad in native Y-down coords (y = -0.1 above keel y = +0.1 -> normal (0,-1,0) = Y-up +Y) */
+    ship_v[0]=(LitVertex){-0.1f,-0.1f,-0.1f,0,0xffb0b0b0,0,0,0};
+    ship_v[1]=(LitVertex){ 0.1f,-0.1f,-0.1f,0,0xffb0b0b0,0,1,0};
+    ship_v[2]=(LitVertex){ 0.1f,-0.1f, 0.1f,0,0xffb0b0b0,0,1,1};
+    ship_v[3]=(LitVertex){-0.1f,-0.1f, 0.1f,0,0xffb0b0b0,0,0,1};
+    ship_v[4]=(LitVertex){ 0.0f, 0.1f, 0.0f,0,0xffb0b0b0,0,0,0};
+    ship_t[0]=(ShadowTriangle){2,1,0,0};ship_t[1]=(ShadowTriangle){3,2,0,0};
+    ship_lists[0].count=2;ship_lists[0].triangles=ship_t;
+    *(ShadowList **)(ship_obj+0x1c)=ship_lists;
+    *(BYTE **)(ship_obj+0x30)=ship_skel;
+    /* Identity skeleton rotation (4096 diagonal) */
+    ((SHORT *)ship_skel)[0]=4096;((SHORT *)ship_skel)[4]=4096;((SHORT *)ship_skel)[8]=4096;
+    /* Ship 0 under roof (500,-100,500); Ship 1 in open sun (4500,-100,500) */
+    for(UINT s=0;s<15;++s){((SHORT *)(ship_table+s*240))[0]=-1;((SHORT *)(ship_table+s*240))[1]=-1;}
+    ((SHORT *)(ship_table+0*240))[0]=0;
+    ((LONG *)(ship_table+0*240+0x40))[0]=500; ((LONG *)(ship_table+0*240+0x40))[1]=-100;((LONG *)(ship_table+0*240+0x40))[2]=500;
+    ((SHORT *)(ship_table+1*240))[0]=0;
+    ((LONG *)(ship_table+1*240+0x40))[0]=4500;((LONG *)(ship_table+1*240+0x40))[1]=-100;((LONG *)(ship_table+1*240+0x40))[2]=500;
+    BYTE *saved_ships=*(BYTE **)(image+0x518030);
+    BYTE *saved_model0=((BYTE **)(image+0x517d00))[0];
+    BYTE *saved_entries=render_entries;
+    int saved_qcount=*(int *)(image+0x53f19c);
+    *(BYTE **)(image+0x518030)=ship_table;
+    ((BYTE **)(image+0x517d00))[0]=ship_obj;
+    render_entries=ship_entries;
+    rt_begin_track_frame();
+    /* Submit ship 0 (under roof) */
+    ((LONG *)(ship_skel+0x14))[0]=500;((LONG *)(ship_skel+0x14))[1]=-100;((LONG *)(ship_skel+0x14))[2]=500;
+    *(LitVertex **)(ship_entries+0*96+0x48)=ship_v;*(UINT *)(ship_entries+0*96+0x4c)=5;
+    *(int *)(image+0x53f19c)=1;
+    rt_light_ship_entry(ship_obj,0);
+    /* Submit ship 1 (open sky, same shared model) */
+    ((LONG *)(ship_skel+0x14))[0]=4500;((LONG *)(ship_skel+0x14))[1]=-100;((LONG *)(ship_skel+0x14))[2]=500;
+    *(LitVertex **)(ship_entries+1*96+0x48)=ship_v;*(UINT *)(ship_entries+1*96+0x4c)=5;
+    *(int *)(image+0x53f19c)=2;
+    rt_light_ship_entry(ship_obj,1);
+    LitVertex *s0_v=*(LitVertex **)(ship_entries+0*96+0x48);
+    LitVertex *s1_v=*(LitVertex **)(ship_entries+1*96+0x48);
+    UINT s0_r=(s0_v[0].color>>16)&255,s1_r=(s1_v[0].color>>16)&255;
+    if(s0_v==ship_v || s1_v==ship_v || s0_v==s1_v || ship_v[0].color!=0xffb0b0b0 || ship_v[0].reserved!=0)ExitProcess(169);
+    if(s1_r<=s0_r+35 || s0_v[0].reserved!=RT_BAKED_SHADE_TAG || s1_v[0].reserved!=RT_BAKED_MID_TAG)ExitProcess(170);
+
+    /* Verify non-ship dynamic object (e.g. rescue droid / rocket) shades live under roof vs open sky,
+     * while self-lit FX objects (e.g. "flare01") are left completely untouched. */
+    static BYTE dyn_obj[64],dyn_skel[80],fx_obj[64];
+    for(UINT i=0;i<sizeof(dyn_obj);++i){dyn_obj[i]=0;fx_obj[i]=0;}
+    for(UINT i=0;i<sizeof(dyn_skel);++i)dyn_skel[i]=0;
+    copy(dyn_obj,(const BYTE *)"droid01",7);
+    copy(fx_obj,(const BYTE *)"flare01",7);
+    *(WORD *)(dyn_obj+0x18)=0x3039;*(ShadowList **)(dyn_obj+0x1c)=ship_lists;*(BYTE **)(dyn_obj+0x30)=dyn_skel;
+    *(WORD *)(fx_obj+0x18)=0x3039;*(ShadowList **)(fx_obj+0x1c)=ship_lists;*(BYTE **)(fx_obj+0x30)=dyn_skel;
+    ((SHORT *)dyn_skel)[0]=4096;((SHORT *)dyn_skel)[4]=4096;((SHORT *)dyn_skel)[8]=4096;
+    /* Place droid under roof (500,-100,500) -> SHADE */
+    ((LONG *)(dyn_skel+0x14))[0]=500;((LONG *)(dyn_skel+0x14))[1]=-100;((LONG *)(dyn_skel+0x14))[2]=500;
+    *(LitVertex **)(ship_entries+0*96+0x48)=ship_v;*(UINT *)(ship_entries+0*96+0x4c)=5;
+    *(int *)(image+0x53f19c)=1;
+    rt_light_ship_entry(dyn_obj,0);
+    /* Move droid to open sun (4500,-100,500) -> 1.0x MID (capped <=1.0x) */
+    ((LONG *)(dyn_skel+0x14))[0]=4500;((LONG *)(dyn_skel+0x14))[1]=-100;((LONG *)(dyn_skel+0x14))[2]=500;
+    *(LitVertex **)(ship_entries+1*96+0x48)=ship_v;*(UINT *)(ship_entries+1*96+0x4c)=5;
+    *(int *)(image+0x53f19c)=2;
+    rt_light_ship_entry(dyn_obj,1);
+    LitVertex *d0_v=*(LitVertex **)(ship_entries+0*96+0x48);
+    LitVertex *d1_v=*(LitVertex **)(ship_entries+1*96+0x48);
+    UINT d0_r=(d0_v[0].color>>16)&255,d1_r=(d1_v[0].color>>16)&255;
+    if(d0_v==ship_v || d1_v==ship_v || d1_r<=d0_r+35 || d0_v[0].reserved!=RT_BAKED_SHADE_TAG || d1_v[0].reserved!=RT_BAKED_MID_TAG)ExitProcess(171);
+    /* Self-lit FX object must be skipped untouched */
+    *(LitVertex **)(ship_entries+0*96+0x48)=ship_v;*(UINT *)(ship_entries+0*96+0x4c)=5;
+    *(int *)(image+0x53f19c)=1;
+    rt_light_ship_entry(fx_obj,0);
+    if(*(LitVertex **)(ship_entries+0*96+0x48)!=ship_v)ExitProcess(172);
+
+    /* Verify SCENE.PRM static vs moving detection: unmoved scenery stays untouched (O(1) skip),
+     * moved scenery (e.g. train rolling from shade into sunlight) re-lights live from unbaked RGB. */
+    rt_scn_obj_count=1;
+    for(UINT h=0;h<RT_SCN_HASH_SIZE;++h)rt_scn_hash[h]=-1;
+    UINT th=(((UINT)(UINT_PTR)dyn_obj>>4)*2654435761u)&(RT_SCN_HASH_SIZE-1u);
+    rt_scn_hash[th]=0;
+    rt_scn_objs[0].obj=dyn_obj;rt_scn_objs[0].verts=ship_v;rt_scn_objs[0].vert_count=5;
+    rt_scn_objs[0].orig_offset=0;rt_scn_objs[0].is_sign=FALSE;rt_scn_objs[0].is_translucent=FALSE;rt_scn_objs[0].has_super=FALSE;
+    ((LONG *)(dyn_skel+0x14))[0]=500;((LONG *)(dyn_skel+0x14))[1]=-100;((LONG *)(dyn_skel+0x14))[2]=500;
+    copy(rt_scn_objs[0].baked_skel,dyn_skel,18);
+    copy(rt_scn_objs[0].baked_skel+18,dyn_skel+0x14,12);
+    for(UINT k=0;k<5;++k){rt_scn_orig_rgb[k]=0xffb0b0b0;rt_scn_emissive[k]=0;}
+    /* Unmoved -> must skip (pointer unchanged) */
+    *(LitVertex **)(ship_entries+0*96+0x48)=ship_v;*(UINT *)(ship_entries+0*96+0x4c)=5;
+    *(int *)(image+0x53f19c)=1;
+    rt_light_ship_entry(dyn_obj,0);
+    if(*(LitVertex **)(ship_entries+0*96+0x48)!=ship_v)ExitProcess(173);
+    /* Moved into open sun (4500,-100,500) -> must re-light live into 1.0x MID */
+    ((LONG *)(dyn_skel+0x14))[0]=4500;
+    rt_light_ship_entry(dyn_obj,0);
+    LitVertex *mv_v=*(LitVertex **)(ship_entries+0*96+0x48);
+    if(mv_v==ship_v || mv_v[0].reserved!=RT_BAKED_MID_TAG)ExitProcess(174);
+
+    /* Verify camera-skeleton boundary: SCENE.PRM objects have skel->super == camPos -> camRoot.
+     * rt_skeleton_matrix must stop before camPos so world coords ignore camera translation/rotation,
+     * and static scenery attached to camPos must never re-light as the camera moves. */
+    static BYTE cam_pos_sk[80],cam_root_sk[80];
+    for(UINT i=0;i<80;++i){cam_pos_sk[i]=0;cam_root_sk[i]=0;}
+    ((SHORT *)cam_pos_sk)[0]=4096;((SHORT *)cam_pos_sk)[4]=4096;((SHORT *)cam_pos_sk)[8]=4096;
+    ((LONG *)(cam_pos_sk+0x14))[0]=-40960;((LONG *)(cam_pos_sk+0x14))[2]=-81920;
+    *(BYTE **)(cam_pos_sk+0x44)=cam_root_sk;
+    /* 90-deg yaw on cam_root_sk */
+    ((SHORT *)cam_root_sk)[2]=4096;((SHORT *)cam_root_sk)[4]=4096;((SHORT *)cam_root_sk)[6]=-4096;
+    BYTE *saved_campos=*(BYTE **)(image+0x517bf0),*saved_camroot=*(BYTE **)(image+0x518040);
+    *(BYTE **)(image+0x517bf0)=cam_pos_sk;*(BYTE **)(image+0x518040)=cam_root_sk;
+    *(BYTE **)(dyn_skel+0x44)=cam_pos_sk;
+    ((LONG *)(dyn_skel+0x14))[0]=8192;((LONG *)(dyn_skel+0x14))[1]=0;((LONG *)(dyn_skel+0x14))[2]=4096;
+    float wm[16];
+    if(!rt_is_camera_skeleton(cam_pos_sk) || !rt_is_camera_skeleton(cam_root_sk))ExitProcess(176);
+    if(!rt_skeleton_matrix(wm,dyn_skel,0) || wm[12]<1.99f || wm[12]>2.01f || wm[14]<0.99f || wm[14]>1.01f)ExitProcess(177);
+    if(rt_skeleton_matrix(wm,cam_pos_sk,0) || rt_skeleton_matrix(wm,cam_root_sk,0))ExitProcess(178);
+    /* Static SCENE.PRM object with skel->super == cam_pos_sk keeps has_super == FALSE and skips live re-light */
+    rt_scn_objs[0].has_super=(*(const BYTE *const *)(dyn_skel+0x44)!=0 && !rt_is_camera_skeleton(*(const BYTE *const *)(dyn_skel+0x44)));
+    copy(rt_scn_objs[0].baked_skel,dyn_skel,18);
+    copy(rt_scn_objs[0].baked_skel+18,dyn_skel+0x14,12);
+    ((LONG *)(cam_pos_sk+0x14))[0]=-99999; /* camera moves; building did not */
+    *(LitVertex **)(ship_entries+0*96+0x48)=ship_v;*(UINT *)(ship_entries+0*96+0x4c)=5;
+    *(int *)(image+0x53f19c)=1;
+    rt_light_ship_entry(dyn_obj,0);
+    if(rt_scn_objs[0].has_super || *(LitVertex **)(ship_entries+0*96+0x48)!=ship_v)ExitProcess(179);
+
+    /* Verify distant static geometry split interpolation (SO(3) SLERP + world-space split):
+     * A building 200,000 units away rotated by 15 deg sweeps >12 float units in camera space
+     * (exceeding distance>4) yet must interpolate smoothly along the circular arc matching the track. */
+    BOOL saved_ref_act=refresh_active,saved_pose_v=refresh_pose_valid;
+    DWORD saved_ep=refresh_epoch,saved_fr=refresh_frame;
+    float saved_alpha=refresh_alpha;
+    refresh_active=TRUE;refresh_race=TRUE;*(DWORD *)(image+0x8c98c)=1;
+    for(UINT i=0;i<3;++i){camera_previous[i]=0;camera_current[i]=0;}
+    refresh_pose_valid=TRUE;
+    ((LONG *)(cam_pos_sk+0x14))[0]=0;((LONG *)(cam_pos_sk+0x14))[1]=0;((LONG *)(cam_pos_sk+0x14))[2]=0;
+    ((LONG *)(dyn_skel+0x14))[0]=200000;((LONG *)(dyn_skel+0x14))[1]=0;((LONG *)(dyn_skel+0x14))[2]=0;
+    /* Frame 1 (epoch 100): cam_root identity (0 deg yaw) */
+    for(UINT i=0;i<9;++i)((SHORT *)cam_root_sk)[i]=0;
+    ((SHORT *)cam_root_sk)[0]=4096;((SHORT *)cam_root_sk)[4]=4096;((SHORT *)cam_root_sk)[8]=4096;
+    refresh_epoch=100;refresh_frame=1000;refresh_alpha=1.0f;
+    float m_init[16];
+    if(!precise_transform(m_init,dyn_skel,0))ExitProcess(180);
+    /* Frame 2 (epoch 101, alpha=0.5): cam_root rotated 15 deg around Y (cos=3956, sin=1060) */
+    ((SHORT *)cam_root_sk)[0]=3956;((SHORT *)cam_root_sk)[2]=1060;
+    ((SHORT *)cam_root_sk)[6]=-1060;((SHORT *)cam_root_sk)[8]=3956;
+    refresh_epoch=101;refresh_frame=1001;refresh_alpha=0.5f;
+    float m_half[16],m_track[16];
+    if(!precise_transform(m_half,dyn_skel,0) || !precise_transform(m_track,cam_root_sk,0))ExitProcess(181);
+    /* Check circular arc: radius preserved (~48.828f) and matches track transform of (200000/4096,0,0) */
+    float wx=200000.0f/4096.0f;
+    float tx=wx*m_track[0]+m_track[12],tz=wx*m_track[2]+m_track[14];
+    float rad=refresh_sqrt(m_half[12]*m_half[12]+m_half[14]*m_half[14]);
+    float dx_t=m_half[12]-tx,dz_t=m_half[14]-tz;
+    if(dx_t<-0.01f || dx_t>0.01f || dz_t<-0.01f || dz_t>0.01f)ExitProcess(182);
+    if(rad<wx-0.02f || rad>wx+0.02f || m_half[14]>-3.0f || m_half[14]<-9.0f)ExitProcess(183);
+    *(BYTE **)(dyn_skel+0x44)=0;
+    *(BYTE **)(image+0x517bf0)=saved_campos;*(BYTE **)(image+0x518040)=saved_camroot;
+    refresh_active=saved_ref_act;refresh_pose_valid=saved_pose_v;
+    refresh_epoch=saved_ep;refresh_frame=saved_fr;refresh_alpha=saved_alpha;
+
+    /* Verify lock-on reticle target_line emits aspect-correct uniform-width mitered square
+     * at 45 deg on Wipeout2097's real 640x480 logical viewport stretched to 16:9 (ui_x=0.75, ui_y=1.0),
+     * and smoothly tracks interpolated glow_ship_matrix center/radius across sub-frames. */
+    static BYTE ret_buf[0x3a000];
+    BYTE *saved_vbuf=*(BYTE **)(image+0x87038);
+    float saved_w=*(float *)(image+0xaf0b4),saved_h=*(float *)(image+0xc8630);
+    float saved_ux=ui_x,saved_uy=ui_y;
+    BOOL saved_inst=installed;
+    QuadFn saved_tline=old_target_line;
+    *(BYTE **)(image+0x87038)=ret_buf;
+    *(UINT *)(ret_buf+0x39214)=0;
+    *(float *)(image+0xaf0b4)=640.0f;*(float *)(image+0xc8630)=480.0f;
+    ui_x=0.75f;ui_y=1.0f;installed=TRUE;
+    /* Populate bank 0 with a 45-deg square (radius ~19.8 in 320x240 around (160,120)) */
+    BYTE *rb0=image+0x5163c0;
+    SHORT rx[4]={174,174,146,146},ry[4]={134,106,106,134};
+    for(UINT s=0;s<4;++s){
+        *(SHORT *)(rb0+s*16+8)=rx[s];*(SHORT *)(rb0+s*16+10)=ry[s];
+        *(SHORT *)(rb0+s*16+12)=rx[(s+1)&3];*(SHORT *)(rb0+s*16+14)=ry[(s+1)&3];
+    }
+    reticle_bank[0].angle=0.78539816f; /* exactly 45 deg */
+    reticle_bank[0].valid=TRUE;
+    reticle_bank[0].live_pos=FALSE;
+    old_target_line=fixture_target_line;
+    for(UINT s=0;s<4;++s)target_line(0.11f,rb0+s*16,1);
+    TLVertex *rv=(TLVertex *)(ret_buf+0xa410);
+    /* Map 640x480 logical TLVertex coords to 3840x2160 (16:9 4K) physical pixels (sx=6.0, sy=4.5):
+     * Every side must have identical physical length (1:1 square) and uniform stroke (0.55*9 = 4.95 px). */
+    float side0_phys=0.0f;
+    for(UINT s=0;s<4;++s) {
+        TLVertex *e=rv+s*4,*en=rv+((s+1)&3)*4;
+        float ex=(e[2].x-e[0].x)*6.0f,ey=(e[2].y-e[0].y)*4.5f;
+        float elen=refresh_sqrt(ex*ex+ey*ey);
+        if(s==0)side0_phys=elen;
+        else if(elen<side0_phys-0.1f || elen>side0_phys+0.1f)ExitProcess(184);
+        float vx=(e[1].x-e[0].x)*6.0f,vy=(e[1].y-e[0].y)*4.5f;
+        float perp=ex*vy-ey*vx;if(perp<0)perp=-perp;
+        float width_px=elen>1e-3f?perp/elen:0.0f;
+        if(width_px<4.85f || width_px>5.05f)ExitProcess(184);
+        float mx=e[2].x-en[0].x,my=e[2].y-en[0].y;
+        if(mx<-0.01f || mx>0.01f || my<-0.01f || my>0.01f)ExitProcess(185);
+    }
+    reticle_bank[0].valid=FALSE;
+
+    /* Verify ship_effects preserves active bank/trail brightness on ui_steps == 0
+     * and projects live interpolated glow_ship_matrix into smooth float center/radius. */
+    void (__cdecl *saved_eff)(void *)=old_ship_effects;
+    DWORD saved_uisteps=ui_steps,saved_angstep=ui_angle_step,saved_spin=*(DWORD *)(image+0x8c96c);
+    BYTE saved_bank=image[0x8c974];SHORT saved_timer=*(SHORT *)(image+0x8bb9c),saved_own=*(SHORT *)(image+0x664820);
+    refresh_active=TRUE;refresh_race=TRUE;*(DWORD *)(image+0x8c98c)=1;*(DWORD *)(image+0x89cb0)=0;
+    *(SHORT *)(image+0x664820)=0;
+    ship_table[0*240+0xb8]=2;ship_table[0*240+0xbb]=1;
+    *(WORD *)(ship_table+1*240+0x94)=1600;
+    *(SHORT *)(image+0x8c970)=1;*(SHORT *)(image+0x8bb9c)=10;
+    image[0x8c974]=2;*(DWORD *)(image+0x8c96c)=1000;
+    /* Bank 2 = fresh square (x0=123), Bank 3 = stale square (x0=999), Bank 1 = trail (green=140) */
+    *(SHORT *)(image+0x5163c0+2*64+8)=123;image[0x5163c5+2*64]=224;
+    *(SHORT *)(image+0x5163c0+3*64+8)=999;image[0x5163c5+3*64]=56;
+    image[0x5163c5+1*64]=140;
+    /* Identity view + simple 16:9 projection + interpolated target ship 1 at camera (0.25, 0.0, 1.0) */
+    float *view_m=(float *)(image+0x8b210),*proj_m=(float *)(image+0x8b190);
+    for(UINT i=0;i<16;++i){view_m[i]=0;proj_m[i]=0;glow_ship_matrix[1][i]=0;}
+    view_m[0]=view_m[5]=view_m[10]=view_m[15]=1.0f;
+    proj_m[0]=0.375f;proj_m[5]=0.5f;proj_m[10]=1.0f;proj_m[14]=-0.1f;
+    glow_ship_matrix[1][0]=glow_ship_matrix[1][5]=glow_ship_matrix[1][10]=glow_ship_matrix[1][15]=1.0f;
+    glow_ship_matrix[1][12]=0.25f;glow_ship_matrix[1][13]=0.0f;glow_ship_matrix[1][14]=1.0f;
+    glow_ship_frame[1]=refresh_frame;glow_ship_valid[1]=TRUE;
+    ui_steps=0;ui_angle_step=23;lockon_drawn_green=0;
+    old_ship_effects=fixture_lockon_effects;
+    ship_effects(0);
+    if(image[0x8c974]!=2 || *(SHORT *)(image+0x5163c0+2*64+8)!=123)ExitProcess(186);
+    if(lockon_drawn_green!=140 || image[0x5163c5+1*64]!=140)ExitProcess(187);
+    /* Expected live cx = (0.25*0.375/1.0*2 + 1)*160 = 190.0f, cy = 120.0f */
+    if(!reticle_bank[2].valid || !reticle_bank[2].live_pos ||
+       reticle_bank[2].cx<189.9f || reticle_bank[2].cx>190.1f ||
+       reticle_bank[2].cy<119.9f || reticle_bank[2].cy>120.1f)ExitProcess(188);
+    /* target_line on bank 2 must center at live scx = 190*2 = 380, ignoring stale integer bank corners */
+    *(UINT *)(ret_buf+0x39214)=0;
+    for(UINT s=0;s<4;++s)target_line(0.11f,image+0x5163c0+2*64+s*16,1);
+    float live_cx=0.25f*(rv[0].x+rv[4].x+rv[8].x+rv[12].x);
+    if(live_cx<379.5f || live_cx>380.5f)ExitProcess(189);
+
+    /* Far-distance reticle test: DrawShips skips DrawObject beyond distance/8 >= 0x4b0
+     * so glow_ship_valid[1] is FALSE. Verify project_ship_reticle still smoothly interpolates
+     * world ship pose through interpolated camera at z = 40960 (10.0 D3D units, far beyond 2.34). */
+    glow_ship_valid[1]=FALSE;
+    static BYTE far_cam_pos[0x50],far_cam_root[0x50];
+    for(UINT i=0;i<0x50;++i)far_cam_pos[i]=far_cam_root[i]=0;
+    ((SHORT *)far_cam_pos)[0]=4096;((SHORT *)far_cam_pos)[4]=4096;((SHORT *)far_cam_pos)[8]=4096;
+    ((SHORT *)far_cam_root)[0]=4096;((SHORT *)far_cam_root)[4]=4096;((SHORT *)far_cam_root)[8]=4096;
+    *(BYTE **)(far_cam_pos+0x44)=far_cam_root;
+    *(BYTE **)(image+0x517bf0)=far_cam_pos;*(BYTE **)(image+0x518040)=far_cam_root;
+    refresh_pose_valid=TRUE;
+    for(UINT i=0;i<3;++i){camera_previous[i]=0;camera_current[i]=0;}
+    ship_previous[1][0]=0.0f;ship_previous[1][1]=0.0f;ship_previous[1][2]=40960.0f;
+    ship_current[1][0]=8192.0f;ship_current[1][1]=0.0f;ship_current[1][2]=40960.0f;
+    refresh_alpha=0.25f;
+    ship_effects(0);
+    /* At alpha=0.25: wx = 0.5, wz = 10.0 -> px = (0.5*0.375/10.0*2 + 1)*160 = 166.0f */
+    if(!reticle_bank[2].valid || !reticle_bank[2].live_pos ||
+       reticle_bank[2].cx<165.9f || reticle_bank[2].cx>166.1f ||
+       reticle_bank[2].cy<119.9f || reticle_bank[2].cy>120.1f)ExitProcess(190);
+    refresh_alpha=0.75f;
+    ship_effects(0);
+    /* At alpha=0.75: wx = 1.5, wz = 10.0 -> px = (1.5*0.375/10.0*2 + 1)*160 = 178.0f */
+    if(!reticle_bank[2].valid || !reticle_bank[2].live_pos ||
+       reticle_bank[2].cx<177.9f || reticle_bank[2].cx>178.1f)ExitProcess(191);
+
+    *(BYTE **)(image+0x517bf0)=saved_campos;*(BYTE **)(image+0x518040)=saved_camroot;
+    refresh_pose_valid=saved_pose_v;refresh_alpha=saved_alpha;
+
+    glow_ship_valid[1]=FALSE;reticle_bank[2].valid=FALSE;
+    old_target_line=saved_tline;
+    *(BYTE **)(image+0x87038)=saved_vbuf;
+    *(float *)(image+0xaf0b4)=saved_w;*(float *)(image+0xc8630)=saved_h;
+    ui_x=saved_ux;ui_y=saved_uy;installed=saved_inst;
+    old_ship_effects=saved_eff;ui_steps=saved_uisteps;ui_angle_step=saved_angstep;
+    *(DWORD *)(image+0x8c96c)=saved_spin;image[0x8c974]=saved_bank;
+    *(SHORT *)(image+0x8bb9c)=saved_timer;*(SHORT *)(image+0x664820)=saved_own;
+    refresh_active=saved_ref_act;
+
+    /* Verify softened Purkinje saturation floor (~0.82x = 210/256 instead of steep 0.66x) */
+    ui_hd_scale_saturation((const BYTE[]) {20, 20, 120, 255}, ret_buf, 1, 0.82f);
+    if(ret_buf[2]<104 || ret_buf[2]>112)ExitProcess(188);
+
+    rt_scn_obj_count=0;
+
+    *(BYTE **)(image+0x518030)=saved_ships;
+    ((BYTE **)(image+0x517d00))[0]=saved_model0;
+    render_entries=saved_entries;
+    *(int *)(image+0x53f19c)=saved_qcount;
     *(WORD *)(image+0xc8620)=saved_sets;
     *(BYTE ***)(image+0x6650fc)=saved_objs;
     *(BYTE **)(image+0x65f794)=saved_track;*(BYTE **)(image+0x517958)=saved_cfg;

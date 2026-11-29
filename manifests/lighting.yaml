@@ -1,49 +1,49 @@
-# WO4K Lighting & Multi-Bounce Baked Ray Tracing Configuration
+# WO4K Per-Track Lighting Configuration
 #
 # Pure lighting parameters only — all original game color tones and hues are
 # preserved untouched (zero tinting, zero split-toning, zero hue shifts).
 # Loaded by runtime/wohr.dll and hot-reloaded automatically while racing (~0.5 s).
 #
-# Global legacy controls (reset to neutral; the PC D3D1 /255 vs PS1 /128
-# brightness gap is compensated cleanly per track via exposure below):
-#   shadows:        0..300  (0 = neutral; legacy shadow lift curve)
-#   highlights:     0..300  (100 = neutral; legacy highlight gain above midpoint)
+# Shadow lift & highlight curve (monotonic, preserves pure black & white):
+#   shadows:        0..300  (0 = neutral; lifts dark shadows cleanly without crushing)
+#   highlights:     0..300  (100 = neutral; upper-half highlight gain)
 #
 # Per-track scene lighting (hue-preserving scalar curve on opaque world geometry;
 # never touches HUD, text, exhaust trails, or blended sprites):
-#   exposure:       linear intensity multiplier (~1.90 matches PS1 MODULATE2X)
-#   contrast:       S-curve contrast around mid-grey (1.0 = neutral, >1 = punchier)
-#   gamma:          midtone power curve (1.0 = neutral, <1 = brighter mids, >1 = deeper darks)
+#   exposure:       linear intensity multiplier
+#   contrast:       S-curve contrast around mid-grey (1.0 = neutral, zero shadow crush)
+#   gamma:          midtone power curve (<1 = open, readable shadows; 1.0 = neutral)
 #   sky_exposure:   hue-preserving sky dome intensity multiplier (1.0 = neutral;
 #                   restores Sagarmatha's 42% and Valparaiso's 34% crushed skies)
 #
-# Per-track multi-bounce baked BVH ray tracing (pure C, runs on track load
-# across 4 worker threads, zero runtime FPS overhead):
+# Per-track pure-white directional sun + hemisphere shading on TRACK.TRF normals
+# (original baked luminance acts as an occlusion mask so tunnels stay dark):
+#   track_boost:    road/wall brightness balance before directional sunlight
+#   sun_dir:        [X, Y, Z] direction toward the light source (Y is up)
+#   sun_strength:   0.0 = off, >0 = gentle directional light on facing slopes/walls
+#   sky_strength:   0.0..1.0 hemisphere separation between sky-facing & shaded walls
+#   shadow_depth:   0.0..1.0 brightness floor of shaded walls under hemisphere light
+#   shadow_floor:   0..1 baked luminance below which sun is occluded (tunnels)
+#   shadow_ceil:    0..1 baked luminance above which sun reaches full strength
+#
+# Dynamic saturation (Purkinje-only, strictly capped <= 1.00x native saturation):
+#   rt_dynamic_sat: true | false (0.66x deep shade / 0.84x soft shade / 1.00x lit)
+#
+# Multi-bounce BVH ray tracing (pure C, baked once on track load across 4 threads):
 #   rt_mode:        off | day_full | day_preserve | night_local
-#                   - day_full:     full RT sun cast shadows + sky ambient + contact AO + 4-bounce GI
-#                   - day_preserve: preserves authored pools + layers authored-sun RT shadows & AO
-#                   - night_local:  zero fake sun; extracts real 3D area lights from original
-#                                   bright lamps/signs/pools + night ambient + contact AO + 4-bounce GI
-#   rt_bounces:     1..4 radiosity bounces (+ final gather = 2..5 total bounces; default 3 -> 4 total)
-#   rt_sun_boost:   direct sunlit intensity scalar
-#   rt_sky_fill:    hemisphere sky/environment ambient lighting fill (keeps shadows luminous)
-#   rt_gi_bounce:   multi-bounce indirect global illumination strength
-#   rt_sun_cone:    soft-penumbra solar disc radius (radians, ~0.06 = 3.4 deg)
-#   rt_dynamic_sat: true | false — real-life light-based saturation (Purkinje shade 0.66x
-#                   to Hunt sunlight 1.22x + highlight roll-off, strictly zero hue shift)
 
 defaults:
-  shadows: 0
+  shadows: 65
   highlights: 100
-  exposure: 1.90
-  contrast: 1.08
-  gamma: 1.00
+  exposure: 1.70
+  contrast: 1.00
+  gamma: 0.90
   sky_exposure: 1.00
   track_boost: 1.00
   sun_dir: [0.45, 0.72, 0.52]
   sun_strength: 0.00
   sky_strength: 0.00
-  shadow_depth: 0.55
+  shadow_depth: 0.82
   shadow_floor: 0.06
   shadow_ceil: 0.22
   rt_mode: day_preserve
@@ -56,15 +56,13 @@ defaults:
 
 tracks:
   # TRACK01 — Talon's Reach
-  # Iconic industrial fortress & tunnel spectacle: preserves Psygnosis's bright
-  # pools with balanced ambient fill, crisp contact AO, and 4-bounce GI.
   talons_reach:
-    exposure: 1.92
-    contrast: 1.08
-    gamma: 1.00
+    shadows: 65
+    exposure: 1.72
+    contrast: 1.00
+    gamma: 0.90
     sun_dir: [0.84, 0.52, -0.12]
     rt_mode: day_preserve
-    rt_bounces: 3
     rt_sun_boost: 0.90
     rt_sky_fill: 0.78
     rt_gi_bounce: 0.58
@@ -72,23 +70,20 @@ tracks:
     rt_dynamic_sat: true
 
   # TRACK08 — Sagarmatha
-  # Sunlit Himalayan alpine peaks: bright alpine sky ambient keeps mountain
-  # shadows airy and crisp while snow/rock 4-bounce GI and contact AO ground
-  # every kerb, ridge, and bridge.
   sagarmatha:
-    exposure: 2.10
-    contrast: 1.16
-    gamma: 0.98
-    sky_exposure: 2.05
-    track_boost: 1.12
-    sun_dir: [0.68, 0.50, 0.54]
-    sun_strength: 0.95
-    sky_strength: 0.55
-    shadow_depth: 0.45
+    shadows: 80
+    exposure: 1.78
+    contrast: 1.00
+    gamma: 0.86
+    sky_exposure: 1.95
+    track_boost: 1.18
+    sun_dir: [0.64, 0.60, 0.48]
+    sun_strength: 0.42
+    sky_strength: 0.22
+    shadow_depth: 0.82
     shadow_floor: 0.07
     shadow_ceil: 0.20
     rt_mode: day_full
-    rt_bounces: 3
     rt_sun_boost: 1.15
     rt_sky_fill: 0.84
     rt_gi_bounce: 0.68
@@ -96,23 +91,20 @@ tracks:
     rt_dynamic_sat: true
 
   # TRACK13 — Valparaiso
-  # Sun-drenched tropical jungle circuit: restores crushed 34% sky dome,
-  # luminous tropical sky ambient in cliff & cave shadows, crisp contact AO,
-  # 4-bounce GI, and Purkinje/Hunt dynamic saturation.
   valparaiso:
-    exposure: 2.20
-    contrast: 1.15
-    gamma: 0.96
-    sky_exposure: 2.25
-    track_boost: 0.92
-    sun_dir: [0.62, 0.56, -0.55]
-    sun_strength: 0.90
-    sky_strength: 0.55
-    shadow_depth: 0.45
+    shadows: 95
+    exposure: 1.78
+    contrast: 1.00
+    gamma: 0.84
+    sky_exposure: 2.15
+    track_boost: 1.15
+    sun_dir: [0.60, 0.62, -0.50]
+    sun_strength: 0.38
+    sky_strength: 0.22
+    shadow_depth: 0.82
     shadow_floor: 0.07
     shadow_ceil: 0.20
     rt_mode: day_full
-    rt_bounces: 3
     rt_sun_boost: 1.16
     rt_sky_fill: 0.86
     rt_gi_bounce: 0.66
@@ -120,22 +112,19 @@ tracks:
     rt_dynamic_sat: true
 
   # TRACK20 — Phenitia Park
-  # Glowing golden-hour coastal sunset: relies heavily on luminous ambient sky
-  # dome light & 4-bounce warm bounce so sunset shadows stay rich, bright, and
-  # readable rather than crushed, with crisp contact AO grounding walls & kerbs.
   phenitia_park:
-    exposure: 2.02
-    contrast: 1.10
-    gamma: 0.96
-    track_boost: 1.18
-    sun_dir: [0.76, 0.44, 0.48]
-    sun_strength: 0.72
-    sky_strength: 0.45
-    shadow_depth: 0.55
+    shadows: 85
+    exposure: 1.75
+    contrast: 1.00
+    gamma: 0.86
+    track_boost: 1.12
+    sun_dir: [0.76, 0.42, 0.49]
+    sun_strength: 0.35
+    sky_strength: 0.20
+    shadow_depth: 0.84
     shadow_floor: 0.06
     shadow_ceil: 0.22
     rt_mode: day_full
-    rt_bounces: 3
     rt_sun_boost: 0.92
     rt_sky_fill: 1.14
     rt_gi_bounce: 0.78
@@ -143,54 +132,59 @@ tracks:
     rt_dynamic_sat: true
 
   # TRACK02 — Gare d'Europa
-  # Midnight European rail cathedral: zero fake sun; up to 256 extracted local
-  # area lights, balanced night ambient fill, crisp pylon/kerb contact AO, and
-  # 4-bounce colored GI.
   gare_deuropa:
-    exposure: 1.95
-    contrast: 1.08
-    gamma: 0.98
+    shadows: 60
+    exposure: 1.74
+    contrast: 1.00
+    gamma: 0.90
     rt_mode: night_local
-    rt_bounces: 3
     rt_sky_fill: 0.35
     rt_gi_bounce: 0.60
     rt_dynamic_sat: true
 
   # TRACK17 — Odessa Keys
-  # Nocturnal industrial harbor: zero fake sun; extracted port floodlights &
-  # neon pools with crisp harbor contact AO, night sky ambient, and 4-bounce GI.
   odessa_keys:
-    exposure: 1.95
-    contrast: 1.08
-    gamma: 0.98
+    shadows: 60
+    exposure: 1.74
+    contrast: 1.00
+    gamma: 0.90
     rt_mode: night_local
-    rt_bounces: 3
     rt_sky_fill: 0.38
     rt_gi_bounce: 0.62
     rt_dynamic_sat: true
 
   # TRACK06 — Vostok Island
-  # Starry arctic night: crisp snow/sky ambient fill, grounded cavern contact
-  # AO, extracted tunnel/beacon area lights, and 4-bounce GI.
   vostok_island:
-    exposure: 2.00
-    contrast: 1.12
-    gamma: 1.00
+    shadows: 70
+    exposure: 1.76
+    contrast: 1.00
+    gamma: 0.88
+    track_boost: 1.14
+    sun_dir: [-0.55, 0.52, 0.65]
+    sun_strength: 0.25
+    sky_strength: 0.18
+    shadow_depth: 0.84
+    shadow_floor: 0.08
+    shadow_ceil: 0.24
     rt_mode: night_local
-    rt_bounces: 3
     rt_sky_fill: 0.42
     rt_gi_bounce: 0.68
     rt_dynamic_sat: true
 
   # TRACK07 — Spilskinanke
-  # Brooding industrial night: balanced ambient fill so gothic steel detail
-  # reads clearly, crisp contact AO at wall bases, local pools & 4-bounce GI.
   spilskinanke:
-    exposure: 2.00
-    contrast: 1.12
-    gamma: 1.00
+    shadows: 70
+    exposure: 1.76
+    contrast: 1.00
+    gamma: 0.88
+    track_boost: 1.14
+    sun_dir: [0.60, 0.45, -0.66]
+    sun_strength: 0.25
+    sky_strength: 0.18
+    shadow_depth: 0.84
+    shadow_floor: 0.06
+    shadow_ceil: 0.22
     rt_mode: night_local
-    rt_bounces: 3
     rt_sky_fill: 0.42
     rt_gi_bounce: 0.65
     rt_dynamic_sat: true

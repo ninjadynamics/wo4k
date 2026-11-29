@@ -20,9 +20,7 @@
  *    edit (~120-220 ms across 4 threads) and reuses pre-allocated pools.
  */
 
-#define RT_BAKED_SHADE_TAG 0x574f5253u /* 'WORS': RT baked + Purkinje shade saturation */
-#define RT_BAKED_MID_TAG   0x574f524du /* 'WORM': RT baked + neutral 1.0x saturation */
-#define RT_BAKED_SUN_TAG   0x574f5248u /* 'WORH': RT baked + Hunt sunlit saturation */
+/* RT_BAKED_*_TAG and rt_dyn_sat_active are declared in scene_lighting.c */
 
 #define RT_SUB 4u
 #define RT_GRID (RT_SUB + 1u)
@@ -33,9 +31,14 @@
 #define RT_MAX_LIGHTS 256u
 #define RT_MAX_SCN_OBJS 1024u
 #define RT_MAX_SCN_VERTS 65536u
-#define RT_FRAME_MAX_VERTS 131072u
-#define RT_FRAME_MAX_TRIS 163840u
+#define RT_FRAME_MAX_VERTS 196608u
+#define RT_FRAME_MAX_TRIS 262144u
 #define RT_FRAME_MAX_SECTIONS 1024u
+#define RT_SHIP_FRAME_VERTS 32768u
+#define RT_SHIP_NORM_MODELS 128u
+#define RT_SHIP_NORM_MAXV 1024u
+#define RT_DYN_SMOOTH_SLOTS 48u
+#define RT_SCN_HASH_SIZE 2048u
 #define RT_WORKERS 4u
 
 typedef struct RtVec3 { float x, y, z; } RtVec3;
@@ -67,6 +70,9 @@ typedef struct RtScnObjRef {
     UINT orig_offset;
     BOOL is_sign;
     BOOL is_translucent;
+    BOOL has_super;
+    BYTE baked_skel[30]; /* 18-byte rot + 12-byte pos for O(1) static vs moving check */
+    float baked_m[16];
 } RtScnObjRef;
 
 /* Persistent VirtualAlloc pools (allocated once on first race, reused cleanly). */
@@ -86,19 +92,43 @@ static RtVec3 *rt_scn_world;  /* scratch world-space positions for active scener
 static RtVec3 *rt_scn_norms;  /* scratch smooth normals for active scenery objects */
 static BYTE *rt_scn_emissive; /* per-vertex emissive flag for active scenery objects */
 
-/* Per-frame 4x4 track subdivision submission buffers */
+/* Per-frame track subdivision & live RT ship lighting submission buffers */
 static LitVertex *rt_frame_verts;
 static ShadowTriangle *rt_frame_tris;
 static ShadowList *rt_frame_lists;
+static LitVertex *rt_ship_verts;
 static UINT rt_frame_vert_used;
 static UINT rt_frame_tri_used;
 static UINT rt_frame_sec_used;
+static UINT rt_ship_vert_used;
+
+typedef struct RtShipNormModel {
+    const BYTE *obj;
+    UINT vert_count;
+    RtVec3 local_ctr;
+    float local_rad;
+} RtShipNormModel;
+static RtShipNormModel rt_ship_norm_models[RT_SHIP_NORM_MODELS];
+static RtVec3 *rt_ship_norm_pool; /* RT_SHIP_NORM_MODELS * RT_SHIP_NORM_MAXV */
+static UINT rt_ship_norm_count;
+
+/* Per-object temporal smoothing (0..14 = ships, 15..47 = moving props/trains/drones/weapons) */
+typedef struct RtDynSmooth {
+    const BYTE *obj;
+    const BYTE *skel;
+    RtVec3 pos;
+    float sun, sky;
+    float gi[3], gnd[3];
+    BOOL valid;
+} RtDynSmooth;
+static RtDynSmooth rt_dyn_smooth[RT_DYN_SMOOTH_SLOTS];
+static SHORT rt_scn_hash[RT_SCN_HASH_SIZE]; /* O(1) object ptr -> rt_scn_objs index (-1 = not scenery) */
 
 static RtLocalLight rt_lights[RT_MAX_LIGHTS];
 static RtScnObjRef rt_scn_objs[RT_MAX_SCN_OBJS];
 static UINT rt_tri_count, rt_node_count, rt_light_count;
 static UINT rt_scn_obj_count, rt_scn_vert_total, rt_road_count;
-static BOOL rt_pools_ready, rt_baked_valid, rt_dyn_sat_active;
+static BOOL rt_pools_ready, rt_baked_valid;
 static const BYTE *rt_baked_track_ptr;
 static const BYTE *rt_baked_scn_head;
 static UINT rt_baked_face_count;
@@ -181,11 +211,21 @@ static BOOL rt_ci_has(const char *hay, const char *needle) {
 static BOOL rt_is_non_caster(const char *name) {
     return rt_ci_has(name, "camera")   || rt_ci_has(name, "zeppelin") ||
            rt_ci_has(name, "agunit")   || rt_ci_has(name, "quetza")   ||
-           rt_ci_has(name, "alphabill")|| rt_ci_has(name, "wfall")    ||
-           rt_ci_has(name, "twat")     || rt_ci_has(name, "water")    ||
-           rt_ci_has(name, "glass")    || rt_ci_has(name, "lightbox") ||
-           rt_ci_has(name, "flare")    || rt_ci_has(name, "beam")     ||
-           rt_ci_has(name, "glow");
+           rt_ci_has(name, "train")    || rt_ci_has(name, "alphabill")||
+           rt_ci_has(name, "wfall")    || rt_ci_has(name, "twat")     ||
+           rt_ci_has(name, "water")    || rt_ci_has(name, "glass")    ||
+           rt_ci_has(name, "lightbox") || rt_ci_has(name, "flare")    ||
+           rt_ci_has(name, "beam")     || rt_ci_has(name, "glow");
+}
+static BOOL rt_is_self_lit_fx(const char *name) {
+    return rt_ci_has(name, "flare")  || rt_ci_has(name, "beam")   ||
+           rt_ci_has(name, "glow")   || rt_ci_has(name, "spark")  ||
+           rt_ci_has(name, "fire")   || rt_ci_has(name, "explo")  ||
+           rt_ci_has(name, "shield") || rt_ci_has(name, "plasma") ||
+           rt_ci_has(name, "laser")  || rt_ci_has(name, "ebolt")  ||
+           rt_ci_has(name, "quake")  || rt_ci_has(name, "alpha")  ||
+           rt_ci_has(name, "light")  || rt_ci_has(name, "lamp")   ||
+           rt_ci_has(name, "sign")   || rt_ci_has(name, "board");
 }
 static BOOL rt_is_sign_name(const char *name) {
     return rt_ci_has(name, "board")  || rt_ci_has(name, "sign")   ||
@@ -229,10 +269,13 @@ static BOOL rt_ensure_pools(void) {
     rt_frame_verts = (LitVertex *)rt_valloc(RT_FRAME_MAX_VERTS * sizeof(LitVertex));
     rt_frame_tris  = (ShadowTriangle *)rt_valloc(RT_FRAME_MAX_TRIS * sizeof(ShadowTriangle));
     rt_frame_lists = (ShadowList *)rt_valloc(RT_FRAME_MAX_SECTIONS * 32 * sizeof(ShadowList));
+    rt_ship_verts  = (LitVertex *)rt_valloc(RT_SHIP_FRAME_VERTS * sizeof(LitVertex));
+    rt_ship_norm_pool = (RtVec3 *)rt_valloc(RT_SHIP_NORM_MODELS * RT_SHIP_NORM_MAXV * sizeof(RtVec3));
     rt_pools_ready = rt_tris && rt_tri_idx && rt_nodes && rt_tri_rad_a && rt_tri_rad_b &&
                      rt_tri_emit && rt_tr_verts && rt_road_ctrs && rt_track_colors &&
                      rt_track_tags && rt_track_level && rt_scn_orig_rgb && rt_scn_world && rt_scn_norms &&
-                     rt_scn_emissive && rt_frame_verts && rt_frame_tris && rt_frame_lists;
+                     rt_scn_emissive && rt_frame_verts && rt_frame_tris && rt_frame_lists &&
+                     rt_ship_verts && rt_ship_norm_pool;
     return rt_pools_ready;
 }
 
@@ -409,10 +452,22 @@ static void rt_push_light(RtVec3 pos, float r, float g, float b, float power, fl
     }
 }
 
+/* Camera skeletons (camPos at +0x517bf0 and its rotation root at +0x518040)
+ * sit above every SCENE.PRM object in the game's render hierarchy. Stop world
+ * matrix walks before them so static scenery stays in true world space. */
+static BOOL rt_is_camera_skeleton(const BYTE *skel) {
+    if (!skel) return FALSE;
+    const BYTE *cam_pos = *(const BYTE *const *)(game + 0x517bf0);
+    const BYTE *cam_root = *(const BYTE *const *)(game + 0x518040);
+    if (skel == cam_pos || skel == cam_root) return TRUE;
+    if (cam_pos && skel == *(const BYTE *const *)(cam_pos + 0x44)) return TRUE;
+    return FALSE;
+}
+
 /* Compute exact static world matrix from a Wipeout Skeleton chain (D3D units). */
 static BOOL rt_skeleton_matrix(float out[16], const BYTE *skeleton, UINT depth) {
     float local[16], parent[16];
-    if (!skeleton || depth >= 32) return FALSE;
+    if (!skeleton || depth >= 32 || rt_is_camera_skeleton(skeleton)) return FALSE;
     for (UINT i = 0; i < 16; ++i) local[i] = 0;
     for (UINT row = 0; row < 3; ++row)
         for (UINT col = 0; col < 3; ++col)
@@ -421,7 +476,7 @@ static BOOL rt_skeleton_matrix(float out[16], const BYTE *skeleton, UINT depth) 
         local[12 + col] = ((const LONG *)(skeleton + 0x14))[col] * (1.0f / 4096.0f);
     local[15] = 1.0f;
     const BYTE *super = *(const BYTE *const *)(skeleton + 0x44);
-    if (!super) { copy((BYTE *)out, (const BYTE *)local, sizeof(local)); return TRUE; }
+    if (!super || rt_is_camera_skeleton(super)) { copy((BYTE *)out, (const BYTE *)local, sizeof(local)); return TRUE; }
     if (!rt_skeleton_matrix(parent, super, depth + 1)) return FALSE;
     for (UINT row = 0; row < 4; ++row)
         for (UINT col = 0; col < 4; ++col) {
@@ -657,12 +712,12 @@ static void rt_final_gather_sample(RtVec3 P, RtVec3 N, BYTE orig_r, BYTE orig_g,
                       light_clamp(g0 * ao_mod * sh_mod + amb_floor * contact_ao + ag * 0.36f, 0, 1),
                       light_clamp(b0 * ao_mod * sh_mod + amb_floor * contact_ao + ab * 0.36f, 0, 1), p, c);
         if (p->rt_dynamic_sat) {
-            /* Purkinje shadow desat -> Hunt vivid pools on colored night lights (zero hue shift) */
+            /* Purkinje shadow desat capped strictly at 1.00x (0.82x shade -> 0.91x soft -> 1.00x lit) */
             float lum = 0.299f * c[0] + 0.587f * c[1] + 0.114f * c[2];
-            float t = light_smoothstep(0.08f, 0.52f, lum);
-            float sat = (0.68f + 0.52f * t) * (1.0f - 0.18f * light_smoothstep(0.86f, 1.0f, lum));
+            float t = light_smoothstep(0.08f, 0.55f, lum);
+            float sat = 0.82f + 0.18f * t;
             for (UINT ch = 0; ch < 3; ++ch) c[ch] = light_clamp(lum + sat * (c[ch] - lum), 0, 1);
-            *out_sat_tier = (lum < 0.16f) ? 1 : ((lum > 0.52f) ? 2 : 0);
+            *out_sat_tier = (lum < 0.22f) ? 1 : ((lum < 0.48f) ? 2 : 0);
         }
         *out_argb = 0xff000000u | ((DWORD)(c[0] * 255.0f + 0.5f) << 16) |
                     ((DWORD)(c[1] * 255.0f + 0.5f) << 8) | (DWORD)(c[2] * 255.0f + 0.5f);
@@ -746,10 +801,9 @@ static void rt_final_gather_sample(RtVec3 P, RtVec3 N, BYTE orig_r, BYTE orig_g,
     rt_tone_curve(r0 * scale, g0 * scale, b0 * scale, p, c);
     if (p->rt_dynamic_sat) {
         float illum = light_clamp(0.28f * sky_ao + 0.72f * sun_vis * wrap_ndotl, 0, 1);
-        /* Classify into Purkinje shade (0.66x) / penumbra mid (1.0x) / Hunt direct sun (1.22x).
-           Neutral white textures (snow, clouds) have rgb==y so 1.22x keeps them pure white! */
+        /* Purkinje tiers capped strictly at 1.00x: shade (0.66x) / soft-shade (0.84x) / sunlit (1.00x). */
         if (illum < 0.34f) *out_sat_tier = 1;
-        else if (illum > 0.58f) *out_sat_tier = 2;
+        else if (illum < 0.58f) *out_sat_tier = 2;
         else *out_sat_tier = 0;
     }
     *out_argb = 0xff000000u | ((DWORD)(c[0] * 255.0f + 0.5f) << 16) |
@@ -945,7 +999,7 @@ static void rt_prepare_track(UINT slot) {
     if (!want_rt) {
         if (rt_baked_valid && rt_baked_scn_head == scn_head) rt_restore_scenery();
         rt_baked_valid = FALSE;
-        rt_dyn_sat_active = FALSE;
+        rt_dyn_sat_active = scene_yaml_loaded && p->rt_dynamic_sat != 0;
         return;
     }
 
@@ -962,6 +1016,7 @@ static void rt_prepare_track(UINT slot) {
     if (new_scn) {
         rt_scn_obj_count = 0;
         rt_scn_vert_total = 0;
+        for (UINT h = 0; h < RT_SCN_HASH_SIZE; ++h) rt_scn_hash[h] = -1;
         BYTE *cur = scn_head;
         while (cur && rt_scn_obj_count < RT_MAX_SCN_OBJS) {
             WORD magic = *(const WORD *)(cur + 0x18);
@@ -970,15 +1025,21 @@ static void rt_prepare_track(UINT slot) {
             if ((magic == 0x3039 || magic == 0xcfc7) && ov && ovc > 0 && rt_scn_vert_total + (UINT)ovc <= RT_MAX_SCN_VERTS) {
                 char oname[20];
                 copy((BYTE *)oname, cur, 16); oname[16] = 0;
-                RtScnObjRef *ref = rt_scn_objs + rt_scn_obj_count++;
+                UINT oi = rt_scn_obj_count++;
+                RtScnObjRef *ref = rt_scn_objs + oi;
                 ref->obj = cur;
                 ref->verts = ov;
                 ref->vert_count = (UINT)ovc;
                 ref->orig_offset = rt_scn_vert_total;
                 ref->is_sign = rt_is_sign_name(oname);
                 ref->is_translucent = (magic == 0xcfc7);
+                ref->has_super = FALSE;
                 for (UINT k = 0; k < (UINT)ovc; ++k) rt_scn_orig_rgb[rt_scn_vert_total + k] = ov[k].color;
                 rt_scn_vert_total += (UINT)ovc;
+                /* Insert into open-addressed O(1) pointer hash table */
+                UINT slot_h = (((UINT)(UINT_PTR)cur >> 4) * 2654435761u) & (RT_SCN_HASH_SIZE - 1u);
+                while (rt_scn_hash[slot_h] != -1) slot_h = (slot_h + 1u) & (RT_SCN_HASH_SIZE - 1u);
+                rt_scn_hash[slot_h] = (SHORT)oi;
             }
             cur = *(BYTE **)(cur + 0x3c);
         }
@@ -1021,7 +1082,7 @@ static void rt_prepare_track(UINT slot) {
     UINT sets = *(const WORD *)(game + 0xc8620) + 1;
     if (sets > 32) sets = 32;
     for (UINT oi = 0; oi < rt_scn_obj_count; ++oi) {
-        const RtScnObjRef *ref = rt_scn_objs + oi;
+        RtScnObjRef *ref = rt_scn_objs + oi;
         const BYTE *obj = ref->obj;
         char oname[20]; copy((BYTE *)oname, obj, 16); oname[16] = 0;
         BOOL non_caster = ref->is_translucent || rt_is_non_caster(oname);
@@ -1030,6 +1091,17 @@ static void rt_prepare_track(UINT slot) {
         if (!rt_skeleton_matrix(m, skel, 0)) {
             rt_zero(m, sizeof(m)); m[0] = m[5] = m[10] = m[15] = 1.0f;
         }
+        /* Record baked pose so render_object detects moving/rotating scenery in O(1) */
+        if (skel) {
+            const BYTE *super = *(const BYTE *const *)(skel + 0x44);
+            copy(ref->baked_skel, skel, 18);
+            copy(ref->baked_skel + 18, skel + 0x14, 12);
+            ref->has_super = (super != 0 && !rt_is_camera_skeleton(super));
+        } else {
+            rt_zero(ref->baked_skel, sizeof(ref->baked_skel));
+            ref->has_super = FALSE;
+        }
+        copy((BYTE *)ref->baked_m, (const BYTE *)m, sizeof(m));
         for (UINT v = 0; v < ref->vert_count; ++v) {
             UINT idx = ref->orig_offset + v;
             float lx = ref->verts[v].x, ly = ref->verts[v].y, lz = ref->verts[v].z;
@@ -1144,6 +1216,8 @@ static void rt_prepare_track(UINT slot) {
     rt_baked_face_count = (UINT)fcnt;
     rt_baked_slot = slot;
     rt_baked_gen = scene_yaml_gen;
+    rt_ship_norm_count = 0;
+    for (UINT s = 0; s < RT_DYN_SMOOTH_SLOTS; ++s) rt_dyn_smooth[s].valid = FALSE;
     scene_track_applied_slot = slot;
     scene_track_applied_gen = scene_yaml_gen;
 
@@ -1153,31 +1227,41 @@ static void rt_prepare_track(UINT slot) {
     wo_render_event("render_rt_bounces", bounces + 1);
 }
 
-/* --- Per-frame Adaptive + Distance-LOD Track Subdivision right inside draw_complete_track --- */
+/* --- Per-frame Static Per-Face Track Subdivision right inside draw_complete_track --- */
 static void rt_begin_track_frame(void) {
     rt_frame_vert_used = 0;
     rt_frame_tri_used = 0;
     rt_frame_sec_used = 0;
+    rt_ship_vert_used = 0;
 }
 
 static DWORD rt_tag_for_tier(BYTE tier) {
     return tier == 1 ? RT_BAKED_SHADE_TAG : (tier == 2 ? RT_BAKED_SUN_TAG : RT_BAKED_MID_TAG);
 }
 
-static const float rt_w4[25][4] = {
-    {1.0000f,0.0000f,0.0000f,0.0000f}, {0.7500f,0.2500f,0.0000f,0.0000f}, {0.5000f,0.5000f,0.0000f,0.0000f}, {0.2500f,0.7500f,0.0000f,0.0000f}, {0.0000f,1.0000f,0.0000f,0.0000f},
-    {0.7500f,0.0000f,0.0000f,0.2500f}, {0.5625f,0.1875f,0.0625f,0.1875f}, {0.3750f,0.3750f,0.1250f,0.1250f}, {0.1875f,0.5625f,0.1875f,0.0625f}, {0.0000f,0.7500f,0.2500f,0.0000f},
-    {0.5000f,0.0000f,0.0000f,0.5000f}, {0.3750f,0.1250f,0.1250f,0.3750f}, {0.2500f,0.2500f,0.2500f,0.2500f}, {0.1250f,0.3750f,0.3750f,0.1250f}, {0.0000f,0.5000f,0.5000f,0.0000f},
-    {0.2500f,0.0000f,0.0000f,0.7500f}, {0.1875f,0.0625f,0.1875f,0.5625f}, {0.1250f,0.1250f,0.3750f,0.3750f}, {0.0625f,0.1875f,0.5625f,0.1875f}, {0.0000f,0.2500f,0.7500f,0.0000f},
-    {0.0000f,0.0000f,0.0000f,1.0000f}, {0.0000f,0.0000f,0.2500f,0.7500f}, {0.0000f,0.0000f,0.5000f,0.5000f}, {0.0000f,0.0000f,0.7500f,0.2500f}, {0.0000f,0.0000f,1.0000f,0.0000f},
-};
-static const float rt_w2[9][4] = {
-    {1.00f,0.00f,0.00f,0.00f}, {0.50f,0.50f,0.00f,0.00f}, {0.00f,1.00f,0.00f,0.00f},
-    {0.50f,0.00f,0.00f,0.50f}, {0.25f,0.25f,0.25f,0.25f}, {0.00f,0.50f,0.50f,0.00f},
-    {0.00f,0.00f,0.00f,1.00f}, {0.00f,0.00f,0.50f,0.50f}, {0.00f,0.00f,1.00f,0.00f},
-};
 static const BYTE rt_grid2_idx[9] = { 0, 2, 4, 10, 12, 14, 20, 22, 24 };
 static const BYTE rt_grid1_idx[4] = { 0, 4, 24, 20 };
+
+static void rt_mid_vertex(LitVertex *dst, const LitVertex *a, const LitVertex *b) {
+    dst->x = 0.5f * (a->x + b->x);
+    dst->y = 0.5f * (a->y + b->y);
+    dst->z = 0.5f * (a->z + b->z);
+    dst->u = 0.5f * (a->u + b->u);
+    dst->v = 0.5f * (a->v + b->v);
+}
+
+static void rt_write_1x1_inplace(LitVertex *src_v, UINT face_start, UINT face_count) {
+    for (UINT q = 0; q < face_count; ++q) {
+        UINT base = (face_start + q) * RT_GRID_VERTS;
+        LitVertex *vq = src_v + q * 4;
+        for (UINT c = 0; c < 4; ++c) {
+            UINT slot = base + rt_grid1_idx[c];
+            vq[c].color = rt_track_colors[slot];
+            vq[c].reserved = rt_tag_for_tier(rt_track_tags[slot]);
+            vq[c].specular = 0;
+        }
+    }
+}
 
 static void rt_subdivide_track_entry(BYTE *entry, UINT face_start, UINT face_count) {
     if (!rt_baked_valid || !entry || !face_count || face_start + face_count > rt_baked_face_count) return;
@@ -1187,67 +1271,24 @@ static void rt_subdivide_track_entry(BYTE *entry, UINT face_start, UINT face_cou
     UINT sets = *(const WORD *)(game + 0xc8620) + 1;
     if (!src_v || !src_lists || src_vc != face_count * 4 || sets > 32) return;
 
-    /* Determine section LOD from camera-relative coordinates (1.0 = 4096 Wipeout units):
-     *   0..4.2  (~0..17,200 units): full 4x4 on shadow-edge sections
-     *   4.2..8.5 (~17,200..34,800): max 2x2
-     *   >8.5    (far background):   1x1 in-place with baked 4-corner RT colors (0 extra tris) */
-    const LitVertex *va = src_v;
-    const LitVertex *vb = src_v + src_vc - 1;
-    float cx = 0.5f * (va->x + vb->x);
-    float cy = 0.5f * (va->y + vb->y);
-    float cz = 0.5f * (va->z + vb->z);
-    float d2 = cx * cx + cy * cy + cz * cz;
-    BYTE max_level = d2 > 72.25f ? 0 : (d2 > 17.64f ? 1 : 2);
-
-    BYTE sec_level = 0;
-    if (max_level > 0) {
-        for (UINT q = 0; q < face_count; ++q) {
-            BYTE lv = rt_track_level[face_start + q];
-            if (lv > sec_level) {
-                sec_level = lv;
-                if (sec_level >= max_level) { sec_level = max_level; break; }
-            }
-        }
+    /* Purely static per-face subdivision based strictly on baked rt_track_level[f]
+     * (0=1x1, 1=2x2, 2=4x4). Never depends on camera distance, so baked shadows and
+     * saturation tier boundaries stay 100% frozen as the player approaches. */
+    BOOL any_sub = FALSE;
+    for (UINT q = 0; q < face_count; ++q) {
+        if (rt_track_level[face_start + q] != 0) { any_sub = TRUE; break; }
     }
 
-    /* Fast path (level 0 = 1x1): write baked 4-corner RT colors & tags in-place (zero copies/allocs). */
-    if (sec_level == 0 || rt_frame_sec_used >= RT_FRAME_MAX_SECTIONS || face_count > 256) {
-        for (UINT q = 0; q < face_count; ++q) {
-            UINT base = (face_start + q) * RT_GRID_VERTS;
-            LitVertex *vq = src_v + q * 4;
-            for (UINT c = 0; c < 4; ++c) {
-                UINT slot = base + rt_grid1_idx[c];
-                vq[c].color = rt_track_colors[slot];
-                vq[c].reserved = rt_tag_for_tier(rt_track_tags[slot]);
-                vq[c].specular = 0;
-            }
-        }
-        return;
-    }
-
-    UINT sub = (sec_level == 2) ? 4u : 2u;
-    UINT grid = sub + 1u;
-    UINT gverts = grid * grid;
-    UINT gtris = sub * sub * 2u;
-    UINT need_v = face_count * gverts;
-    UINT need_t = face_count * gtris;
-    if (rt_frame_vert_used + need_v > RT_FRAME_MAX_VERTS || rt_frame_tri_used + need_t > RT_FRAME_MAX_TRIS) {
-        for (UINT q = 0; q < face_count; ++q) {
-            UINT base = (face_start + q) * RT_GRID_VERTS;
-            LitVertex *vq = src_v + q * 4;
-            for (UINT c = 0; c < 4; ++c) {
-                UINT slot = base + rt_grid1_idx[c];
-                vq[c].color = rt_track_colors[slot];
-                vq[c].reserved = rt_tag_for_tier(rt_track_tags[slot]);
-                vq[c].specular = 0;
-            }
-        }
+    /* Fast path: every face in this section is 1x1 -> write baked 4-corner colors in-place. */
+    if (!any_sub || rt_frame_sec_used >= RT_FRAME_MAX_SECTIONS || face_count > 256) {
+        rt_write_1x1_inplace(src_v, face_start, face_count);
         return;
     }
 
     /* Map each face q (0..face_count-1) to its native texture bucket & triangle flags */
     static BYTE face_bucket[256];
     static WORD face_flags[256];
+    static WORD face_voff[256];
     static BYTE used_buckets[32];
     UINT used_count = 0;
     for (UINT q = 0; q < face_count; ++q) { face_bucket[q] = 255; face_flags[q] = 0; }
@@ -1267,46 +1308,74 @@ static void rt_subdivide_track_entry(BYTE *entry, UINT face_start, UINT face_cou
         if (any) used_buckets[used_count++] = (BYTE)s;
     }
 
+    /* Count exact mixed-level vertex & triangle budget for submitted faces only */
+    UINT need_v = 0, need_t = 0;
+    for (UINT q = 0; q < face_count; ++q) {
+        if (face_bucket[q] == 255) continue;
+        BYTE lv = rt_track_level[face_start + q];
+        face_voff[q] = (WORD)need_v;
+        if (lv == 0)      { need_v += 4u;  need_t += 2u;  }
+        else if (lv == 1) { need_v += 9u;  need_t += 8u;  }
+        else              { need_v += 25u; need_t += 32u; }
+    }
+    if (!need_v || rt_frame_vert_used + need_v > RT_FRAME_MAX_VERTS ||
+        rt_frame_tri_used + need_t > RT_FRAME_MAX_TRIS) {
+        rt_write_1x1_inplace(src_v, face_start, face_count);
+        return;
+    }
+
     LitVertex *dst_v = rt_frame_verts + rt_frame_vert_used;
     ShadowList *dst_lists = rt_frame_lists + rt_frame_sec_used * 32;
     rt_frame_vert_used += need_v;
     ++rt_frame_sec_used;
 
-    /* Emit bilinearly interpolated grid vertices using precomputed weights */
-    if (sub == 4u) {
-        for (UINT q = 0; q < face_count; ++q) {
-            const LitVertex *V0 = src_v + q * 4;
-            const LitVertex *V1 = V0 + 1, *V2 = V0 + 2, *V3 = V0 + 3;
-            UINT fbase = (face_start + q) * RT_GRID_VERTS;
-            LitVertex *dv = dst_v + q * 25;
-            for (UINT i = 0; i < 25; ++i) {
-                const float *w = rt_w4[i];
-                dv[i].x = V0->x * w[0] + V1->x * w[1] + V2->x * w[2] + V3->x * w[3];
-                dv[i].y = V0->y * w[0] + V1->y * w[1] + V2->y * w[2] + V3->y * w[3];
-                dv[i].z = V0->z * w[0] + V1->z * w[1] + V2->z * w[2] + V3->z * w[3];
-                dv[i].u = V0->u * w[0] + V1->u * w[1] + V2->u * w[2] + V3->u * w[3];
-                dv[i].v = V0->v * w[0] + V1->v * w[1] + V2->v * w[2] + V3->v * w[3];
-                dv[i].reserved = rt_tag_for_tier(rt_track_tags[fbase + i]);
-                dv[i].color = rt_track_colors[fbase + i];
-                dv[i].specular = 0;
+    /* Emit per-face subdivided vertices using symmetric recursive midpoints */
+    for (UINT q = 0; q < face_count; ++q) {
+        if (face_bucket[q] == 255) continue;
+        BYTE lv = rt_track_level[face_start + q];
+        const LitVertex *V0 = src_v + q * 4;
+        const LitVertex *V1 = V0 + 1, *V2 = V0 + 2, *V3 = V0 + 3;
+        UINT fbase = (face_start + q) * RT_GRID_VERTS;
+        LitVertex *dv = dst_v + face_voff[q];
+
+        if (lv == 0) {
+            for (UINT c = 0; c < 4; ++c) {
+                UINT slot = fbase + rt_grid1_idx[c];
+                dv[c] = V0[c];
+                dv[c].color = rt_track_colors[slot];
+                dv[c].reserved = rt_tag_for_tier(rt_track_tags[slot]);
+                dv[c].specular = 0;
             }
-        }
-    } else {
-        for (UINT q = 0; q < face_count; ++q) {
-            const LitVertex *V0 = src_v + q * 4;
-            const LitVertex *V1 = V0 + 1, *V2 = V0 + 2, *V3 = V0 + 3;
-            UINT fbase = (face_start + q) * RT_GRID_VERTS;
-            LitVertex *dv = dst_v + q * 9;
+        } else if (lv == 1) {
+            dv[0] = *V0; dv[2] = *V1; dv[6] = *V3; dv[8] = *V2;
+            rt_mid_vertex(dv + 1, dv + 0, dv + 2);
+            rt_mid_vertex(dv + 3, dv + 0, dv + 6);
+            rt_mid_vertex(dv + 5, dv + 2, dv + 8);
+            rt_mid_vertex(dv + 7, dv + 6, dv + 8);
+            rt_mid_vertex(dv + 4, dv + 1, dv + 7);
             for (UINT i = 0; i < 9; ++i) {
-                const float *w = rt_w2[i];
                 UINT slot = fbase + rt_grid2_idx[i];
-                dv[i].x = V0->x * w[0] + V1->x * w[1] + V2->x * w[2] + V3->x * w[3];
-                dv[i].y = V0->y * w[0] + V1->y * w[1] + V2->y * w[2] + V3->y * w[3];
-                dv[i].z = V0->z * w[0] + V1->z * w[1] + V2->z * w[2] + V3->z * w[3];
-                dv[i].u = V0->u * w[0] + V1->u * w[1] + V2->u * w[2] + V3->u * w[3];
-                dv[i].v = V0->v * w[0] + V1->v * w[1] + V2->v * w[2] + V3->v * w[3];
                 dv[i].reserved = rt_tag_for_tier(rt_track_tags[slot]);
                 dv[i].color = rt_track_colors[slot];
+                dv[i].specular = 0;
+            }
+        } else {
+            dv[0] = *V0; dv[20] = *V3;
+            rt_mid_vertex(dv + 10, dv + 0,  dv + 20);
+            rt_mid_vertex(dv + 5,  dv + 0,  dv + 10);
+            rt_mid_vertex(dv + 15, dv + 10, dv + 20);
+            dv[4] = *V1; dv[24] = *V2;
+            rt_mid_vertex(dv + 14, dv + 4,  dv + 24);
+            rt_mid_vertex(dv + 9,  dv + 4,  dv + 14);
+            rt_mid_vertex(dv + 19, dv + 14, dv + 24);
+            for (UINT r = 0; r < 25; r += 5) {
+                rt_mid_vertex(dv + r + 2, dv + r + 0, dv + r + 4);
+                rt_mid_vertex(dv + r + 1, dv + r + 0, dv + r + 2);
+                rt_mid_vertex(dv + r + 3, dv + r + 2, dv + r + 4);
+            }
+            for (UINT i = 0; i < 25; ++i) {
+                dv[i].reserved = rt_tag_for_tier(rt_track_tags[fbase + i]);
+                dv[i].color = rt_track_colors[fbase + i];
                 dv[i].specular = 0;
             }
         }
@@ -1319,16 +1388,24 @@ static void rt_subdivide_track_entry(BYTE *entry, UINT face_start, UINT face_cou
         UINT emitted = 0;
         for (UINT q = 0; q < face_count; ++q) {
             if (face_bucket[q] != s) continue;
-            WORD base = (WORD)(q * gverts);
+            BYTE lv = rt_track_level[face_start + q];
+            WORD base = face_voff[q];
             WORD fl = face_flags[q];
-            for (UINT gy = 0; gy < sub; ++gy) {
-                WORD row0 = (WORD)(base + gy * grid);
-                WORD row1 = (WORD)(row0 + grid);
-                for (UINT gx = 0; gx < sub; ++gx) {
-                    WORD a = (WORD)(row0 + gx), b = (WORD)(a + 1);
-                    WORD d = (WORD)(row1 + gx), c = (WORD)(d + 1);
-                    dt[emitted].a = c; dt[emitted].b = b; dt[emitted].c = a; dt[emitted].flags = fl; ++emitted;
-                    dt[emitted].a = d; dt[emitted].b = c; dt[emitted].c = a; dt[emitted].flags = fl; ++emitted;
+            if (lv == 0) {
+                dt[emitted].a = (WORD)(base + 2); dt[emitted].b = (WORD)(base + 1); dt[emitted].c = base; dt[emitted].flags = fl; ++emitted;
+                dt[emitted].a = (WORD)(base + 3); dt[emitted].b = (WORD)(base + 2); dt[emitted].c = base; dt[emitted].flags = fl; ++emitted;
+            } else {
+                UINT sub = (lv == 2) ? 4u : 2u;
+                UINT grid = sub + 1u;
+                for (UINT gy = 0; gy < sub; ++gy) {
+                    WORD row0 = (WORD)(base + gy * grid);
+                    WORD row1 = (WORD)(row0 + grid);
+                    for (UINT gx = 0; gx < sub; ++gx) {
+                        WORD a = (WORD)(row0 + gx), b = (WORD)(a + 1);
+                        WORD d = (WORD)(row1 + gx), c = (WORD)(d + 1);
+                        dt[emitted].a = c; dt[emitted].b = b; dt[emitted].c = a; dt[emitted].flags = fl; ++emitted;
+                        dt[emitted].a = d; dt[emitted].b = c; dt[emitted].c = a; dt[emitted].flags = fl; ++emitted;
+                    }
                 }
             }
         }
@@ -1340,4 +1417,414 @@ static void rt_subdivide_track_entry(BYTE *entry, UINT face_start, UINT face_cou
     *(LitVertex **)(entry + 0x48) = dst_v;
     *(UINT *)(entry + 0x4c) = need_v;
     *(ShadowList **)(entry + 0x50) = dst_lists;
+}
+
+/* --- Real-Time BVH Ray-Traced Lighting for ALL Moving 3D Objects (~0.05 ms total) ---
+ * Covers:
+ *  1) All 15 race ships (exact 165Hz pose, 5-point soft hull sun cone, 6-ray sky/GI,
+ *     downward road bounce, live BVH-occluded night lamps, temporal smoothing).
+ *  2) Moving/animated SCENE.PRM objects (trains, camera drones, zeppelins, AG units,
+ *     spinning fans/radars/windmills) detected in O(1) via baked skeleton pose; static
+ *     scenery exits immediately in ~5 ns and keeps its 4-bounce static bake.
+ *  3) Dynamic race objects outside SCENE.PRM (rescue droid, rockets, missiles, mines,
+ *     debris), skipping backdrop, translucent FX, and self-lit signs/glows/explosions. */
+static const RtVec3 *rt_ship_get_normals(const BYTE *object, const LitVertex *verts, UINT vc,
+                                         RtVec3 *out_ctr, float *out_rad) {
+    if (!rt_ship_norm_pool || !object || !verts || !vc || vc > RT_SHIP_NORM_MAXV) return 0;
+    for (UINT i = 0; i < rt_ship_norm_count; ++i) {
+        if (rt_ship_norm_models[i].obj == object && rt_ship_norm_models[i].vert_count == vc) {
+            if (out_ctr) *out_ctr = rt_ship_norm_models[i].local_ctr;
+            if (out_rad) *out_rad = rt_ship_norm_models[i].local_rad;
+            return rt_ship_norm_pool + i * RT_SHIP_NORM_MAXV;
+        }
+    }
+    if (rt_ship_norm_count >= RT_SHIP_NORM_MODELS) return 0;
+    UINT slot = rt_ship_norm_count++;
+    rt_ship_norm_models[slot].obj = object;
+    rt_ship_norm_models[slot].vert_count = vc;
+    RtVec3 *norms = rt_ship_norm_pool + slot * RT_SHIP_NORM_MAXV;
+    RtVec3 cmin = rv3(1e30f, 1e30f, 1e30f), cmax = rv3(-1e30f, -1e30f, -1e30f);
+    for (UINT v = 0; v < vc; ++v) {
+        norms[v] = rv3(0, 0, 0);
+        RtVec3 p = rv3(verts[v].x, verts[v].y, verts[v].z);
+        cmin = rv3_min(cmin, p); cmax = rv3_max(cmax, p);
+    }
+    RtVec3 ctr = rv3_mul(rv3_add(cmin, cmax), 0.5f);
+    RtVec3 ext = rv3_mul(rv3_sub(cmax, cmin), 0.5f);
+    float rad = light_sqrt(rv3_dot(ext, ext)) * 4096.0f;
+    rt_ship_norm_models[slot].local_ctr = ctr;
+    rt_ship_norm_models[slot].local_rad = rad;
+    if (out_ctr) *out_ctr = ctr;
+    if (out_rad) *out_rad = rad;
+    const ShadowList *lists = *(const ShadowList *const *)(object + 0x1c);
+    UINT sets = *(const WORD *)(game + 0xc8620) + 1;
+    if (sets > 32) sets = 32;
+    if (lists) {
+        for (UINT s = 0; s < sets; ++s) {
+            UINT tc = lists[s].count;
+            const ShadowTriangle *tris = lists[s].triangles;
+            if (!tris || tc > 4096) continue;
+            for (UINT t = 0; t < tc; ++t) {
+                UINT a = tris[t].a, b = tris[t].b, c = tris[t].c;
+                if (a >= vc || b >= vc || c >= vc) continue;
+                RtVec3 p0 = rv3(verts[a].x, verts[a].y, verts[a].z);
+                RtVec3 p1 = rv3(verts[b].x, verts[b].y, verts[b].z);
+                RtVec3 p2 = rv3(verts[c].x, verts[c].y, verts[c].z);
+                RtVec3 cr = rv3_cross(rv3_sub(p1, p0), rv3_sub(p2, p0));
+                RtVec3 fc = rv3_mul(rv3_add(p0, rv3_add(p1, p2)), 1.0f / 3.0f);
+                if (rv3_dot(cr, rv3_sub(fc, ctr)) < 0.0f) cr = rv3_mul(cr, -1.0f);
+                norms[a] = rv3_add(norms[a], cr);
+                norms[b] = rv3_add(norms[b], cr);
+                norms[c] = rv3_add(norms[c], cr);
+            }
+        }
+    }
+    for (UINT v = 0; v < vc; ++v) {
+        float l2 = rv3_dot(norms[v], norms[v]);
+        if (l2 > 1e-10f) norms[v] = rv3_mul(norms[v], 1.0f / light_sqrt(l2));
+        else norms[v] = rv3(0, -1, 0); /* native Y-down: -Y is up */
+    }
+    return norms;
+}
+
+static int rt_scn_find(const BYTE *object) {
+    if (!rt_scn_obj_count || !object) return -1;
+    UINT h = (((UINT)(UINT_PTR)object >> 4) * 2654435761u) & (RT_SCN_HASH_SIZE - 1u);
+    for (UINT step = 0; step < RT_SCN_HASH_SIZE; ++step) {
+        SHORT idx = rt_scn_hash[(h + step) & (RT_SCN_HASH_SIZE - 1u)];
+        if (idx < 0) return -1;
+        if (rt_scn_objs[idx].obj == object) return idx;
+    }
+    return -1;
+}
+
+static RtDynSmooth *rt_dyn_get_smooth(int ship_idx, const BYTE *object, const BYTE *skel) {
+    if (ship_idx >= 0 && ship_idx < 15) return rt_dyn_smooth + ship_idx;
+    UINT h = ((((UINT)(UINT_PTR)object >> 4) ^ ((UINT)(UINT_PTR)skel >> 3)) * 2654435761u) % (RT_DYN_SMOOTH_SLOTS - 15u);
+    RtDynSmooth *s = rt_dyn_smooth + 15u + h;
+    if (s->valid && (s->obj != object || s->skel != skel)) s->valid = FALSE;
+    s->obj = object;
+    s->skel = skel;
+    return s;
+}
+
+/* Fixed 6 upper-hemisphere directions (Y-up) for zero-flicker live cave/sky/GI probing */
+static const RtVec3 rt_ship_hemi_dirs[6] = {
+    { 0.000f, 1.000f,  0.000f},
+    { 0.707f, 0.707f,  0.000f},
+    {-0.707f, 0.707f,  0.000f},
+    { 0.000f, 0.707f,  0.707f},
+    { 0.000f, 0.707f, -0.707f},
+    { 0.480f, 0.520f,  0.707f}
+};
+
+static void rt_light_ship_entry(const BYTE *object, int before) {
+    if (!rt_baked_valid || !rt_ship_verts || !object || before < 0) return;
+    if (!scene_light_racing() || !*(DWORD *)(game + 0x8c98c)) return;
+    if (*(int *)(game + 0x53f19c) != before + 1) return;
+
+    BYTE *entry = render_entries + before * 96;
+    const LitVertex *src_v = *(const LitVertex *const *)(entry + 0x48);
+    UINT vc = *(const UINT *)(entry + 0x4c);
+    if (!src_v || !vc || vc > RT_SHIP_NORM_MAXV || rt_ship_vert_used + vc > RT_SHIP_FRAME_VERTS) return;
+    /* Skip translucent objects, skybox/backdrop, and already-tagged special FX */
+    if (*(const UINT *)(entry + 0x54) != 0 || *(const WORD *)(object + 0x18) == 0xcfc7) return;
+    DWORD tag0 = src_v[0].reserved;
+    if (tag0 == SKY_VERTEX_TAG || tag0 == TRAIL_VERTEX_TAG || tag0 == SPRITE_VERTEX_TAG ||
+        tag0 == PS1_ADD_VERTEX_TAG || tag0 == PS1_SUB_VERTEX_TAG) return;
+
+    const BYTE *skel = *(const BYTE *const *)(object + 0x30);
+
+    /* Fast O(1) check: is this a SCENE.PRM object? If unmoved static scenery, exit immediately! */
+    const RtScnObjRef *scn_ref = 0;
+    float obj_m[16];
+    BOOL have_obj_m = FALSE;
+    int scn_i = rt_scn_find(object);
+    if (scn_i >= 0) {
+        scn_ref = rt_scn_objs + scn_i;
+        if (scn_ref->is_sign || scn_ref->is_translucent || !skel) return;
+        if (!scn_ref->has_super &&
+            equal(scn_ref->baked_skel, skel, 18) &&
+            equal(scn_ref->baked_skel + 18, skel + 0x14, 12)) {
+            return; /* Unmoved static scenery: keep its 4-bounce static bake! */
+        }
+        if (!rt_skeleton_matrix(obj_m, skel, 0)) return;
+        have_obj_m = TRUE;
+        if (scn_ref->has_super) {
+            float diff = rt_fabs(obj_m[12] - scn_ref->baked_m[12]) +
+                         rt_fabs(obj_m[13] - scn_ref->baked_m[13]) +
+                         rt_fabs(obj_m[14] - scn_ref->baked_m[14]) +
+                         rt_fabs(obj_m[0]  - scn_ref->baked_m[0])  +
+                         rt_fabs(obj_m[5]  - scn_ref->baked_m[5])  +
+                         rt_fabs(obj_m[10] - scn_ref->baked_m[10]);
+            if (diff < 1e-4f) return; /* Unmoved child-skeleton scenery */
+        }
+    }
+
+    /* Check if this is one of the 15 race ships */
+    int matched_ship = -1;
+    if (!scn_ref) {
+        const BYTE *ships = *(const BYTE **)(game + 0x518030);
+        const BYTE *const *models = (const BYTE *const *)(game + 0x517d00);
+        if (ships && models) {
+            const LONG *sk_pos = skel ? (const LONG *)(skel + 0x14) : 0;
+            float best_d2 = 1e30f;
+            for (UINT s = 0; s < 15; ++s) {
+                const SHORT *idx = (const SHORT *)(ships + s * 240);
+                BOOL high = idx[0] >= 0 && idx[0] < 64 && models[idx[0]] == object;
+                BOOL low  = idx[1] >= 0 && idx[1] < 64 && models[idx[1]] == object;
+                if (!high && !low) continue;
+                if (!sk_pos) { matched_ship = (int)s; break; }
+                const LONG *sp = (const LONG *)(ships + s * 240 + 0x40);
+                float dx = (float)(sp[0] - sk_pos[0]);
+                float dy = (float)(sp[1] - sk_pos[1]);
+                float dz = (float)(sp[2] - sk_pos[2]);
+                float d2 = dx * dx + dy * dy + dz * dz;
+                if (d2 < best_d2) { best_d2 = d2; matched_ship = (int)s; }
+            }
+        }
+        /* For non-ship, non-SCENE.PRM dynamic objects (weapons, rescue droid, debris), skip self-lit FX */
+        if (matched_ship < 0) {
+            char oname[20]; copy((BYTE *)oname, object, 16); oname[16] = 0;
+            if (rt_is_self_lit_fx(oname)) return;
+            if (!skel || !rt_skeleton_matrix(obj_m, skel, 0)) return;
+            have_obj_m = TRUE;
+        }
+    }
+
+    RtVec3 local_ctr;
+    float local_rad = 0;
+    const RtVec3 *local_norms = rt_ship_get_normals(object, src_v, vc, &local_ctr, &local_rad);
+    if (!local_norms) return;
+
+    /* World position (Y-up Wipeout units) and Y-up local basis (Bx=+X, By=+Y_down, Bz=+Z) */
+    RtVec3 P_world, Bx = rv3(1, 0, 0), By = rv3(0, -1, 0), Bz = rv3(0, 0, 1);
+    if (matched_ship >= 0) {
+        const BYTE *ships = *(const BYTE **)(game + 0x518030);
+        float ppos[3], pnose[3], pwing[3];
+        if (refresh_ship_pose(matched_ship, ppos, pnose, pwing)) {
+            P_world = rv3(ppos[0], -ppos[1], ppos[2]);
+            RtVec3 w = rv3(pwing[0], -pwing[1], pwing[2]);
+            RtVec3 n = rv3(pnose[0], -pnose[1], pnose[2]);
+            if (rv3_dot(w, w) > 1.0f && rv3_dot(n, n) > 1.0f) {
+                Bx = rv3_norm(w);
+                Bz = rv3_norm(n);
+            }
+        } else {
+            const LONG *sp = (const LONG *)(ships + (UINT)matched_ship * 240 + 0x40);
+            P_world = rv3((float)sp[0], -(float)sp[1], (float)sp[2]);
+            if (skel) {
+                const SHORT *m = (const SHORT *)skel;
+                RtVec3 w = rv3((float)m[0], -(float)m[3], (float)m[6]);
+                RtVec3 n = rv3((float)m[2], -(float)m[5], (float)m[8]);
+                if (rv3_dot(w, w) > 1.0f && rv3_dot(n, n) > 1.0f) {
+                    Bx = rv3_norm(w);
+                    Bz = rv3_norm(n);
+                }
+            }
+        }
+        By = rv3_norm(rv3_cross(Bx, Bz));
+    } else {
+        if (!have_obj_m) return;
+        float cx = local_ctr.x * obj_m[0] + local_ctr.y * obj_m[4] + local_ctr.z * obj_m[8]  + obj_m[12];
+        float cy = local_ctr.x * obj_m[1] + local_ctr.y * obj_m[5] + local_ctr.z * obj_m[9]  + obj_m[13];
+        float cz = local_ctr.x * obj_m[2] + local_ctr.y * obj_m[6] + local_ctr.z * obj_m[10] + obj_m[14];
+        P_world = rv3(cx * 4096.0f, -cy * 4096.0f, cz * 4096.0f);
+        RtVec3 rx = rv3(obj_m[0], -obj_m[1], obj_m[2]);
+        RtVec3 ry = rv3(obj_m[4], -obj_m[5], obj_m[6]);
+        RtVec3 rz = rv3(obj_m[8], -obj_m[9], obj_m[10]);
+        if (rv3_dot(rx, rx) > 1e-4f) Bx = rv3_norm(rx);
+        if (rv3_dot(ry, ry) > 1e-4f) By = rv3_norm(ry);
+        if (rv3_dot(rz, rz) > 1e-4f) Bz = rv3_norm(rz);
+    }
+
+    RtVec3 up_w = rv3_mul(By, -1.0f);
+    float lift = matched_ship >= 0 ? 120.0f : (local_rad > 160.0f ? 120.0f : 65.0f);
+    RtVec3 probe = rv3_add(P_world, rv3_mul(up_w, lift));
+
+    const SceneTrackProfile *p = rt_ctx.prof;
+    if (!p) return;
+
+    /* 1. Probe hemisphere sky/cave visibility & 4-bounce wall GI + downward road bounce
+     *    Ships & large moving objects (trains/drones/droid): 6 hemi + 1 down;
+     *    Small fast projectiles (mines/rockets): 4 hemi + 1 down. */
+    UINT n_hemi = (matched_ship >= 0 || local_rad >= 180.0f) ? 6u : 4u;
+    float sky_acc = 0, gi_r = 0, gi_g = 0, gi_b = 0;
+    for (UINT h = 0; h < n_hemi; ++h) {
+        float ht; int htri;
+        if (!rt_bvh_closest(probe, rt_ship_hemi_dirs[h], 40.0f, 30000.0f, &ht, &htri)) {
+            sky_acc += 1.0f;
+        } else {
+            gi_r += rt_tri_emit[htri * 3 + 0];
+            gi_g += rt_tri_emit[htri * 3 + 1];
+            gi_b += rt_tri_emit[htri * 3 + 2];
+        }
+    }
+    float inv_h = 1.0f / (float)n_hemi;
+    float sky_raw = sky_acc * inv_h;
+    gi_r *= inv_h; gi_g *= inv_h; gi_b *= inv_h;
+
+    float gnd_r = gi_r, gnd_g = gi_g, gnd_b = gi_b;
+    {
+        float ht; int htri;
+        if (rt_bvh_closest(probe, rv3(0, -1, 0), 40.0f, 6000.0f, &ht, &htri)) {
+            gnd_r = rt_tri_emit[htri * 3 + 0];
+            gnd_g = rt_tri_emit[htri * 3 + 1];
+            gnd_b = rt_tri_emit[htri * 3 + 2];
+        }
+    }
+
+    /* 2. Soft multi-point sun shadow visibility on day tracks */
+    float sun_raw = 0;
+    if (p->rt_mode != SCENE_RT_NIGHT_LOCAL) {
+        if (matched_ship >= 0 || local_rad >= 180.0f) {
+            float sx = matched_ship >= 0 ? 220.0f : (local_rad < 600.0f ? local_rad * 0.6f : 360.0f);
+            float sz = matched_ship >= 0 ? 260.0f : sx;
+            const float hull_off[5][2] = { {0, 0}, {0, sz}, {0, -sz}, {sx, 0}, {-sx, 0} };
+            UINT unocc = 0;
+            for (UINT k = 0; k < 5; ++k) {
+                RtVec3 sp = rv3_add(probe, rv3_add(rv3_mul(Bx, hull_off[k][0]), rv3_mul(Bz, hull_off[k][1])));
+                if (!rt_bvh_occluded(sp, rt_ctx.sun_dir, 60.0f, 120000.0f)) ++unocc;
+            }
+            sun_raw = (float)unocc * 0.2f;
+        } else {
+            sun_raw = rt_bvh_occluded(probe, rt_ctx.sun_dir, 50.0f, 120000.0f) ? 0.0f : 1.0f;
+        }
+    }
+
+    /* Smooth shadow crossings cleanly across frames (resets instantly on teleport or first frame) */
+    RtDynSmooth *sm = rt_dyn_get_smooth(matched_ship, object, skel);
+    RtVec3 dp = rv3_sub(P_world, sm->pos);
+    BOOL reset_smooth = !sm->valid || rv3_dot(dp, dp) > 2500.0f * 2500.0f;
+    float alpha = reset_smooth ? 1.0f : 0.30f;
+    sm->sun = reset_smooth ? sun_raw : (sm->sun + (sun_raw - sm->sun) * alpha);
+    sm->sky = reset_smooth ? sky_raw : (sm->sky + (sky_raw - sm->sky) * alpha);
+    sm->gi[0] = reset_smooth ? gi_r : (sm->gi[0] + (gi_r - sm->gi[0]) * alpha);
+    sm->gi[1] = reset_smooth ? gi_g : (sm->gi[1] + (gi_g - sm->gi[1]) * alpha);
+    sm->gi[2] = reset_smooth ? gi_b : (sm->gi[2] + (gi_b - sm->gi[2]) * alpha);
+    sm->gnd[0] = reset_smooth ? gnd_r : (sm->gnd[0] + (gnd_r - sm->gnd[0]) * alpha);
+    sm->gnd[1] = reset_smooth ? gnd_g : (sm->gnd[1] + (gnd_g - sm->gnd[1]) * alpha);
+    sm->gnd[2] = reset_smooth ? gnd_b : (sm->gnd[2] + (gnd_b - sm->gnd[2]) * alpha);
+    sm->pos = P_world;
+    sm->valid = TRUE;
+
+    float sun_vis = sm->sun;
+    float sky_ao  = sm->sky;
+    float s_gi_r  = sm->gi[0],  s_gi_g = sm->gi[1],  s_gi_b = sm->gi[2];
+    float s_gd_r  = sm->gnd[0], s_gd_g = sm->gnd[1], s_gd_b = sm->gnd[2];
+
+    /* 3. On night tracks, gather up to 6 nearest visible local area lights with live BVH occlusion */
+    RtVec3 nl_dir[6];
+    float nl_rgb[6][3];
+    UINT nl_count = 0;
+    if (p->rt_mode == SCENE_RT_NIGHT_LOCAL) {
+        UINT max_nl = (matched_ship >= 0 || local_rad >= 180.0f) ? 6u : 3u;
+        float best_a[6] = {0, 0, 0, 0, 0, 0};
+        for (UINT li = 0; li < rt_light_count; ++li) {
+            const RtLocalLight *L = rt_lights + li;
+            RtVec3 toL = rv3_sub(L->pos, probe);
+            float d2 = rv3_dot(toL, toL);
+            if (d2 > L->range * L->range || d2 < 100.0f) continue;
+            float dist = light_sqrt(d2);
+            float fall = 1.0f - dist / L->range;
+            float atten = L->power * fall * fall / (1.0f + d2 * 4.5e-8f);
+            if (atten < 0.025f) continue;
+            UINT slot_k = nl_count;
+            if (nl_count == max_nl) {
+                UINT min_k = 0;
+                for (UINT k = 1; k < max_nl; ++k) if (best_a[k] < best_a[min_k]) min_k = k;
+                if (atten <= best_a[min_k]) continue;
+                slot_k = min_k;
+            }
+            RtVec3 ldir = rv3_mul(toL, 1.0f / dist);
+            if (rt_bvh_occluded(probe, ldir, 70.0f, dist > 260.0f ? dist - 260.0f : dist)) continue;
+            if (slot_k == nl_count) ++nl_count;
+            best_a[slot_k] = atten;
+            nl_dir[slot_k] = ldir;
+            nl_rgb[slot_k][0] = L->r * atten;
+            nl_rgb[slot_k][1] = L->g * atten;
+            nl_rgb[slot_k][2] = L->b * atten;
+        }
+    }
+
+    /* 4. Shade a non-destructive per-frame copy of the moving object's LitVertex array */
+    LitVertex *dst_v = rt_ship_verts + rt_ship_vert_used;
+    rt_ship_vert_used += vc;
+    copy((BYTE *)dst_v, (const BYTE *)src_v, vc * sizeof(LitVertex));
+
+    for (UINT v = 0; v < vc; ++v) {
+        /* For moving SCENE.PRM objects, always shade from unbaked original RGB & preserve emissives! */
+        DWORD orig = (scn_ref && v < scn_ref->vert_count)
+            ? rt_scn_orig_rgb[scn_ref->orig_offset + v] : dst_v[v].color;
+        if (scn_ref && v < scn_ref->vert_count && rt_scn_emissive[scn_ref->orig_offset + v]) {
+            float c_em[3];
+            rt_tone_curve(((orig >> 16) & 255) / 255.0f, ((orig >> 8) & 255) / 255.0f, (orig & 255) / 255.0f, p, c_em);
+            dst_v[v].color = (orig & 0xff000000u) | ((DWORD)(c_em[0] * 255.0f + 0.5f) << 16) |
+                             ((DWORD)(c_em[1] * 255.0f + 0.5f) << 8) | (DWORD)(c_em[2] * 255.0f + 0.5f);
+            dst_v[v].reserved = RT_BAKED_MID_TAG;
+            continue;
+        }
+        float r0 = (float)((orig >> 16) & 255) / 255.0f;
+        float g0 = (float)((orig >> 8) & 255)  / 255.0f;
+        float b0 = (float)(orig & 255)         / 255.0f;
+        float pk0 = r0 > g0 ? r0 : g0; if (b0 > pk0) pk0 = b0;
+        if (pk0 < 0.004f) {
+            dst_v[v].reserved = RT_BAKED_MID_TAG;
+            continue;
+        }
+        RtVec3 ln = local_norms[v];
+        RtVec3 Nw = rv3_norm(rv3_add(rv3_mul(Bx, ln.x), rv3_add(rv3_mul(By, ln.y), rv3_mul(Bz, ln.z))));
+        float hemi = light_clamp(0.5f + 0.5f * Nw.y, 0, 1);
+        float c[3];
+        BYTE sat_tier = 0;
+
+        if (p->rt_mode == SCENE_RT_NIGHT_LOCAL) {
+            float lr = 0, lg = 0, lb = 0;
+            for (UINT k = 0; k < nl_count; ++k) {
+                float ndl = 0.24f + 0.76f * light_clamp(rv3_dot(Nw, nl_dir[k]), 0, 1);
+                lr += nl_rgb[k][0] * ndl;
+                lg += nl_rgb[k][1] * ndl;
+                lb += nl_rgb[k][2] * ndl;
+            }
+            float gi_w = p->rt_gi_bounce * 0.55f;
+            float b_up = 0.45f + 0.55f * hemi, b_dn = 1.0f - 0.55f * hemi;
+            float ar = lr * 0.42f + (s_gi_r * b_up + s_gd_r * b_dn) * gi_w;
+            float ag = lg * 0.42f + (s_gi_g * b_up + s_gd_g * b_dn) * gi_w;
+            float ab = lb * 0.42f + (s_gi_b * b_up + s_gd_b * b_dn) * gi_w;
+            ar = ar / (1.0f + ar * 0.65f);
+            ag = ag / (1.0f + ag * 0.65f);
+            ab = ab / (1.0f + ab * 0.65f);
+            float base_amb = (0.34f + 0.24f * sky_ao) * (0.78f + 0.22f * hemi);
+            rt_tone_curve(light_clamp(r0 * base_amb + r0 * ar * 0.90f + ar * 0.22f, 0, 1),
+                          light_clamp(g0 * base_amb + g0 * ag * 0.90f + ag * 0.22f, 0, 1),
+                          light_clamp(b0 * base_amb + b0 * ab * 0.90f + ab * 0.22f, 0, 1), p, c);
+            if (p->rt_dynamic_sat) {
+                float lum = 0.299f * c[0] + 0.587f * c[1] + 0.114f * c[2];
+                sat_tier = (lum < 0.22f) ? 1 : ((lum < 0.48f) ? 2 : 0);
+            }
+        } else {
+            float ndotl = rv3_dot(Nw, rt_ctx.sun_dir);
+            float wrap_ndotl = light_clamp((ndotl + 0.22f) / 1.22f, 0, 1);
+            float direct_sun = p->rt_sun_boost * 0.85f * sun_vis * wrap_ndotl;
+            float sky_light  = p->rt_sky_fill * (0.44f + 0.56f * sky_ao) * (0.64f + 0.36f * hemi);
+            float gi_lum     = 0.55f * s_gi_r + 0.45f * s_gd_r * (1.15f - 0.55f * hemi);
+            float bounce_gi  = p->rt_gi_bounce * gi_lum;
+            float env_mult   = (p->rt_mode == SCENE_RT_DAY_PRESERVE)
+                ? (0.50f + 0.30f * sky_ao + 0.34f * bounce_gi + 0.56f * sun_vis * wrap_ndotl)
+                : (0.28f + 0.58f * sky_light + 0.72f * bounce_gi + 0.78f * direct_sun);
+            float final_pk = light_clamp(pk0 * env_mult, 0, 1);
+            float scale = final_pk / pk0;
+            rt_tone_curve(r0 * scale, g0 * scale, b0 * scale, p, c);
+            if (p->rt_dynamic_sat) {
+                float illum = light_clamp(0.28f * sky_ao + 0.72f * sun_vis * wrap_ndotl, 0, 1);
+                sat_tier = (illum < 0.34f) ? 1 : ((illum < 0.58f) ? 2 : 0);
+            }
+        }
+
+        dst_v[v].color = (orig & 0xff000000u) | ((DWORD)(c[0] * 255.0f + 0.5f) << 16) |
+                         ((DWORD)(c[1] * 255.0f + 0.5f) << 8) | (DWORD)(c[2] * 255.0f + 0.5f);
+        dst_v[v].reserved = rt_tag_for_tier(sat_tier);
+    }
+
+    *(LitVertex **)(entry + 0x48) = dst_v;
 }

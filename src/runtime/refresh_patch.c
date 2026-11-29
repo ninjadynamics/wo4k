@@ -92,42 +92,100 @@ static void __cdecl ui_particles(void) {
 }
 static DWORD target_animation_epoch;
 static BOOL target_animation_valid;
-/* Angular speed7680 engine units/second = 11.78rad/s. Trail-bank history and
- * fading use elapsed60Hz ticks; missile acquisition retains the physics clock. */
+typedef struct ReticleBank {
+    float cx,cy,radius,angle;
+    BOOL valid;
+    BOOL live_pos;
+} ReticleBank;
+static ReticleBank reticle_bank[8];
+static BOOL reticle_timer_was_positive;
+/* Angular speed 3840 engine units/second (128/tick at 30 Hz). Trail-bank
+ * history and fading advance on 30 Hz ticks without clobbering the active bank
+ * or flickering trail brightness on sub-tick frames. */
 static void __cdecl ship_effects(void *camera) {
     if(!refresh_active || !refresh_race || !*(DWORD *)(game+0x8c98c)) {
         old_ship_effects(camera);return;
     }
     BOOL advance=!target_animation_valid || target_animation_epoch!=refresh_epoch;
     DWORD spin=*(DWORD *)(game+0x8c96c);
-    BYTE bank=game[0x8c974],green[32],flags[8];
-    copy(flags,game+0x5165c0,8);
+    BYTE bank=game[0x8c974]&7,green[32];
     SHORT last_target=*(SHORT *)(game+0x8c970);
     SHORT timer=*(SHORT *)(game+0x8bb9c);
     const BYTE *ships=*(const BYTE **)(game+0x518030);
     int own=*(SHORT *)(game+0x664820);
-    BOOL rotating=ships && own>=0 && own<15 && ships[own*240+0xb8] && !*(DWORD *)(game+0x89cb0);
-    if(rotating)*(DWORD *)(game+0x8c96c)=spin+ui_angle_step-128;
+    BOOL has_weapon=ships && own>=0 && own<15 && ships[own*240+0xb8];
+    BOOL rotating=has_weapon && !*(DWORD *)(game+0x89cb0);
+    if(!has_weapon) {
+        for(UINT b=0;b<8;++b)reticle_bank[b].valid=FALSE;
+        reticle_timer_was_positive=FALSE;
+    } else if(rotating) {
+        int target_ship=(signed char)ships[own*240+0xbb];
+        if(last_target!=target_ship) {
+            for(UINT b=0;b<8;++b)reticle_bank[b].valid=FALSE;
+            reticle_timer_was_positive=FALSE;
+        }
+        reticle_bank[bank].angle=(float)(((double)spin+(double)ui_angle_step+ui_angle_phase)*(6.283185307179586476925286766559/4096.0));
+        reticle_bank[bank].valid=TRUE;
+        reticle_bank[bank].live_pos=FALSE;
+        float px,py,z_cam;
+        if(project_ship_reticle(target_ship,&px,&py,&z_cam)) {
+            const BYTE *target_ptr=ships+target_ship*240;
+            float size=(float)(((WORD)*(const SHORT *)(target_ptr+0x94))>>1);
+            if(target_ship==own && (*(const DWORD *)(target_ptr+0x0c)&0x40)) {
+                size=(float)*(const SHORT *)(target_ptr+0x98);
+            }
+            float z_native=z_cam*1024.0f;
+            float base_d=z_native>1e-3f?(size*8.0f)/z_native:80.0f;
+            if(base_d>80.0f)base_d=80.0f;
+            if(base_d<0.0f)base_d=0.0f;
+            float phase=(float)refresh_phase;
+            if(phase<0.0f)phase=0.0f;
+            if(phase>1.0f)phase=1.0f;
+            float timer_f=0.0f;
+            if(timer>0) {
+                timer_f=advance?(float)timer-phase:(float)timer+(1.0f-phase);
+                if(timer_f<0.0f)timer_f=0.0f;
+            } else if(!advance && reticle_timer_was_positive) {
+                timer_f=1.0f-phase;
+            }
+            float radius=base_d*0.5f+timer_f*8.0f;
+            if(radius<8.0f)radius=8.0f;
+            reticle_bank[bank].cx=px;
+            reticle_bank[bank].cy=py;
+            reticle_bank[bank].radius=radius;
+            reticle_bank[bank].live_pos=TRUE;
+        }
+        if(advance)reticle_timer_was_positive=timer>0;
+        *(DWORD *)(game+0x8c96c)=spin+ui_angle_step-128;
+    }
     for(UINT i=0;i<32;++i)green[i]=game[0x5163c5+i*16];
+    BOOL precomp[32];
+    for(UINT i=0;i<32;++i) {
+        precomp[i]=FALSE;
+        if(rotating && !ui_steps && timer>0 && (i>>2)!=bank && green[i]>0 && green[i]<=227) {
+            game[0x5163c5+i*16]=(BYTE)(green[i]+28);
+            precomp[i]=TRUE;
+        }
+    }
     old_ship_effects(camera);
     if(rotating) {
-        BYTE native_bank=game[0x8c974],wanted=(bank+ui_steps)&7;
-        if(native_bank!=wanted) {
-            copy(game+0x5163c0+wanted*64,game+0x5163c0+native_bank*64,64);
-            game[0x5165c0+wanted]=game[0x5165c0+native_bank];
-            game[0x5165c0+native_bank]=last_target==*(SHORT *)(game+0x8c970)?flags[native_bank]:0;
-        }
-        game[0x8c974]=wanted;
+        game[0x8c974]=(BYTE)((bank+(ui_steps?1u:0u))&7u);
     }
     for(UINT i=0;i<32;++i) {
         BYTE *value=game+0x5163c5+i*16;
-        if(*value==(BYTE)(green[i]-28)) {
-            BYTE g=green[i];
-            for(UINT n=0;n<ui_steps && g;++n)g-=28;
-            *value=g;
+        if(precomp[i]) {
+            *value=green[i];
+        } else if(*value==(BYTE)(green[i]-28)) {
+            if(!ui_steps) {
+                *value=green[i];
+            } else if(ui_steps>1) {
+                UINT g=green[i];
+                for(UINT n=0;n<ui_steps && g;++n)g=g>28u?g-28u:0u;
+                *value=(BYTE)g;
+            }
         }
     }
-    /* Lock acquisition is gameplay, so retain its accepted30Hz clock. */
+    /* Lock acquisition is gameplay, so retain its accepted 30 Hz clock. */
     if(!advance)*(SHORT *)(game+0x8bb9c)=timer;
     target_animation_epoch=refresh_epoch;target_animation_valid=TRUE;
     finish_race_ui_effects();
@@ -255,13 +313,18 @@ static void sample_refresh_pose(void) {
             ship_wing_current[ship][i]=value;
         }
     }
-    if(continuous)for(UINT ship=0;ship<15;++ship) {
-        float dist2=0;
-        for(UINT i=0;i<3;++i) {float d=ship_current[ship][i]-ship_previous[ship][i];dist2+=d*d;}
-        if(dist2>8192.0f*8192.0f)for(UINT i=0;i<3;++i) {
-            ship_previous[ship][i]=ship_current[ship][i];
-            ship_nose_previous[ship][i]=ship_nose_current[ship][i];
-            ship_wing_previous[ship][i]=ship_wing_current[ship][i];
+    if(continuous) {
+        float cdist2=0;
+        for(UINT i=0;i<3;++i) {float d=camera_current[i]-camera_previous[i];cdist2+=d*d;}
+        if(cdist2>8192.0f*8192.0f)for(UINT i=0;i<3;++i)camera_previous[i]=camera_current[i];
+        for(UINT ship=0;ship<15;++ship) {
+            float dist2=0;
+            for(UINT i=0;i<3;++i) {float d=ship_current[ship][i]-ship_previous[ship][i];dist2+=d*d;}
+            if(dist2>8192.0f*8192.0f)for(UINT i=0;i<3;++i) {
+                ship_previous[ship][i]=ship_current[ship][i];
+                ship_nose_previous[ship][i]=ship_nose_current[ship][i];
+                ship_wing_previous[ship][i]=ship_wing_current[ship][i];
+            }
         }
     }
     refresh_pose_epoch=refresh_epoch;refresh_pose_valid=TRUE;
@@ -281,7 +344,74 @@ static void refresh_ship_delta(int ship,float *delta) {
     for(UINT i=0;i<3;++i)delta[i]=refresh_active && refresh_race && refresh_pose_valid && ship>=0 && ship<15?
         (ship_previous[ship][i]-ship_current[ship][i])*(1-refresh_alpha)+trail_shift[i]:0;
 }
-static void interpolate_render_matrix(float *matrix,const BYTE *skeleton) {
+static float refresh_sqrt(float x) {
+    double y;__asm__("fsqrt":"=t"(y):"0"((double)x));return (float)y;
+}
+static float refresh_atan2(float y,float x) {
+    double r;__asm__("fpatan":"=t"(r):"0"((double)x),"u"((double)y):"st(1)");return (float)r;
+}
+static void refresh_sincos(float a,float *s,float *c) {
+    double ds,dc;__asm__("fsincos":"=t"(dc),"=u"(ds):"0"((double)a));*s=(float)ds;*c=(float)dc;
+}
+/* Geodesic SO(3) interpolation for the 3x3 basis with preserved per-row scale,
+ * avoiding chordal wobble and shear on distant geometry during camera turns. */
+static void interpolate_rigid_matrix(float *out,const float *prev,const float *curr,float alpha) {
+    for(UINT i=0;i<16;++i)out[i]=prev[i]+(curr[i]-prev[i])*alpha;
+    float p[3][3],c[3][3],sp[3],sc[3];
+    for(UINT r=0;r<3;++r) {
+        float lp=prev[r*4+0]*prev[r*4+0]+prev[r*4+1]*prev[r*4+1]+prev[r*4+2]*prev[r*4+2];
+        float lc=curr[r*4+0]*curr[r*4+0]+curr[r*4+1]*curr[r*4+1]+curr[r*4+2]*curr[r*4+2];
+        if(lp<1e-8f || lc<1e-8f)return;
+        sp[r]=refresh_sqrt(lp);sc[r]=refresh_sqrt(lc);
+        float ip=1.0f/sp[r],ic=1.0f/sc[r];
+        for(UINT k=0;k<3;++k) {p[r][k]=prev[r*4+k]*ip;c[r][k]=curr[r*4+k]*ic;}
+    }
+    for(UINT r=0;r<3;++r) {
+        UINT n=(r+1)%3;
+        float dp=p[r][0]*p[n][0]+p[r][1]*p[n][1]+p[r][2]*p[n][2];
+        float dc=c[r][0]*c[n][0]+c[r][1]*c[n][1]+c[r][2]*c[n][2];
+        if(dp<-0.05f || dp>0.05f || dc<-0.05f || dc>0.05f)return;
+    }
+    float dr[3][3];
+    for(UINT i=0;i<3;++i)for(UINT j=0;j<3;++j)
+        dr[i][j]=p[0][i]*c[0][j]+p[1][i]*c[1][j]+p[2][i]*c[2][j];
+    float ax=0.5f*(dr[2][1]-dr[1][2]);
+    float ay=0.5f*(dr[0][2]-dr[2][0]);
+    float az=0.5f*(dr[1][0]-dr[0][1]);
+    float sin_t=refresh_sqrt(ax*ax+ay*ay+az*az);
+    float cos_t=0.5f*(dr[0][0]+dr[1][1]+dr[2][2]-1.0f);
+    if(cos_t<-1.0f)cos_t=-1.0f;
+    if(cos_t>1.0f)cos_t=1.0f;
+    float rstep[3][3];
+    if(sin_t<1e-6f) {
+        if(cos_t<0.0f) {
+            const float (*src)[3]=alpha<0.5f?p:c;
+            for(UINT r=0;r<3;++r) {
+                float s=sp[r]+(sc[r]-sp[r])*alpha;
+                for(UINT k=0;k<3;++k)out[r*4+k]=src[r][k]*s;
+            }
+            return;
+        }
+        for(UINT r=0;r<3;++r) {
+            float s=sp[r]+(sc[r]-sp[r])*alpha;
+            for(UINT k=0;k<3;++k)out[r*4+k]=p[r][k]*s;
+        }
+        return;
+    }
+    float inv=1.0f/sin_t,ux=ax*inv,uy=ay*inv,uz=az*inv;
+    float phi=refresh_atan2(sin_t,cos_t)*alpha,sp_phi,cp_phi;
+    refresh_sincos(phi,&sp_phi,&cp_phi);
+    float omc=1.0f-cp_phi;
+    rstep[0][0]=cp_phi+ux*ux*omc;        rstep[0][1]=ux*uy*omc-uz*sp_phi; rstep[0][2]=ux*uz*omc+uy*sp_phi;
+    rstep[1][0]=uy*ux*omc+uz*sp_phi;     rstep[1][1]=cp_phi+uy*uy*omc;    rstep[1][2]=uy*uz*omc-ux*sp_phi;
+    rstep[2][0]=uz*ux*omc-uy*sp_phi;     rstep[2][1]=uz*uy*omc+ux*sp_phi; rstep[2][2]=cp_phi+uz*uz*omc;
+    for(UINT r=0;r<3;++r) {
+        float s=sp[r]+(sc[r]-sp[r])*alpha;
+        for(UINT col=0;col<3;++col)
+            out[r*4+col]=(p[r][0]*rstep[0][col]+p[r][1]*rstep[1][col]+p[r][2]*rstep[2][col])*s;
+    }
+}
+static void interpolate_render_matrix_core(float *matrix,const BYTE *skeleton,BOOL apply_track_delta) {
     if(!refresh_active || !refresh_race || !*(DWORD *)(game+0x8c98c))return;
     BYTE *motion_camera=refresh_camera();
     BOOL camera_root=motion_camera && skeleton==*(BYTE **)(motion_camera+0x44);
@@ -307,11 +437,11 @@ static void interpolate_render_matrix(float *matrix,const BYTE *skeleton) {
         for(UINT i=12;i<15;++i) {float d=entry->current[i]-entry->previous[i];distance+=d*d;}
         if(distance>4) {copy((BYTE *)entry->previous,(const BYTE *)entry->current,64);if(camera_root)++motion_history_resets;}
     }
-    for(UINT i=0;i<16;++i)matrix[i]=entry->previous[i]+(entry->current[i]-entry->previous[i])*refresh_alpha;
+    interpolate_rigid_matrix(matrix,entry->previous,entry->current,refresh_alpha);
     /* Track and effects already contain the current camera translation in
      * their input vertices. Compensate it through their interpolated parent. */
     BYTE *camera=refresh_camera();
-    if(refresh_pose_valid && camera && skeleton==*(BYTE **)(camera+0x44)) {
+    if(apply_track_delta && refresh_pose_valid && camera && skeleton==*(BYTE **)(camera+0x44)) {
         float delta[3];
         for(UINT i=0;i<3;++i)delta[i]=(camera_previous[i]-camera_current[i])*(1-refresh_alpha)/4096;
         for(UINT i=0;i<3;++i)matrix[12+i]+=delta[0]*matrix[i]+delta[1]*matrix[4+i]+delta[2]*matrix[8+i];
@@ -322,6 +452,9 @@ static void interpolate_render_matrix(float *matrix,const BYTE *skeleton) {
         if(draw_hash!=motion_draw_previous)++motion_draw_changes;
         motion_raw_previous=raw_hash;motion_draw_previous=draw_hash;motion_frame_seen=refresh_frame;
     }
+}
+static void interpolate_render_matrix(float *matrix,const BYTE *skeleton) {
+    interpolate_render_matrix_core(matrix,skeleton,TRUE);
 }
 static const BYTE *__cdecl refresh_skeleton(BYTE *skeleton) {
     const BYTE *matrix=old_refresh_skeleton(skeleton);

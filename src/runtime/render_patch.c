@@ -43,6 +43,7 @@ static DWORD hd_low_alpha_triangles; /* opaque HD world triangles whose vertex a
 static const BYTE *refresh_last_matrix,*refresh_last_skeleton;
 static void refresh_ship_delta(int ship,float *delta);
 static BOOL refresh_ship_pose(int ship,float *position,float *nose,float *wing);
+static BYTE *refresh_camera(void);
 #define TRAIL_VERTEX_TAG 0x574f5452u
 #define FLARE_VERTEX_TAG 0x574f474cu
 #define SKY_VERTEX_TAG 0x574f534bu
@@ -216,7 +217,9 @@ static void __cdecl scaled_quad(float z,const BYTE *p,int blend) {
 }
 /* Native 402991 is DrawPolyG4, also used by projected world flares. It is
  * not a textured UI primitive: those projected centers must never be recentered. */
-static void __cdecl gouraud_quad(float z,const BYTE *p,int blend) {draw_quad(old_gouraud_quad,z,p,blend,320,menu_active());}
+static void __cdecl gouraud_quad(float z,const BYTE *p,int blend) {
+    draw_quad(old_gouraud_quad,z,p,blend,320,menu_active());
+}
 static void __cdecl gradient_quad(float z,const BYTE *p,int blend) {draw_quad(old_gradient_quad,z,p,blend,320,FALSE);}
 static void __cdecl hud(void *ships,int choice,void *config,void *score) {
     DWORD saved_hud_frame=*(DWORD *)(game+0x875a8);
@@ -245,9 +248,7 @@ static void __cdecl hud(void *ships,int choice,void *config,void *score) {
  * Only the separate D3D queue matrix is replaced, so fractional contributions
  * survive every parent multiplication and translation instead of >>12 steps.
  */
-static BOOL precise_transform(float *out,const BYTE *skeleton,UINT depth) {
-    float local[16],parent[16];
-    if(!skeleton || depth>=32)return FALSE;
+static void precise_local(float local[16],const BYTE *skeleton) {
     for(UINT i=0;i<16;++i)local[i]=0;
     const float *rotation=cached_rotation(skeleton);
     for(UINT row=0;row<3;++row)
@@ -255,6 +256,83 @@ static BOOL precise_transform(float *out,const BYTE *skeleton,UINT depth) {
             local[row*4+col]=rotation?rotation[col*3+row]:((const SHORT *)skeleton)[col*3+row]*(1.0f/4096.0f);
     for(UINT col=0;col<3;++col)local[12+col]=((const LONG *)(skeleton+0x14))[col]*(1.0f/4096.0f);
     local[15]=1;
+}
+static void precise_mul(float out[16],const float a[16],const float b[16]) {
+    for(UINT row=0;row<4;++row)
+        for(UINT col=0;col<4;++col) {
+            float value=0;
+            for(UINT k=0;k<4;++k)value+=a[row*4+k]*b[k*4+col];
+            out[row*4+col]=value;
+        }
+}
+static BOOL precise_chain_until(float out[16],const BYTE *skeleton,const BYTE *cam_pos,const BYTE *cam_root,const BYTE **camera_anc,UINT depth) {
+    float local[16],parent[16];
+    if(!skeleton || depth>=32)return FALSE;
+    precise_local(local,skeleton);
+    const BYTE *super=*(const BYTE *const *)(skeleton+0x44);
+    if(!super || super==cam_pos || super==cam_root) {
+        if(camera_anc)*camera_anc=super;
+        copy((BYTE *)out,(const BYTE *)local,sizeof(local));
+        return TRUE;
+    }
+    if(!precise_chain_until(parent,super,cam_pos,cam_root,camera_anc,depth+1))return FALSE;
+    precise_mul(out,local,parent);
+    return TRUE;
+}
+static BOOL precise_transform(float *out,const BYTE *skeleton,UINT depth) {
+    if(!skeleton || depth>=32)return FALSE;
+    if(!depth && refresh_active && refresh_race && *(DWORD *)(game+0x8c98c)) {
+        const BYTE *cam_pos=refresh_camera();
+        const BYTE *cam_root=cam_pos?*(const BYTE *const *)(cam_pos+0x44):0;
+        if(cam_root && skeleton==cam_root) {
+            precise_local(out,cam_root);
+            interpolate_render_matrix_core(out,cam_root,TRUE);
+            return TRUE;
+        }
+        if(cam_pos && skeleton==cam_pos) {
+            float cp[16],cr[16];
+            precise_local(cp,cam_pos);
+            interpolate_render_matrix_core(cp,cam_pos,FALSE);
+            if(refresh_pose_valid)for(UINT i=0;i<3;++i)
+                cp[12+i]=(camera_previous[i]+(camera_current[i]-camera_previous[i])*refresh_alpha)*(1.0f/4096.0f);
+            if(!cam_root) {copy((BYTE *)out,(const BYTE *)cp,sizeof(cp));return TRUE;}
+            precise_local(cr,cam_root);
+            interpolate_render_matrix_core(cr,cam_root,FALSE);
+            precise_mul(out,cp,cr);
+            return TRUE;
+        }
+        /* Split object world transform from camera pose so distant geometry
+         * interpolates in world space (zero teleport resets, smooth SO(3) arcs). */
+        float obj_world[16];
+        const BYTE *cam_anc=0;
+        if(!precise_chain_until(obj_world,skeleton,cam_pos,cam_root,&cam_anc,0))return FALSE;
+        interpolate_render_matrix_core(obj_world,skeleton,FALSE);
+        if(cam_anc && cam_anc==cam_pos) {
+            float cp[16],cr[16],view[16];
+            precise_local(cp,cam_pos);
+            interpolate_render_matrix_core(cp,cam_pos,FALSE);
+            if(refresh_pose_valid)for(UINT i=0;i<3;++i)
+                cp[12+i]=(camera_previous[i]+(camera_current[i]-camera_previous[i])*refresh_alpha)*(1.0f/4096.0f);
+            if(cam_root) {
+                precise_local(cr,cam_root);
+                interpolate_render_matrix_core(cr,cam_root,FALSE);
+                precise_mul(view,cp,cr);
+            } else copy((BYTE *)view,(const BYTE *)cp,sizeof(view));
+            precise_mul(out,obj_world,view);
+            return TRUE;
+        }
+        if(cam_anc && cam_anc==cam_root) {
+            float cr[16];
+            precise_local(cr,cam_root);
+            interpolate_render_matrix_core(cr,cam_root,FALSE);
+            precise_mul(out,obj_world,cr);
+            return TRUE;
+        }
+        copy((BYTE *)out,(const BYTE *)obj_world,sizeof(obj_world));
+        return TRUE;
+    }
+    float local[16],parent[16];
+    precise_local(local,skeleton);
     const BYTE *super=*(const BYTE *const *)(skeleton+0x44);
     if(!super) {
         copy((BYTE *)out,(const BYTE *)local,sizeof(local));
@@ -262,12 +340,7 @@ static BOOL precise_transform(float *out,const BYTE *skeleton,UINT depth) {
         return TRUE;
     }
     if(!precise_transform(parent,super,depth+1))return FALSE;
-    for(UINT row=0;row<4;++row)
-        for(UINT col=0;col<4;++col) {
-            float value=0;
-            for(UINT k=0;k<4;++k)value+=local[row*4+k]*parent[k*4+col];
-            out[row*4+col]=value;
-        }
+    precise_mul(out,local,parent);
     if(!depth)interpolate_render_matrix(out,skeleton);
     return TRUE;
 }
@@ -286,10 +359,12 @@ static void __cdecl render_object(BYTE *object,int mode,BYTE *rgb) {
     update_projection();
     int before=*(int *)(game+0x53f19c);
     old_render_object(object,mode,rgb);
-    if(installed && __builtin_return_address(0)==game+0x2bb17)capture_backdrop(before);
+    BOOL is_backdrop = installed && __builtin_return_address(0)==game+0x2bb17;
+    if(is_backdrop)capture_backdrop(before);
     if(installed && object) {
         fix_queued_matrix(before,*(BYTE **)(object+0x30));
         capture_ship_glow_matrix(object,before);
+        if(!is_backdrop)rt_light_ship_entry(object,before);
     }
 }
 static void __cdecl render_skeleton(BYTE *skeleton,void *vertices,int count,void *triangles,void *quads,int quad_count,int mode) {

@@ -192,13 +192,13 @@ static BOOL ui_hd_load(const char *filename,UINT index,UINT pages,BOOL cycled,BO
     BOOL ok=ui_hd_upload(pixels,width,width,page);
     if(ok && hd_world_name(filename)){
         page->world=TRUE;
-        /* Upload zero-haze Purkinje shade (0.66x) and Hunt sun (1.22x) sibling pages (keep original alpha). */
-        if(width<=1024) {
+        /* Upload Purkinje shade (0.82x) and soft-shade (0.91x) sibling pages (capped at 1.00x native max). */
+        if(width<=2048 && scene_any_dynamic_sat()) {
             BYTE *variant=VirtualAlloc(0,width*width*4,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
             if(variant) {
-                ui_hd_scale_saturation(pixels,variant,width*width,0.66f);
+                ui_hd_scale_saturation(pixels,variant,width*width,0.82f);
                 if(ui_hd_upload(variant,width,width,shade))shade->world=TRUE;
-                ui_hd_scale_saturation(pixels,variant,width*width,1.22f);
+                ui_hd_scale_saturation(pixels,variant,width*width,0.91f);
                 if(ui_hd_upload(variant,width,width,sun))sun->world=TRUE;
                 VirtualFree(variant,0,MEM_RELEASE);
             }
@@ -244,15 +244,16 @@ static void __cdecl ui_native_load(int unused,const char *filename,SHORT first,S
 }
 static UINT ui_hd_world_sat_tier(const BYTE *triangle,const TLVertex *vertices,UINT count) {
     if(!rt_dyn_sat_active || !vertices)return 0;
-    int score=0;
+    /* Average 3 corners: SHADE(0.66x)=0, SOFT-SHADE(0.84x)=1, FULL(1.00x)=2.
+     * Boundary triangles between shade and sunlight smoothly land on 0.84x. */
+    UINT sum=0;
     for(UINT k=0;k<3;++k) {
         UINT idx=((const WORD *)triangle)[k];
         if(idx>=count)return 0;
         DWORD tag=*(const DWORD *)((const BYTE *)(vertices+idx)+12);
-        if(tag==RT_BAKED_SUN_TAG)++score;
-        else if(tag==RT_BAKED_SHADE_TAG)--score;
+        sum+=(tag==RT_BAKED_SHADE_TAG)?0u:((tag==RT_BAKED_SUN_TAG)?1u:2u);
     }
-    return score>=2?2:(score<=-2?1:0);
+    return sum<=1u?1u:(sum<=4u?2u:0u);
 }
 static BOOL ui_hd_logo_triangle(const BYTE *triangle,const TLVertex *vertices,UINT count) {
     if(!ui_hd_logo.handle || !vertices)return FALSE;

@@ -757,10 +757,18 @@ static void test_prepared(const Source *source, bool start)
         }
     }
     if (start) {
-        CHECK(code == VIDEO_EXIT_OK && movie_log(&fixture, movie, text) &&
-            strstr(text, "\"video_start_received\"") != NULL &&
-            strstr(text, "\"video_window_shown\"") != NULL,
+        bool ok = code == VIDEO_EXIT_OK && movie_log(&fixture, movie, text);
+        const char *ready_ev = ok ? strstr(text, "\"video_ready\"") : NULL;
+        const char *cued_ev = ok ? strstr(text, "\"video_cued\"") : NULL;
+        const char *clock_ev = ok ? strstr(text, "\"video_clock_moving\"") : NULL;
+        const char *shown_ev = ok ? strstr(text, "\"video_window_shown\"") : NULL;
+        CHECK(ok && strstr(text, "\"video_start_received\"") != NULL &&
+            shown_ev != NULL,
             "the start event plays the prepared movie");
+        CHECK(ready_ev != NULL && cued_ev != NULL && ready_ev < cued_ev,
+            "prepared preroll completes after video_ready before video_cued");
+        CHECK(clock_ev != NULL && shown_ev != NULL && clock_ev < shown_ev,
+            "prepared window reveals only after video_clock_moving");
         printf("PASS: a prepared player waits, stages and plays on its start "
             "event.\n");
     } else {

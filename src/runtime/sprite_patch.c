@@ -36,13 +36,66 @@ static void adjust_reticle_vertex(TLVertex *v) {
 }
 static void __cdecl target_line(float z,const BYTE *p,int blend) {
     if(p>=game+0x5163c0 && p<game+0x5165c0) {
-        const BYTE *bank=game+0x5163c0+((p-game-0x5163c0)/64)*64;
-        float x=0,y=0;
-        for(UINT i=0;i<4;++i)for(UINT j=0;j<2;++j) {
-            x+=*(const SHORT *)(bank+i*16+8+j*4);y+=*(const SHORT *)(bank+i*16+10+j*4);
+        UINT offset=(UINT)(p-(game+0x5163c0));
+        UINT bank_idx=offset/64u,side_idx=(offset%64u)/16u;
+        const BYTE *bank=game+0x5163c0+bank_idx*64u;
+        float cx=0,cy=0;
+        for(UINT s=0;s<4;++s) {
+            cx+=*(const SHORT *)(bank+s*16+8);
+            cy+=*(const SHORT *)(bank+s*16+10);
         }
-        reticle_cx=x/8;reticle_cy=y/8;++reticle_depth;
-        old_target_line(z,p,blend);--reticle_depth;
+        cx*=0.25f;cy*=0.25f;
+        reticle_cx=cx;reticle_cy=cy;
+        BYTE *buffer=*(BYTE **)(game+0x87038);
+        UINT before=buffer?*(UINT *)(buffer+0x39214):0;
+        ++reticle_depth;
+        old_target_line(z,p,blend);
+        --reticle_depth;
+        /* Reconstruct exact mitered rotating square using interpolated ship
+         * center/radius/angle and separate X/Y aspect scales (scale_x includes
+         * ui_x so 640x480 stretched to widescreen stays a 1:1 physical square). */
+        if(installed && buffer && *(BYTE **)(game+0x87038)==buffer && *(UINT *)(buffer+0x39214)==before+4) {
+            const ReticleBank *rb=&reticle_bank[bank_idx];
+            float rcx=cx,rcy=cy,radius=0.0f;
+            if(rb->valid && rb->live_pos) {
+                rcx=rb->cx;rcy=rb->cy;radius=rb->radius;
+            } else {
+                for(UINT s=0;s<4;++s) {
+                    float dx=*(const SHORT *)(bank+s*16+8)-cx;
+                    float dy=*(const SHORT *)(bank+s*16+10)-cy;
+                    radius+=refresh_sqrt(dx*dx+dy*dy);
+                }
+                radius*=0.25f;
+            }
+            if(radius>=0.5f) {
+                float ux,uy;
+                if(rb->valid) {
+                    refresh_sincos(rb->angle,&ux,&uy);
+                } else {
+                    float dx0=*(const SHORT *)(bank+8)-cx;
+                    float dy0=*(const SHORT *)(bank+10)-cy;
+                    float len0=refresh_sqrt(dx0*dx0+dy0*dy0);
+                    if(len0<1e-4f)return;
+                    ux=dx0/len0;uy=dy0/len0;
+                }
+                float width=*(float *)(game+0xaf0b4),height=*(float *)(game+0xc8630);
+                float scx=rcx*width/320.0f+(float)*(const SHORT *)(game+0x66add8);
+                float scy=rcy*height/240.0f+(float)*(const SHORT *)(game+0x66adda);
+                float scale_x=width*ui_x/320.0f,scale_y=height*ui_y/240.0f;
+                float stroke_v=0.55f;
+                float min_scale=scale_x<scale_y?scale_x:scale_y;
+                if(min_scale>1e-4f && stroke_v*min_scale<0.5f)stroke_v=0.5f/min_scale;
+                float dr=stroke_v*0.70710678f;
+                float r_out=radius+dr,r_in=radius>dr?radius-dr:0.0f;
+                float dx[4]={ux,uy,-ux,-uy},dy[4]={uy,-ux,-uy,ux};
+                UINT k0=side_idx&3u,k1=(side_idx+1u)&3u;
+                TLVertex *v=(TLVertex *)(buffer+0xa410)+before;
+                v[0].x=scx+dx[k0]*r_out*scale_x;v[0].y=scy+dy[k0]*r_out*scale_y;
+                v[1].x=scx+dx[k0]*r_in*scale_x; v[1].y=scy+dy[k0]*r_in*scale_y;
+                v[2].x=scx+dx[k1]*r_out*scale_x;v[2].y=scy+dy[k1]*r_out*scale_y;
+                v[3].x=scx+dx[k1]*r_in*scale_x; v[3].y=scy+dy[k1]*r_in*scale_y;
+            }
+        }
     } else old_target_line(z,p,blend);
 }
 static void __cdecl effect_triangle(float z,const BYTE *p,int blend) {

@@ -18,6 +18,11 @@ typedef struct VideoWindow {
     bool layered; /* created hidden: transparent until shown */
     bool staged;  /* on screen but fully transparent and click-through */
     bool shown;
+    bool fading;
+    BYTE alpha;
+    DWORD fade_duration_ms;
+    LARGE_INTEGER fade_start;
+    LARGE_INTEGER fade_freq;
     bool clicked;
     bool close_requested;
     bool destroyed;
@@ -47,6 +52,11 @@ bool video_window_stage(VideoWindow *window);
 /* Show (or make opaque) without activating, topmost unless probe; repeated
  * calls do nothing. */
 void video_window_show(VideoWindow *window);
+/* Show a layered window by fading alpha from 0 to 255 over duration_ms
+ * (non-blocking; advance each loop iteration with video_window_step_fade).
+ * Falls back to immediate video_window_show when not layered or probe. */
+void video_window_show_fade(VideoWindow *window, DWORD duration_ms);
+void video_window_step_fade(VideoWindow *window);
 /* Follows which program is in front, without ever activating the window.
  * While the game (or the player) is, the window stays topmost and above any
  * of the game's windows covering it: DDrawCompat raises its presentation

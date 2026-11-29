@@ -119,14 +119,40 @@ static void test_follow_focus(HINSTANCE instance)
     }
 }
 
+static void test_show_fade(HINSTANCE instance)
+{
+    VideoWindow window;
+    CHECK(video_window_create(&window, instance, NULL, false, true));
+    CHECK(video_window_stage(&window));
+    video_window_show_fade(&window, 40);
+    CHECK(window.shown && window.fading && window.alpha == 0);
+    CHECK((GetWindowLongPtrW(window.hwnd, GWL_EXSTYLE) & WS_EX_TRANSPARENT) == 0);
+    for (int i = 0; i < 40 && window.fading; ++i) {
+        Sleep(5);
+        video_window_step_fade(&window);
+    }
+    CHECK(!window.fading && window.alpha == 255);
+    video_window_destroy(&window);
+
+    /* Probe windows skip the fade-in and snap straight to opaque. */
+    VideoWindow probe;
+    CHECK(video_window_create(&probe, instance, NULL, true, true));
+    CHECK(video_window_stage(&probe));
+    video_window_show_fade(&probe, 40);
+    CHECK(probe.shown && !probe.fading && probe.alpha == 255);
+    video_window_destroy(&probe);
+}
+
 int main(void)
 {
-    test_follow_focus(GetModuleHandleW(NULL));
+    HINSTANCE instance = GetModuleHandleW(NULL);
+    test_follow_focus(instance);
+    test_show_fade(instance);
     if (failures != 0) {
         fprintf(stderr, "FAIL: %d video window check(s) failed.\n", failures);
         return 1;
     }
     printf("PASS: the player window follows the game in and out of the "
-        "front.\n");
+        "front and fades in smoothly.\n");
     return 0;
 }

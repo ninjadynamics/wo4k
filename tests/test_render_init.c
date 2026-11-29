@@ -15,6 +15,87 @@ static UINT art_blits,art_flushes;
 static HRESULT WINAPI fixture_art_blt(IDirectDrawSurface *target,RECT *dest,IDirectDrawSurface *source,RECT *src,DWORD flags,DDBLTFX *fx){
     (void)target;(void)dest;(void)source;(void)src;(void)flags;(void)fx;++art_blits;return 0;
 }
+static UINT fade_black_clears,fade_image_blits,fade_flips,fade_execs,fade_eb_releases,fade_notice_releases;
+static StartupFadeBuf fade_eb_storage;
+static BYTE fade_last_alpha;
+static HRESULT WINAPI fixture_fade_blt(IDirectDrawSurface *target,RECT *dest,IDirectDrawSurface *source,RECT *src,DWORD flags,DDBLTFX *fx){
+    (void)target;(void)dest;(void)src;
+    if((flags & DDBLT_COLORFILL) && fx && fx->dwFillColor==0)++fade_black_clears;
+    else if(source)++fade_image_blits;
+    return 0;
+}
+static HRESULT WINAPI fixture_fade_flip(IDirectDrawSurface *surface,IDirectDrawSurface *override,DWORD flags){
+    (void)surface;(void)override;(void)flags;++fade_flips;return 0;
+}
+static ULONG WINAPI fixture_fade_release(IDirectDrawSurface *surface){
+    (void)surface;++fade_notice_releases;return 0;
+}
+static HRESULT WINAPI fixture_fade_eb_lock(IDirect3DExecuteBuffer *eb,D3DEXECUTEBUFFERDESC *desc){
+    (void)eb;desc->lpData=&fade_eb_storage;return 0;
+}
+static HRESULT WINAPI fixture_fade_eb_unlock(IDirect3DExecuteBuffer *eb){(void)eb;return 0;}
+static HRESULT WINAPI fixture_fade_eb_setdata(IDirect3DExecuteBuffer *eb,D3DEXECUTEDATA *data){(void)eb;(void)data;return 0;}
+static ULONG WINAPI fixture_fade_eb_release(IDirect3DExecuteBuffer *eb){(void)eb;++fade_eb_releases;return 0;}
+static IDirect3DExecuteBufferVtbl fixture_fade_eb_vtbl={
+    .Release=fixture_fade_eb_release,.Lock=fixture_fade_eb_lock,
+    .Unlock=fixture_fade_eb_unlock,.SetExecuteData=fixture_fade_eb_setdata
+};
+static IDirect3DExecuteBuffer fixture_fade_eb={&fixture_fade_eb_vtbl};
+static HRESULT WINAPI fixture_fade_create_eb(IDirect3DDevice *dev,D3DEXECUTEBUFFERDESC *desc,IDirect3DExecuteBuffer **out,IUnknown *outer){
+    (void)dev;(void)outer;if(desc->dwBufferSize!=sizeof(StartupFadeBuf))return E_INVALIDARG;
+    *out=&fixture_fade_eb;return 0;
+}
+static HRESULT WINAPI fixture_fade_begin(IDirect3DDevice *dev){(void)dev;return 0;}
+static HRESULT WINAPI fixture_fade_end(IDirect3DDevice *dev){(void)dev;return 0;}
+static HRESULT WINAPI fixture_fade_exec(IDirect3DDevice *dev,IDirect3DExecuteBuffer *eb,IDirect3DViewport *vp,DWORD flags){
+    (void)dev;(void)eb;(void)vp;(void)flags;++fade_execs;
+    /* Pure black RGB=0 with alpha in high byte. */
+    if((fade_eb_storage.verts[0].color & 0x00ffffff)!=0)ExitProcess(230);
+    fade_last_alpha=(BYTE)(fade_eb_storage.verts[0].color>>24);
+    return 0;
+}
+static HRESULT WINAPI fixture_fade_vp_clear(IDirect3DViewport *vp,DWORD count,LPD3DRECT rects,DWORD flags){
+    (void)vp;(void)count;(void)rects;(void)flags;return 0;
+}
+static void test_startup_notice_fade(BYTE *image){
+    static IDirectDrawSurfaceVtbl target_vtbl={.Blt=fixture_fade_blt,.Flip=fixture_fade_flip};
+    static IDirectDrawSurfaceVtbl art_vtbl={.Release=fixture_fade_release};
+    static IDirect3DDeviceVtbl dev_vtbl={
+        .CreateExecuteBuffer=fixture_fade_create_eb,.BeginScene=fixture_fade_begin,
+        .EndScene=fixture_fade_end,.Execute=fixture_fade_exec
+    };
+    static IDirect3DViewportVtbl vp_vtbl={.Clear=fixture_fade_vp_clear};
+    IDirectDrawSurface target={&target_vtbl},primary={&target_vtbl},notice_art={&art_vtbl};
+    IDirect3DDevice device={&dev_vtbl};
+    IDirect3DViewport viewport={&vp_vtbl};
+    IDirect3DViewport *saved_vp=*(IDirect3DViewport **)(image+0xc8c88);
+    IDirect3DDevice *saved_dev=*(IDirect3DDevice **)(image+0xc8d10);
+    IDirectDrawSurface *saved_target=*(IDirectDrawSurface **)(image+0xabd24);
+    IDirectDrawSurface *saved_primary=*(IDirectDrawSurface **)(image+0x8f8d8);
+    *(IDirectDrawSurface **)(image+0xabd24)=&target;
+    *(IDirectDrawSurface **)(image+0x8f8d8)=&primary;
+    *(IDirect3DDevice **)(image+0xc8d10)=&device;
+    *(IDirect3DViewport **)(image+0xc8c88)=&viewport;
+    *(float *)(image+0xaf0b4)=1920.0f;*(float *)(image+0xc8630)=1080.0f;
+    fade_black_clears=fade_image_blits=fade_flips=fade_execs=fade_eb_releases=fade_notice_releases=0;
+    fade_last_alpha=0;
+    startup_art[1].surface=&notice_art;startup_art[1].width=1920;startup_art[1].height=1080;
+    startup_notice_hold=&notice_art;
+    startup_notice_drawn=FALSE;startup_notice_finished=FALSE;startup_notice_frames=0;
+    /* Simulate 2 notice frames, then notice ends (game released its ref). */
+    startup_notice_drawn=TRUE;startup_present();
+    startup_notice_drawn=TRUE;startup_present();
+    if(startup_notice_finished || fade_execs || fade_notice_releases)ExitProcess(231);
+    startup_present();
+    if(!startup_notice_finished || startup_notice_hold!=0 || fade_notice_releases!=1)ExitProcess(232);
+    if(fade_execs<2 || fade_image_blits<2 || fade_last_alpha<200 || fade_eb_releases!=1)ExitProcess(233);
+    if(fade_black_clears<2 || fade_flips<2)ExitProcess(234);
+    startup_art[1].surface=0;startup_art[1].width=0;startup_art[1].height=0;
+    *(IDirectDrawSurface **)(image+0xabd24)=saved_target;
+    *(IDirectDrawSurface **)(image+0x8f8d8)=saved_primary;
+    *(IDirect3DDevice **)(image+0xc8d10)=saved_dev;
+    *(IDirect3DViewport **)(image+0xc8c88)=saved_vp;
+}
 static void __cdecl fixture_art_flush(int layer){if(layer==1 && art_blits!=2)ExitProcess(38);++art_flushes;}
 static UINT title_order,queued_executions,native_presents;
 static BOOL expect_title_execute;
@@ -258,6 +339,7 @@ void __stdcall test_entry(void){
     startup_flush(1);
     if(art_blits!=2 || art_flushes || *(DWORD *)(image+0x4f57b4) || *(DWORD *)(image+0x4f57b0)!=1)ExitProcess(36);
     startup_flush(0);if(art_blits!=2 || art_flushes!=1)ExitProcess(39);
+    test_startup_notice_fade(image);
     BYTE instructions[28]={8,8,1,0},rewritten[512];
     *(DWORD *)(instructions+4)=1;*(DWORD *)(instructions+8)=123;
     instructions[12]=3;instructions[13]=8;*(WORD *)(instructions+14)=1;

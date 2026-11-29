@@ -287,6 +287,7 @@ void video_window_show(VideoWindow *window)
     if (window->layered) {
         /* Opaque, and taking clicks (a click skips) from now on. */
         SetLayeredWindowAttributes(window->hwnd, 0, 255, LWA_ALPHA);
+        window->alpha = 255;
         LONG_PTR ex_style = GetWindowLongPtrW(window->hwnd, GWL_EXSTYLE);
         SetWindowLongPtrW(window->hwnd, GWL_EXSTYLE,
             ex_style & ~(LONG_PTR)WS_EX_TRANSPARENT);
@@ -295,8 +296,69 @@ void video_window_show(VideoWindow *window)
         video_window_place(window);
         UpdateWindow(window->hwnd);
     }
+    window->fading = false;
     window->clicked = false;
     window->shown = true;
+}
+
+void video_window_show_fade(VideoWindow *window, DWORD duration_ms)
+{
+    if (window->hwnd == NULL || window->shown) {
+        return;
+    }
+    if (!window->layered || window->probe || duration_ms == 0) {
+        video_window_show(window);
+        return;
+    }
+    /* Start fully transparent over the already-black screen, taking clicks
+     * right away so skipping works even during the fade-in. */
+    SetLayeredWindowAttributes(window->hwnd, 0, 0, LWA_ALPHA);
+    window->alpha = 0;
+    LONG_PTR ex_style = GetWindowLongPtrW(window->hwnd, GWL_EXSTYLE);
+    SetWindowLongPtrW(window->hwnd, GWL_EXSTYLE,
+        ex_style & ~(LONG_PTR)WS_EX_TRANSPARENT);
+    if (!window->staged) {
+        video_window_place(window);
+        UpdateWindow(window->hwnd);
+    }
+    window->clicked = false;
+    window->shown = true;
+    window->fading = true;
+    window->fade_duration_ms = duration_ms;
+    QueryPerformanceCounter(&window->fade_start);
+    QueryPerformanceFrequency(&window->fade_freq);
+}
+
+void video_window_step_fade(VideoWindow *window)
+{
+    if (!window->fading || window->hwnd == NULL || !window->layered) {
+        return;
+    }
+    LARGE_INTEGER now;
+    double ms = (double)window->fade_duration_ms;
+    if (window->fade_freq.QuadPart > 0 && QueryPerformanceCounter(&now)) {
+        ms = (double)(now.QuadPart - window->fade_start.QuadPart) * 1000.0 /
+            (double)window->fade_freq.QuadPart;
+    }
+    double u = window->fade_duration_ms > 0 ?
+        ms / (double)window->fade_duration_ms : 1.0;
+    if (u >= 1.0) {
+        if (window->alpha != 255) {
+            SetLayeredWindowAttributes(window->hwnd, 0, 255, LWA_ALPHA);
+            window->alpha = 255;
+        }
+        window->fading = false;
+        return;
+    }
+    if (u < 0.0) {
+        u = 0.0;
+    }
+    double ease = u * u;
+    BYTE alpha = (BYTE)(ease * 255.0 + 0.5);
+    if (alpha != window->alpha) {
+        SetLayeredWindowAttributes(window->hwnd, 0, alpha, LWA_ALPHA);
+        window->alpha = alpha;
+    }
 }
 
 void video_window_set_backend(VideoWindow *window, VideoBackend *backend)

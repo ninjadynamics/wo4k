@@ -272,15 +272,17 @@ static void video_follow_focus(VideoApp *app)
 static bool video_signalled(HANDLE handle);
 
 /* Sleeps until input, a window message, the skip or start event or the
- * game's exit, at most 15 ms, then dispatches the window's messages and
+ * game's exit, at most timeout_ms, then dispatches the window's messages and
  * follows the game in and out of the front. */
-static void video_pump(VideoApp *app)
+static void video_pump(VideoApp *app, DWORD timeout_ms)
 {
     HANDLE handles[4];
     DWORD count = video_input_handles(&app->input, handles);
     if (app->start_event != NULL && !app->start_signalled) {
-        handles[count] = app->start_event;
-        ++count;
+        if (!video_signalled(app->start_event)) {
+            handles[count] = app->start_event;
+            ++count;
+        }
         /* Manual-reset: once signalled it would end every wait at once
          * while staging waits for the first frame. */
         if (app->stage_event != NULL && !app->window.staged &&
@@ -290,7 +292,7 @@ static void video_pump(VideoApp *app)
         }
     }
     video_beat();
-    MsgWaitForMultipleObjectsEx(count, handles, 15, QS_ALLINPUT,
+    MsgWaitForMultipleObjectsEx(count, handles, timeout_ms, QS_ALLINPUT,
         MWMO_INPUTAVAILABLE);
     MSG message;
     while (PeekMessageW(&message, NULL, 0, 0, PM_REMOVE)) {
@@ -438,24 +440,35 @@ static bool video_wait_ended(VideoApp *app, VideoAttempt *attempt)
     return false;
 }
 
-/* Shows a hidden (prepared) window once it holds a frame: at once when the
- * movie was cued, else when playback runs, so the game's own last frame
- * stays on screen instead of a black window. After 500 ms it shows
- * regardless, as an unprepared window would have been from the start. */
+#define VIDEO_FADE_IN_MS 1000u
+
+/* Shows a hidden (prepared) window once the presentation clock is actually
+ * moving, so the already-black screen never freezes on frame 1 while the
+ * audio stream resumes. Smoothly fades in over VIDEO_FADE_IN_MS on real
+ * playback. After 500 ms it shows regardless as a fallback. */
 static void video_reveal(VideoApp *app, const VideoBackend *backend,
     const VideoAttempt *attempt)
 {
-    if (app->window.shown || !attempt->opened) {
+    if (app->window.shown) {
+        video_window_step_fade(&app->window);
         return;
     }
-    if (backend->cued || attempt->playing || attempt->clock_moving ||
+    if (!attempt->opened) {
+        return;
+    }
+    if (attempt->clock_moving ||
         GetTickCount64() - attempt->start_requested >= 500) {
         LARGE_INTEGER begin;
         LARGE_INTEGER end;
         LARGE_INTEGER frequency;
         QueryPerformanceCounter(&begin);
-        video_window_show(&app->window);
-        if (app->crt != NULL) {
+        bool was_staged = app->window.staged;
+        if (!app->options.probe && app->window.layered) {
+            video_window_show_fade(&app->window, VIDEO_FADE_IN_MS);
+        } else {
+            video_window_show(&app->window);
+        }
+        if (app->crt != NULL && (!was_staged || !backend->cued)) {
             video_crt_repaint(app->crt);
         }
         QueryPerformanceCounter(&end);
@@ -540,6 +553,17 @@ static void video_play(VideoApp *app, const wchar_t *path,
                 video_log_event(&app->log, "video_window_staged", NULL, false);
             }
             if (video_signalled(app->start_event)) {
+                /* If start arrived while preroll is still finishing (e.g. instant
+                 * splash skip), finish cueing cleanly first (up to 2 s) so playback
+                 * never starts on a half-initialized decoder or audio stream. */
+                if (!attempt->cued && elapsed < 2.5) {
+                    video_pump(app, 1);
+                    continue;
+                }
+                if (attempt->cued && !app->window.staged &&
+                    video_window_stage(&app->window)) {
+                    video_log_event(&app->log, "video_window_staged", NULL, false);
+                }
                 app->start_signalled = true;
                 video_log_event(&app->log, "video_start_received", NULL, false);
                 /* Playback limits count from the game's request. */
@@ -550,7 +574,7 @@ static void video_play(VideoApp *app, const wchar_t *path,
                 video_fail(app, attempt, "playback timed out", false);
                 break;
             }
-            video_pump(app);
+            video_pump(app, attempt->cued ? 15 : 2);
             continue;
         }
         if (video_step(app, backend, attempt, elapsed)) {
@@ -559,7 +583,9 @@ static void video_play(VideoApp *app, const wchar_t *path,
         if (!app->options.frames) {
             video_reveal(app, backend, attempt);
         }
-        video_pump(app);
+        DWORD wait_ms = !attempt->clock_moving ? 1 :
+            (app->window.fading || app->crt != NULL ? 4 : 15);
+        video_pump(app, wait_ms);
     }
     attempt->elapsed_seconds = (double)(GetTickCount64() - started) / 1000.0;
     if (backend != NULL && backend->frames_published != NULL) {

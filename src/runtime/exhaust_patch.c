@@ -53,6 +53,53 @@ static BOOL project_ship_glow(int ship,float *x,float *y,float *depth) {
     *depth=projection[14]/v[2]+projection[10];
     return TRUE;
 }
+static BOOL project_world_point(const float *pos,float *x,float *y,float *z_cam,float *depth) {
+    if(!refresh_active || !refresh_race)return FALSE;
+    const BYTE *cam_pos=refresh_camera();
+    if(!cam_pos)return FALSE;
+    float cam_view[16];
+    if(!precise_transform(cam_view,cam_pos,0))return FALSE;
+    const float *view=(const float *)(game+0x8b210);
+    const float *projection=(const float *)(game+0x8b190);
+    float wx=pos[0]*(1.0f/4096.0f),wy=pos[1]*(1.0f/4096.0f),wz=pos[2]*(1.0f/4096.0f);
+    float cam[3],v[3];
+    for(UINT i=0;i<3;++i)
+        cam[i]=wx*cam_view[i]+wy*cam_view[4+i]+wz*cam_view[8+i]+cam_view[12+i];
+    for(UINT i=0;i<3;++i)
+        v[i]=cam[0]*view[i]+cam[1]*view[4+i]+cam[2]*view[8+i]+view[12+i];
+    if(v[2]<=.1f)return FALSE;
+    *x=(v[0]*projection[0]/v[2]*2+1)*160;
+    *y=(1-v[1]*projection[5]/v[2]*2)*120;
+    if(z_cam)*z_cam=v[2];
+    if(depth)*depth=projection[14]/v[2]+projection[10];
+    return TRUE;
+}
+static BOOL project_ship_reticle(int ship,float *x,float *y,float *z_cam) {
+    if(!refresh_active || !refresh_race || ship<0 || ship>=15)return FALSE;
+    const float *view=(const float *)(game+0x8b210);
+    const float *projection=(const float *)(game+0x8b190);
+    if(glow_ship_valid[ship] && glow_ship_frame[ship]==refresh_frame) {
+        const float *matrix=glow_ship_matrix[ship];
+        float v[3];
+        for(UINT i=0;i<3;++i)v[i]=matrix[12]*view[i]+matrix[13]*view[4+i]+matrix[14]*view[8+i]+view[12+i];
+        if(v[2]<=.1f)return FALSE;
+        *x=(v[0]*projection[0]/v[2]*2+1)*160;
+        *y=(1-v[1]*projection[5]/v[2]*2)*120;
+        *z_cam=v[2];
+        return TRUE;
+    }
+    /* DrawShips skips DrawObject for opponent ships beyond distance/8 >= 0x4b0
+     * (9600 units). Project the interpolated ship pivot through the exact same
+     * interpolated camera matrix so distant reticles stay smooth at all ranges. */
+    float pos[3],nose[3],wing[3];
+    if(!refresh_ship_pose(ship,pos,nose,wing)) {
+        const BYTE *ships=*(const BYTE *const *)(game+0x518030);
+        if(!ships)return FALSE;
+        const LONG *ppivot=(const LONG *)(ships+ship*240+0x40);
+        pos[0]=(float)ppivot[0];pos[1]=(float)ppivot[1];pos[2]=(float)ppivot[2];
+    }
+    return project_world_point(pos,x,y,z_cam,0);
+}
 static BOOL shift_projected_glow(float *x,float *y,float *depth,const float *camera,const float *source) {
     const float *projection=(const float *)(game+0x8b190),*view=(const float *)(game+0x8b210);
     if(projection[0]==0 || projection[5]==0 || *depth>=projection[10])return FALSE;

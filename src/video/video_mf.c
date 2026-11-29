@@ -77,6 +77,8 @@ typedef struct MfPlayer {
     bool has_audio;
     /* Preroll: a muted Start, then Pause as soon as it has started. */
     bool prerolling;
+    bool was_prerolled;
+    bool preroll_skipped;
     bool play_requested; /* start() arrived while prerolling */
     bool closed;
     bool destroying;
@@ -385,12 +387,19 @@ static void mf_take_clock(MfPlayer *player)
     }
 }
 
-/* Start, or resume a cued presentation from the frame it holds. */
+/* Start, or resume a cued presentation cleanly from t=0 with hot decoders & audio. */
 static void mf_resume(MfPlayer *player)
 {
     mf_unmute(player);
     PROPVARIANT start;
     PropVariantInit(&start);
+    if (player->was_prerolled) {
+        player->was_prerolled = false;
+        /* Preroll advanced the muted session slightly before Pause took effect;
+         * start from exact 0 so no intro audio is clipped and frame 1 stays on pace. */
+        start.vt = VT_I8;
+        start.hVal.QuadPart = 0;
+    }
     HRESULT hr = IMFMediaSession_Start(player->session, &GUID_NULL, &start);
     if (FAILED(hr)) {
         video_backend_fail(&player->base, hr,
@@ -449,7 +458,10 @@ static void mf_handle_event(MfPlayer *player, IMFMediaEvent *event)
     case MESessionPaused:
         if (player->prerolling) {
             player->prerolling = false;
-            if (player->crt == NULL || player->last_shown > 0) {
+            player->was_prerolled = true;
+            if (player->frames == NULL ||
+                (player->crt != NULL ? (player->last_shown > 0) :
+                    video_frames_cued(player->frames))) {
                 player->base.cued = true;
             }
             if (player->play_requested) {
@@ -502,7 +514,13 @@ static void mf_poll(VideoBackend *backend)
         bool frame_ready = player->crt != NULL ? (player->last_shown > 0) :
             video_frames_cued(player->frames);
         if (frame_ready) {
-            if (!player->prerolling) {
+            /* With an audio session, wait until mf_preroll() has warmed and
+             * paused it (or gave up) before declaring the player cued; setting
+             * cued earlier skips mf_preroll() completely when topology becomes
+             * ready afterward. */
+            bool audio_ready = player->session == NULL ||
+                player->was_prerolled || player->preroll_skipped;
+            if (audio_ready) {
                 backend->cued = true;
             }
             if (player->start_pending) {
@@ -597,6 +615,7 @@ static void mf_preroll(VideoBackend *backend)
         return; /* --frames without sound: the reader cues itself */
     }
     if (backend->state != VIDEO_STATE_READY || player->prerolling ||
+        player->was_prerolled || player->preroll_skipped ||
         backend->cued || player->clock != NULL) {
         return;
     }
@@ -606,9 +625,11 @@ static void mf_preroll(VideoBackend *backend)
                 &MR_POLICY_VOLUME_SERVICE, &IID_IMFSimpleAudioVolume,
                 (void **)&player->volume))) {
             player->volume = NULL;
+            player->preroll_skipped = true;
             return;
         }
         if (FAILED(IMFSimpleAudioVolume_SetMute(player->volume, TRUE))) {
+            player->preroll_skipped = true;
             return;
         }
     }
@@ -616,6 +637,7 @@ static void mf_preroll(VideoBackend *backend)
     PropVariantInit(&start);
     if (FAILED(IMFMediaSession_Start(player->session, &GUID_NULL, &start))) {
         mf_unmute(player);
+        player->preroll_skipped = true;
         return;
     }
     player->prerolling = true;

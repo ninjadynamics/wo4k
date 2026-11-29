@@ -39,6 +39,10 @@ typedef struct SceneTrackProfile {
     UINT rt_dynamic_sat; /* 0=off, 1=real-life Purkinje shade + Hunt sunlight saturation */
 } SceneTrackProfile;
 
+#define RT_BAKED_SHADE_TAG 0x574f5253u /* 'WORS': Purkinje shade (0.66x sat) */
+#define RT_BAKED_MID_TAG   0x574f524du /* 'WORM': Full native saturation (1.00x cap) */
+#define RT_BAKED_SUN_TAG   0x574f5248u /* 'WORH': Soft-shade transition (0.84x sat) */
+static BOOL rt_dyn_sat_active;
 static void rt_prepare_track(UINT slot);
 static BOOL rt_is_baked_tag(DWORD tag);
 static void rt_clear_baked_tags(BYTE *vertices,UINT count);
@@ -510,6 +514,12 @@ static BOOL scene_light_classify(const BYTE *input,UINT length,UINT count) {
     }
     return TRUE;
 }
+static BOOL scene_any_dynamic_sat(void) {
+    if(!scene_yaml_loaded)return FALSE;
+    for(UINT i=0;i<SCENE_TRACK_SLOTS;++i)
+        if(scene_profiles[i].rt_dynamic_sat)return TRUE;
+    return FALSE;
+}
 static void scene_light_prepare_frame(void) {
     if(scene_light_capture==SCENE_CAPTURE_LIT || !scene_light_racing())return;
     if(scene_yaml_path[0]) {
@@ -524,7 +534,7 @@ static void scene_light_prepare_frame(void) {
     if(scene_yaml_loaded && !scene_light_capture) {
         const SceneTrackProfile *p=scene_profiles+(slot<SCENE_TRACK_SLOTS?slot:0);
         if(p->rt_mode!=SCENE_RT_OFF)rt_prepare_track(slot);
-        else {rt_prepare_track(slot);scene_light_apply_track(slot);}
+        else {rt_prepare_track(slot);scene_light_apply_track(slot);rt_dyn_sat_active=p->rt_dynamic_sat!=0;}
     }
 }
 static void scene_lighting_finish(void) {
@@ -554,8 +564,27 @@ static void scene_lighting_finish(void) {
         /* RT-baked vertices already carry the full post-tone-curve RGB; skip double LUT unless F9 capture. */
         if(!scene_light_capture && rt_is_baked_tag(tag))continue;
         DWORD colour=*(DWORD *)(v+16);
-        *(DWORD *)(v+16)=scene_light_capture==SCENE_CAPTURE_FULL?colour|0xffffffu:
+        DWORD out_c=scene_light_capture==SCENE_CAPTURE_FULL?colour|0xffffffu:
             scene_light_capture==SCENE_CAPTURE_BARE?colour&0xff000000u:scene_light_color(colour);
+        if(!scene_light_capture && rt_dyn_sat_active) {
+            /* Purkinje dynamic saturation capped strictly at 1.00x (never oversaturates):
+             * dark shade -> 0.82x, soft shade -> 0.91x, bright/sunlit -> exact 1.00x. */
+            UINT r=(out_c>>16)&255,g=(out_c>>8)&255,b=out_c&255;
+            UINT lum=(77u*r+150u*g+29u*b+128u)>>8;
+            if(lum<152u) {
+                /* Gently desaturate colored vertex lighting in shadows (0.82x..1.00x) */
+                UINT sat_fp=lum<=42u?210u:(210u+((lum-42u)*46u+55u)/110u);
+                int nr=(int)lum+(((int)r-(int)lum)*(int)sat_fp+128)/256;
+                int ng=(int)lum+(((int)g-(int)lum)*(int)sat_fp+128)/256;
+                int nb=(int)lum+(((int)b-(int)lum)*(int)sat_fp+128)/256;
+                r=(UINT)(nr<0?0:(nr>255?255:nr));
+                g=(UINT)(ng<0?0:(ng>255?255:ng));
+                b=(UINT)(nb<0?0:(nb>255?255:nb));
+                out_c=(out_c&0xff000000u)|(r<<16)|(g<<8)|b;
+            }
+            *(DWORD *)(v+12)=lum<92u?RT_BAKED_SHADE_TAG:(lum<148u?RT_BAKED_SUN_TAG:RT_BAKED_MID_TAG);
+        }
+        *(DWORD *)(v+16)=out_c;
     }
 }
 static void draw_scene_light_status(void) {

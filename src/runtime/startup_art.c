@@ -1,5 +1,6 @@
 /* Full-resolution startup artwork, kept outside the legacy 640x480 PPM path. */
 #include <ddraw.h>
+#include <d3d.h>
 typedef IDirectDrawSurface *(__cdecl *ArtLoadFn)(const char *,int);
 typedef void (__cdecl *ArtFlushFn)(int);
 typedef struct StartupArt {
@@ -19,11 +20,15 @@ static ArtLoadFn old_startup_load;
 static ArtFlushFn old_startup_flush;
 static int startup_visible=-1;
 static UINT startup_display_width,startup_display_height;
-#define STARTUP_NOTICE_MIN_FRAMES 30
+#define STARTUP_NOTICE_MIN_FRAMES 1
 #define STARTUP_NOTICE_FRAMES 300 /* the game shows the notice for 300 frames */
+#define STARTUP_FADE_MS 350.0
 static UINT startup_notice_frames;
 static BOOL startup_notice_drawn,startup_notice_finished;
 static LARGE_INTEGER startup_notice_first;
+/* Own reference to notice.png so the surface stays valid after the native
+ * notice loop releases its own pointer at 0x430148 right before our fade. */
+static IDirectDrawSurface *startup_notice_hold;
 
 static ArtLayout startup_layout(UINT sw,UINT sh,LONG dw,LONG dh,UINT display_w,UINT display_h,BOOL notice) {
     ArtLayout r;
@@ -91,6 +96,11 @@ static IDirectDrawSurface *startup_read_png(UINT index) {
     }
     VirtualFree(pixels,0,MEM_RELEASE);
     if(surface) {
+        if(index==1) {
+            if(startup_notice_hold)startup_notice_hold->lpVtbl->Release(startup_notice_hold);
+            surface->lpVtbl->AddRef(surface);
+            startup_notice_hold=surface;
+        }
         startup_art[index].surface=surface;startup_art[index].width=(UINT)width;startup_art[index].height=(UINT)(-height);
         DWORD *info=(DWORD *)(game+0x4f57c0)+index*3;
         info[0]=(DWORD)width;info[1]=(DWORD)(-height);info[2]=1;
@@ -101,6 +111,10 @@ static IDirectDrawSurface *startup_read_png(UINT index) {
 static IDirectDrawSurface *__cdecl startup_load(const char *name,int index) {
     if(!old_startup_flush)return old_startup_load(name,index);
     if(index==0 || index==1) {
+        if(index==1 && startup_notice_hold) {
+            startup_notice_hold->lpVtbl->Release(startup_notice_hold);
+            startup_notice_hold=0;
+        }
         startup_art[index].surface=0;
         if(startup_name(name,index?"woxlcopy.ppm":"rstartxl.ppm")) {
             wo_render_event("startup_art_requested",(DWORD)index);
@@ -144,21 +158,209 @@ static void startup_draw(IDirectDrawSurface *target,UINT index) {
     else if(startup_visible!=(int)index) {startup_visible=(int)index;wo_render_event("startup_art_visible",index);}
     if(hr>=0 && index==1)startup_notice_drawn=TRUE;
 }
-/* Called for every presented frame. The splash has ended at the first
- * frame presented without the notice, once the notice has been on enough
- * frames to know the game redraws it every frame (it shows it for 300).
- * The game then loads its menus for about 100 ms without presenting, so
- * the prepared intro starts now and covers that instead of a black screen.
- * About 100 ms (at least 10 frames) before the last notice frame, the
- * player stages its window, which the compositor needs while frames are
- * still being presented. */
+typedef struct StartupFadeBuf {
+    TLVertex verts[4];
+    D3DINSTRUCTION set_op;
+    D3DSTATE set_states[11];
+    D3DINSTRUCTION proc_op;
+    D3DPROCESSVERTICES proc;
+    D3DINSTRUCTION tri_op;
+    D3DTRIANGLE tris[2];
+    D3DINSTRUCTION restore_op;
+    D3DSTATE restore_states[4];
+    D3DINSTRUCTION exit_op;
+} StartupFadeBuf;
+_Static_assert(sizeof(StartupFadeBuf)==128+4+88+4+16+4+16+4+32+4,"D3D1 fade execute buffer layout");
+
+static void startup_fade_release_hold(void) {
+    if(!startup_notice_hold)return;
+    startup_notice_hold->lpVtbl->Release(startup_notice_hold);
+    startup_notice_hold=0;
+    startup_art[1].surface=0;
+}
+static void startup_fade_set_state(D3DSTATE *st,D3DRENDERSTATETYPE type,DWORD value) {
+    st->drstRenderStateType=type;
+    st->dwArg[0]=value;
+}
+static IDirect3DExecuteBuffer *startup_fade_create_buffer(IDirect3DDevice *device,float width,float height) {
+    D3DEXECUTEBUFFERDESC desc={0};desc.dwSize=sizeof(desc);
+    desc.dwFlags=D3DDEB_BUFSIZE|D3DDEB_CAPS;
+    desc.dwBufferSize=sizeof(StartupFadeBuf);
+    desc.dwCaps=D3DDEBCAPS_SYSTEMMEMORY;
+    IDirect3DExecuteBuffer *eb=0;
+    if(device->lpVtbl->CreateExecuteBuffer(device,&desc,&eb,0)<0 || !eb)return 0;
+    D3DEXECUTEBUFFERDESC locked={0};locked.dwSize=sizeof(locked);
+    if(eb->lpVtbl->Lock(eb,&locked)<0 || !locked.lpData) {
+        eb->lpVtbl->Release(eb);return 0;
+    }
+    StartupFadeBuf *b=(StartupFadeBuf *)locked.lpData;
+    for(UINT i=0;i<sizeof(*b);++i)((BYTE *)b)[i]=0;
+    const float xs[4]={0.0f,width,width,0.0f},ys[4]={0.0f,0.0f,height,height};
+    for(UINT i=0;i<4;++i) {
+        b->verts[i].x=xs[i];b->verts[i].y=ys[i];b->verts[i].z=0.0f;b->verts[i].rhw=1.0f;
+        b->verts[i].color=0;b->verts[i].specular=0;b->verts[i].u=0.0f;b->verts[i].v=0.0f;
+    }
+    b->set_op.bOpcode=D3DOP_STATERENDER;b->set_op.bSize=sizeof(D3DSTATE);b->set_op.wCount=11;
+    startup_fade_set_state(&b->set_states[0],D3DRENDERSTATE_TEXTUREHANDLE,0);
+    startup_fade_set_state(&b->set_states[1],D3DRENDERSTATE_SHADEMODE,D3DSHADE_GOURAUD);
+    startup_fade_set_state(&b->set_states[2],D3DRENDERSTATE_ZENABLE,FALSE);
+    startup_fade_set_state(&b->set_states[3],D3DRENDERSTATE_ZWRITEENABLE,FALSE);
+    startup_fade_set_state(&b->set_states[4],D3DRENDERSTATE_ALPHABLENDENABLE,TRUE);
+    startup_fade_set_state(&b->set_states[5],D3DRENDERSTATE_SRCBLEND,D3DBLEND_SRCALPHA);
+    startup_fade_set_state(&b->set_states[6],D3DRENDERSTATE_DESTBLEND,D3DBLEND_INVSRCALPHA);
+    startup_fade_set_state(&b->set_states[7],D3DRENDERSTATE_ALPHATESTENABLE,FALSE);
+    startup_fade_set_state(&b->set_states[8],D3DRENDERSTATE_COLORKEYENABLE,FALSE);
+    startup_fade_set_state(&b->set_states[9],D3DRENDERSTATE_FOGENABLE,FALSE);
+    startup_fade_set_state(&b->set_states[10],D3DRENDERSTATE_CULLMODE,D3DCULL_NONE);
+    b->proc_op.bOpcode=D3DOP_PROCESSVERTICES;b->proc_op.bSize=sizeof(D3DPROCESSVERTICES);b->proc_op.wCount=1;
+    b->proc.dwFlags=D3DPROCESSVERTICES_COPY;b->proc.wStart=0;b->proc.wDest=0;b->proc.dwCount=4;b->proc.dwReserved=0;
+    b->tri_op.bOpcode=D3DOP_TRIANGLE;b->tri_op.bSize=sizeof(D3DTRIANGLE);b->tri_op.wCount=2;
+    b->tris[0].v1=0;b->tris[0].v2=1;b->tris[0].v3=2;b->tris[0].wFlags=D3DTRIFLAG_EDGEENABLETRIANGLE;
+    b->tris[1].v1=0;b->tris[1].v2=2;b->tris[1].v3=3;b->tris[1].wFlags=D3DTRIFLAG_EDGEENABLETRIANGLE;
+    b->restore_op.bOpcode=D3DOP_STATERENDER;b->restore_op.bSize=sizeof(D3DSTATE);b->restore_op.wCount=4;
+    startup_fade_set_state(&b->restore_states[0],D3DRENDERSTATE_ALPHABLENDENABLE,FALSE);
+    startup_fade_set_state(&b->restore_states[1],D3DRENDERSTATE_ZENABLE,TRUE);
+    startup_fade_set_state(&b->restore_states[2],D3DRENDERSTATE_ZWRITEENABLE,TRUE);
+    startup_fade_set_state(&b->restore_states[3],D3DRENDERSTATE_CULLMODE,D3DCULL_CCW);
+    b->exit_op.bOpcode=D3DOP_EXIT;b->exit_op.bSize=0;b->exit_op.wCount=0;
+    eb->lpVtbl->Unlock(eb);
+    D3DEXECUTEDATA data={0};data.dwSize=sizeof(data);
+    data.dwVertexOffset=0;data.dwVertexCount=4;
+    data.dwInstructionOffset=sizeof(b->verts);
+    data.dwInstructionLength=sizeof(StartupFadeBuf)-sizeof(b->verts);
+    if(eb->lpVtbl->SetExecuteData(eb,&data)<0) {
+        eb->lpVtbl->Release(eb);return 0;
+    }
+    return eb;
+}
+static BOOL startup_fade_pump(void) {
+    MSG msg;
+    while(PeekMessageA(&msg,0,0,0,PM_REMOVE)) {
+        if(msg.message==WM_QUIT){PostQuitMessage((int)msg.wParam);return FALSE;}
+        TranslateMessage(&msg);DispatchMessageA(&msg);
+    }
+    return TRUE;
+}
+static void startup_fade_clear_black(IDirectDrawSurface *target,IDirectDrawSurface *primary,LONG width,LONG height) {
+    RECT full={0,0,width,height};
+    DDBLTFX fx={0};fx.dwSize=sizeof(fx);fx.dwFillColor=0;
+    /* Clear and flip once for front buffer, then clear again so the back
+     * buffer is also pure black when old_refresh_present flips right after. */
+    target->lpVtbl->Blt(target,&full,0,0,DDBLT_COLORFILL|DDBLT_WAIT,&fx);
+    primary->lpVtbl->Flip(primary,0,DDFLIP_WAIT);
+    target->lpVtbl->Blt(target,&full,0,0,DDBLT_COLORFILL|DDBLT_WAIT,&fx);
+}
+/* Fade the splash notice smoothly to pure black directly inside the game's
+ * D3D1/DDraw render pipeline (works identically in borderless, windowed and
+ * exclusive fullscreen without layered-window Z-order conflicts). Leaves both
+ * front and back buffers pure black while the game loads menus before intro. */
+static void startup_fade_out_notice(void) {
+    IDirectDrawSurface *surf=startup_notice_hold?startup_notice_hold:startup_art[1].surface;
+    IDirectDrawSurface *target=*(IDirectDrawSurface **)(game+0xabd24);
+    IDirectDrawSurface *primary=*(IDirectDrawSurface **)(game+0x8f8d8);
+    LONG width=(LONG)*(float *)(game+0xaf0b4),height=(LONG)*(float *)(game+0xc8630);
+    if(!surf || !target || !primary || width<=0 || height<=0) {
+        startup_fade_release_hold();
+        return;
+    }
+    /* Ensure startup_draw uses the live held surface. */
+    startup_art[1].surface=surf;
+    LARGE_INTEGER freq=refresh_frequency;
+    if(freq.QuadPart<=0)QueryPerformanceFrequency(&freq);
+    IDirect3DDevice *device=*(IDirect3DDevice **)(game+0xc8d10);
+    IDirect3DViewport *viewport=*(IDirect3DViewport **)(game+0xc8c88);
+    IDirect3DExecuteBuffer *eb=(device && viewport)?
+        startup_fade_create_buffer(device,(float)width,(float)height):0;
+    UINT frames=0;
+    BOOL d3d_ok=FALSE;
+    if(eb) {
+        d3d_ok=TRUE;
+        LARGE_INTEGER t0,now,frame_begin;QueryPerformanceCounter(&t0);
+        for(;;) {
+            QueryPerformanceCounter(&now);
+            frame_begin=now;
+            double ms=freq.QuadPart>0?(double)(now.QuadPart-t0.QuadPart)*1000.0/(double)freq.QuadPart:STARTUP_FADE_MS;
+            double u=ms/STARTUP_FADE_MS;
+            if(u>=1.0)break;
+            if(u<0.0)u=0.0;
+            double ease=u*u*(3.0-2.0*u);
+            DWORD alpha=(DWORD)(ease*255.0+0.5);
+            if(alpha>255)alpha=255;
+            startup_draw(target,1);
+            D3DEXECUTEBUFFERDESC locked={0};locked.dwSize=sizeof(locked);
+            HRESULT hr=eb->lpVtbl->Lock(eb,&locked);
+            if(hr>=0 && locked.lpData) {
+                StartupFadeBuf *b=(StartupFadeBuf *)locked.lpData;
+                DWORD color=alpha<<24;
+                for(UINT i=0;i<4;++i)b->verts[i].color=color;
+                eb->lpVtbl->Unlock(eb);
+                hr=device->lpVtbl->BeginScene(device);
+                if(hr>=0) {
+                    HRESULT ex=device->lpVtbl->Execute(device,eb,viewport,D3DEXECUTE_UNCLIPPED);
+                    HRESULT end=device->lpVtbl->EndScene(device);
+                    if(ex<0 || end<0)hr=ex<0?ex:end;
+                }
+            }
+            if(hr<0){d3d_ok=FALSE;break;}
+            primary->lpVtbl->Flip(primary,0,DDFLIP_WAIT);
+            ++frames;
+            if(!startup_fade_pump())break;
+            LARGE_INTEGER frame_end;QueryPerformanceCounter(&frame_end);
+            double frame_ms=freq.QuadPart>0?(double)(frame_end.QuadPart-frame_begin.QuadPart)*1000.0/(double)freq.QuadPart:4.0;
+            if(frame_ms<4.0)Sleep(1);
+        }
+        eb->lpVtbl->Release(eb);
+    }
+    if(!d3d_ok) {
+        /* Fallback (e.g. non-D3D/software mode): darken the held 32-bit notice
+         * surface in place and flip, timed over STARTUP_FADE_MS. */
+        LARGE_INTEGER t0,now;QueryPerformanceCounter(&t0);
+        for(UINT step=0;step<16;++step) {
+            DDSURFACEDESC locked={0};locked.dwSize=sizeof(locked);
+            if(surf->lpVtbl->Lock(surf,0,&locked,DDLOCK_WAIT,0)>=0 && locked.lpSurface) {
+                UINT w=startup_art[1].width,h=startup_art[1].height;
+                for(UINT y=0;y<h;++y) {
+                    DWORD *row=(DWORD *)((BYTE *)locked.lpSurface+y*locked.lPitch);
+                    for(UINT x=0;x<w;++x) {
+                        DWORD px=row[x];
+                        DWORD rb=((px&0x00ff00ffu)*204u)>>8;
+                        DWORD g=((px&0x0000ff00u)*204u)>>8;
+                        row[x]=(rb&0x00ff00ffu)|(g&0x0000ff00u);
+                    }
+                }
+                surf->lpVtbl->Unlock(surf,0);
+            }
+            startup_draw(target,1);
+            primary->lpVtbl->Flip(primary,0,DDFLIP_WAIT);
+            ++frames;
+            if(!startup_fade_pump())break;
+            QueryPerformanceCounter(&now);
+            double ms=freq.QuadPart>0?(double)(now.QuadPart-t0.QuadPart)*1000.0/(double)freq.QuadPart:STARTUP_FADE_MS;
+            if(ms>=STARTUP_FADE_MS)break;
+            Sleep(16);
+        }
+    }
+    startup_fade_clear_black(target,primary,width,height);
+    startup_notice_drawn=FALSE;
+    startup_visible=-1;
+    menu_profile_last.QuadPart=0;
+    startup_fade_release_hold();
+    wo_render_event("startup_fade_d3d",d3d_ok);
+    wo_render_event("startup_fade_frames",frames);
+}
+/* Called for every presented frame. While the notice splash is on screen, the
+ * prepared intro player initializes and prerolls in the background. When the
+ * splash ends (or is skipped), stage the prepared player window and smoothly
+ * fade the splash to pure black. Do NOT start video playback until the game
+ * finishes loading its menus and enters movie_before_title(), avoiding the
+ * ~350-400 ms CPU/GPU menu-load contention that caused startup hiccups. */
 static void startup_present(void) {
     if(startup_notice_finished)return;
     if(startup_notice_drawn) {
         LARGE_INTEGER now;QueryPerformanceCounter(&now);
         if(!startup_notice_frames)startup_notice_first=now;
         ++startup_notice_frames;startup_notice_drawn=FALSE;
-        if(startup_notice_frames>=STARTUP_NOTICE_MIN_FRAMES && refresh_frequency.QuadPart>0) {
+        if(startup_notice_frames>=2 && refresh_frequency.QuadPart>0) {
             double interval=(double)(now.QuadPart-startup_notice_first.QuadPart)/
                 (double)refresh_frequency.QuadPart/(double)(startup_notice_frames-1);
             UINT lead=interval>0?(UINT)(0.1/interval)+1:10;
@@ -170,7 +372,8 @@ static void startup_present(void) {
     if(startup_notice_frames<STARTUP_NOTICE_MIN_FRAMES)return;
     startup_notice_finished=TRUE;
     wo_render_event("startup_notice_finished",startup_notice_frames);
-    start_prepared_intro();
+    stage_prepared_intro();
+    startup_fade_out_notice();
 }
 static void __cdecl startup_flush(int layer) {
     if(layer<0 || layer>1) {old_startup_flush(layer);return;}
