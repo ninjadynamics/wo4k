@@ -77,7 +77,7 @@ static void ps1_gpu_execute(IDirect3DDevice7 *device,IDirectDrawSurface7 *textur
                 device->lpVtbl->SetTextureStageState(device,0,D3DTSS_COLORARG2,D3DTA_DIFFUSE);
                 device->lpVtbl->SetTextureStageState(device,0,D3DTSS_ALPHAOP,D3DTOP_SELECTARG1);
                 device->lpVtbl->SetTextureStageState(device,0,D3DTSS_ALPHAARG1,D3DTA_TEXTURE);
-            }else if(state!=7 && state!=14)material_check(device->lpVtbl->SetRenderState(device,(D3DRENDERSTATETYPE)state,value),226);
+            }else if(state!=7 && state!=14 && state!=18)material_check(device->lpVtbl->SetRenderState(device,(D3DRENDERSTATETYPE)state,value),226);
         }
         if(op==3)for(UINT i=0;i<n;++i){
             const WORD *tri=(const WORD *)(packet+at+4+i*8);

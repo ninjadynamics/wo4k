@@ -83,9 +83,19 @@ static BYTE *hd_native_page(const char *filename,UINT page,UINT pages,UINT size)
     UINT w=*(WORD *)(raw+12),h=*(WORD *)(raw+14),start=18+raw[0];
     if(raw[2]!=2 || raw[16]!=16 || w!=pages*256 || h!=256 || page>=pages || start+w*h*2>(UINT)length.QuadPart)goto done;
     pixels=VirtualAlloc(0,size*size*4,MEM_COMMIT|MEM_RESERVE,PAGE_READWRITE);
-    if(pixels)for(UINT y=0;y<size;++y)for(UINT x=0;x<size;++x){
-        WORD c=((WORD *)(raw+start))[(y*256/size)*w+page*256+x*256/size];BYTE *dst=pixels+(y*size+x)*4;
-        dst[0]=(BYTE)((c&31)*255/31);dst[1]=(BYTE)(((c>>5)&31)*255/31);dst[2]=(BYTE)(((c>>10)&31)*255/31);dst[3]=(c&32767)?255:0;
+    if(pixels){
+        BYTE full5[32];for(UINT i=0;i<32;++i)full5[i]=(BYTE)(i*255/31);
+        for(UINT y=0;y<size;++y){
+            DWORD *row=(DWORD *)pixels+y*size;
+            if(y && y*256/size==(y-1)*256/size){copy((BYTE *)row,(const BYTE *)(row-size),size*4);continue;}
+            const WORD *texels=(const WORD *)(raw+start)+(y*256/size)*w+page*256;
+            UINT at=0,used=0; /* x*256/size and its remainder */
+            for(UINT x=0;x<size;++x){
+                WORD c=texels[at];
+                row[x]=full5[c&31]|(DWORD)full5[(c>>5)&31]<<8|(DWORD)full5[(c>>10)&31]<<16|((c&32767)?0xff000000u:0);
+                for(used+=256;used>=size;used-=size)++at;
+            }
+        }
     }
 done:
     if(raw)VirtualFree(raw,0,MEM_RELEASE);CloseHandle(file);return pixels;
@@ -123,16 +133,25 @@ static BYTE *hd_region_outline(const BYTE *base,UINT size,const HdRegion *region
 static void hd_region_paste(BYTE *base,UINT size,const HdRegion *region,const BYTE *image,UINT w,UINT h) {
     UINT scale=size/256,left=region->x*scale,top=region->y*scale,rw=region->width*scale,rh=region->height*scale;
     BYTE *outline=region->alpha?0:hd_region_outline(base,size,region);
-    for(UINT y=0;y<rh;++y)for(UINT x=0;x<rw;++x){
-        BYTE *dst=base+((top+y)*size+left+x)*4,key=dst[3];
-        copy(dst,image+((y*h/rh)*w+x*w/rw)*4,4);
-        if(region->alpha)continue;
-        if(outline && outline[(y/scale)*region->width+x/scale]){
-            BYTE paint=dst[0]>dst[1]?dst[0]:dst[1];if(dst[2]>paint)paint=dst[2];
-            if(key && paint<16)key=0;
-            else if(!key && paint>=64)key=255;
+    for(UINT y=0;y<rh;++y){
+        DWORD *row=(DWORD *)base+(top+y)*size+left;
+        const DWORD *from=(const DWORD *)image+(y*h/rh)*w;
+        const BYTE *edge=outline?outline+(y/scale)*region->width:0;
+        if(region->alpha){
+            if(w==rw)copy((BYTE *)row,(const BYTE *)from,rw*4);
+            else for(UINT x=0;x<rw;++x)row[x]=from[x*w/rw];
+            continue;
         }
-        dst[3]=key;
+        for(UINT x=0,native=0,left_in=scale;x<rw;++x){
+            DWORD key=row[x]>>24,c=from[w==rw?x:x*w/rw];
+            if(edge && edge[native]){
+                UINT paint=c&255,g=c>>8&255,r=c>>16&255;if(g>paint)paint=g;if(r>paint)paint=r;
+                if(key && paint<16)key=0;
+                else if(!key && paint>=64)key=255;
+            }
+            row[x]=(c&0xffffffu)|key<<24;
+            if(!--left_in){left_in=scale;++native;}
+        }
     }
     if(outline)VirtualFree(outline,0,MEM_RELEASE);
 }
@@ -140,9 +159,10 @@ static void hd_region_paste(BYTE *base,UINT size,const HdRegion *region,const BY
  * show, and on a page larger than the sheet each texel fills its block. */
 static void sd_region_paste(BYTE *base,UINT size,const HdRegion *region,const BYTE *image) {
     UINT scale=size/256,left=region->x*scale,top=region->y*scale;
-    for(UINT y=0;y<region->height*scale;++y)for(UINT x=0;x<region->width*scale;++x){
-        BYTE *dst=base+((top+y)*size+left+x)*4;const BYTE *src=image+((y/scale)*region->width+x/scale)*4;
-        if(dst[3] && src[3])copy(dst,src,3);
+    for(UINT y=0;y<region->height*scale;++y){
+        DWORD *dst=(DWORD *)base+(top+y)*size+left;const DWORD *src=(const DWORD *)image+(y/scale)*region->width;
+        for(UINT x=0;x<region->width;++x,++src)for(UINT i=0;i<scale;++i,++dst)
+            if((*dst>>24) && (*src>>24))*dst=(*dst&0xff000000u)|(*src&0xffffffu);
     }
 }
 static BOOL sd_region_file(const HdRegion *region,const char *filename,UINT page,WCHAR *path) {
@@ -150,43 +170,67 @@ static BOOL sd_region_file(const HdRegion *region,const char *filename,UINT page
     return region->page==page && startup_name(filename,region->native) && hd_append(path,MAX_PATH,ui_sd_directory) &&
         hd_append(path,MAX_PATH,region->png) && hd_exists(path);
 }
-static BYTE *hd_compose_listed(const char *filename,UINT page,UINT pages,BYTE *base,UINT *size) {
+/* A page's pictures, each looked for and read once, several at a time. */
+typedef struct HdPicture {const HdRegion *region;BYTE *image;UINT index,width,height;BOOL smooth,found;} HdPicture;
+typedef struct HdPictures {const char *filename;UINT page;HdPicture *list;} HdPictures;
+static void hd_picture_read(UINT i,void *arg) {
+    const HdPictures *all=(const HdPictures *)arg;HdPicture *p=all->list+i;WCHAR path[MAX_PATH];
+    p->found=p->smooth?sd_region_file(p->region,all->filename,all->page,path):hd_path(path,p->region->png) && hd_exists(path);
+    if(p->found)p->image=read_art_png(path,&p->width,&p->height);
+}
+static BYTE *hd_compose_pictures(const char *filename,UINT page,UINT pages,BYTE *base,UINT *size,HdPicture *pictures,UINT replaced,UINT count) {
     /* A replacement for the whole page leaves nothing of the sheet to deband. */
-    BOOL whole=base!=0;
-    UINT wanted=base?*size:256,matched=0,smoothed=0;WCHAR path[MAX_PATH];
-    for(UINT i=0;i<hd_region_count;++i){
-        const HdRegion *region=hd_regions+i;
-        if(region->page!=page || !startup_name(filename,region->native) || !hd_path(path,region->png) || !hd_exists(path))continue;
-        UINT w=0,h=0;BYTE *image=read_art_png(path,&w,&h);if(!image)continue;
-        UINT scale=hd_region_scale(region,w,h);VirtualFree(image,0,MEM_RELEASE);
-        if(!scale){wo_render_event("hd_region_invalid_dimensions",i);continue;}
+    UINT wanted=base?*size:256,matched=0,smoothed=0;
+    for(UINT i=replaced;i<count;++i)if(pictures[i].found)++smoothed;
+    for(UINT i=0;i<replaced;++i){
+        HdPicture *p=pictures+i;if(!p->image)continue;
+        UINT scale=hd_region_scale(p->region,p->width,p->height);
+        if(!scale){wo_render_event("hd_region_invalid_dimensions",p->index);continue;}
         if(scale*256>wanted)wanted=scale*256;++matched;
     }
-    for(UINT i=0;!whole && i<sd_region_count;++i)if(sd_region_file(sd_regions+i,filename,page,path))++smoothed;
     if(!matched && !smoothed)return base;
     if(!base)base=hd_native_page(filename,page,pages,wanted);
     else if(*size!=wanted){
         BYTE *grown=VirtualAlloc(0,wanted*wanted*4,MEM_COMMIT|MEM_RESERVE,PAGE_READWRITE);if(!grown)return base;
-        for(UINT y=0;y<wanted;++y)for(UINT x=0;x<wanted;++x)copy(grown+(y*wanted+x)*4,base+((y**size/wanted)**size+x**size/wanted)*4,4);
+        for(UINT y=0;y<wanted;++y)for(UINT x=0;x<wanted;++x)((DWORD *)grown)[y*wanted+x]=((DWORD *)base)[(y**size/wanted)**size+x**size/wanted];
         VirtualFree(base,0,MEM_RELEASE);base=grown;
     }
-    if(!base)return 0;*size=wanted;
-    for(UINT i=0;smoothed && i<sd_region_count;++i){
-        const HdRegion *region=sd_regions+i;
-        if(!sd_region_file(region,filename,page,path))continue;
-        UINT w=0,h=0;BYTE *image=read_art_png(path,&w,&h);if(!image)continue;
-        if(w==region->width && h==region->height)sd_region_paste(base,wanted,region,image);
-        VirtualFree(image,0,MEM_RELEASE);
+    if(!base)return 0;
+    *size=wanted;
+    for(UINT i=replaced;i<count;++i){
+        const HdPicture *p=pictures+i;
+        if(p->image && p->width==p->region->width && p->height==p->region->height)sd_region_paste(base,wanted,p->region,p->image);
     }
-    for(UINT i=0;i<hd_region_count;++i){
-        const HdRegion *region=hd_regions+i;
-        if(region->page!=page || !startup_name(filename,region->native) || !hd_path(path,region->png) || !hd_exists(path))continue;
-        UINT w=0,h=0;BYTE *image=read_art_png(path,&w,&h);if(!image)continue;
-        if(hd_region_scale(region,w,h))hd_region_paste(base,wanted,region,image,w,h);
-        VirtualFree(image,0,MEM_RELEASE);
+    for(UINT i=0;i<replaced;++i){
+        const HdPicture *p=pictures+i;
+        if(p->image && hd_region_scale(p->region,p->width,p->height))hd_region_paste(base,wanted,p->region,p->image,p->width,p->height);
     }
     if(matched)wo_render_event("hd_regions_composed",matched);
     if(smoothed)wo_render_event("sd_regions_composed",smoothed);
+    return base;
+}
+static UINT hd_compose_list(const char *filename,UINT page,BOOL whole,HdPicture *list,UINT *replaced) {
+    UINT n=0;
+    for(UINT smooth=0;smooth<(whole?1u:2u);++smooth){
+        const HdRegion *regions=smooth?sd_regions:hd_regions;UINT count=smooth?sd_region_count:hd_region_count;
+        for(UINT i=0;i<count;++i)if(regions[i].page==page && startup_name(filename,regions[i].native)){
+            if(list){list[n].region=regions+i;list[n].index=i;list[n].smooth=smooth!=0;}
+            ++n;
+        }
+        if(!smooth)*replaced=n;
+    }
+    return n;
+}
+static BYTE *hd_compose_listed(const char *filename,UINT page,UINT pages,BYTE *base,UINT *size) {
+    UINT replaced=0,n=hd_compose_list(filename,page,base!=0,0,&replaced);
+    if(!n)return base;
+    HdPictures all={filename,page,VirtualAlloc(0,n*sizeof(HdPicture),MEM_COMMIT|MEM_RESERVE,PAGE_READWRITE)};
+    if(!all.list)return base;
+    hd_compose_list(filename,page,base!=0,all.list,&replaced);
+    work_run_by(4,hd_picture_read,&all,n,1); /* and several pages at a time: ui_hd_ready */
+    base=hd_compose_pictures(filename,page,pages,base,size,all.list,replaced,n);
+    for(UINT i=0;i<n;++i)if(all.list[i].image)VirtualFree(all.list[i].image,0,MEM_RELEASE);
+    VirtualFree(all.list,0,MEM_RELEASE);
     return base;
 }
 static BYTE *hd_compose_regions(const char *filename,UINT page,UINT pages,BYTE *base,UINT *size) {

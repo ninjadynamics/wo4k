@@ -17,6 +17,7 @@ static DWORD material_pixel_at(IDirectDrawSurface7 *surface,UINT x) {
 static DWORD material_pixel(IDirectDrawSurface7 *surface){return material_pixel_at(surface,32);}
 #include "test_sprite_blend.c"
 #include "test_ps1_sprites.c"
+#include "test_scene_light_gpu.c"
 #include "test_hd_regions_gpu.c"
 #include "test_palette_cycle.c"
 static void test_world_material_gpu(void) {
@@ -129,6 +130,7 @@ static void test_world_material_gpu(void) {
     }
     test_sprite_blend_gpu(dd,device,target,&desc);
     test_ps1_blending_gpu(dd,device,target,&desc);
+    test_scene_light_gpu(dd,device,target,&desc);
     test_hd_world_gpu(dd,device,target,&desc);
     test_palette_cycle_gpu(dd,device,target,&desc);
     DWORD pixels[8]={0x2097,before,opaque,foliage,native_keyed,broken_keyed,fixed_keyed,edge},written;

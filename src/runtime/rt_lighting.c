@@ -17,11 +17,12 @@
  *              SCENE.PRM meshes, strictly preserving original color hues and
  *              tagging Purkinje-shade / mid / Hunt-sunlight saturation tiers.
  *  - Zero runtime FPS overhead: bakes once on track load or live lighting.yaml
- *    edit (~120-220 ms across 4 threads) and reuses pre-allocated pools.
+ *    edit (some 50 ms over 16 processors, work.c; 0.5 s on one) and reuses pre-allocated pools.
  */
 
 /* RT_BAKED_*_TAG and rt_dyn_sat_active are declared in scene_lighting.c */
 
+#include <emmintrin.h>
 #define RT_SUB 4u
 #define RT_GRID (RT_SUB + 1u)
 #define RT_GRID_VERTS (RT_GRID * RT_GRID) /* 25 */
@@ -33,13 +34,12 @@
 #define RT_MAX_SCN_VERTS 65536u
 #define RT_FRAME_MAX_VERTS 196608u
 #define RT_FRAME_MAX_TRIS 262144u
-#define RT_FRAME_MAX_SECTIONS 1024u
+#define RT_FRAME_MAX_SECTIONS 2048u
 #define RT_SHIP_FRAME_VERTS 32768u
 #define RT_SHIP_NORM_MODELS 128u
 #define RT_SHIP_NORM_MAXV 1024u
 #define RT_DYN_SMOOTH_SLOTS 48u
 #define RT_SCN_HASH_SIZE 2048u
-#define RT_WORKERS 4u
 
 typedef struct RtVec3 { float x, y, z; } RtVec3;
 
@@ -84,8 +84,16 @@ static RtTriSource *rt_tri_source;
 static RtTri *rt_tris;
 static int *rt_tri_idx;
 static RtBvhNode *rt_nodes;
+/* What the rays walk: the tree's leaves as they are, up to four to a node, and their
+ * triangles four at a time. */
+typedef struct RtWide { float box[6][4]; int child[4]; int packs[4]; UINT count, pad[3]; } RtWide; /* packs: 0, another node */
+typedef struct RtPack { float v0[3][4], e1[3][4], e2[3][4]; int tri[4], turn[4]; } RtPack;
+static RtWide *rt_wide;
+static RtPack *rt_packs;
+static UINT rt_wide_count, rt_pack_count;
 static float *rt_tri_rad_a;   /* 3 floats per BVH tri: current bounce radiance */
 static float *rt_tri_rad_b;   /* 3 floats per BVH tri: next bounce radiance */
+static int *rt_tri_visit;     /* each place in the tree: its turn (rt_visit_order) */
 static float *rt_tri_emit;    /* 3 floats per BVH tri: direct + multi-bounce GI */
 static RtVec3 *rt_tr_verts;   /* Y-up track vertices (Wipeout integer units) */
 static RtVec3 *rt_road_ctrs;  /* road face centroids for outward cliff normals */
@@ -180,6 +188,7 @@ static float rv3_dot(RtVec3 a, RtVec3 b) { return a.x * b.x + a.y * b.y + a.z * 
 static RtVec3 rv3_cross(RtVec3 a, RtVec3 b) {
     return rv3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x);
 }
+static float rv3_at(RtVec3 v, UINT axis) { return axis == 0 ? v.x : (axis == 1 ? v.y : v.z); }
 static RtVec3 rv3_min(RtVec3 a, RtVec3 b) {
     return rv3(a.x < b.x ? a.x : b.x, a.y < b.y ? a.y : b.y, a.z < b.z ? a.z : b.z);
 }
@@ -195,11 +204,17 @@ static void rt_onb(RtVec3 n, RtVec3 *t, RtVec3 *b) {
     *t = rv3_norm(rv3_cross(up, n));
     *b = rv3_cross(n, *t);
 }
-static float rt_halton(UINT idx, UINT base) {
+static float rt_halton_of(UINT idx, UINT base) {
     float f = 1.0f, r = 0.0f;
     while (idx > 0) { f /= (float)base; r += f * (float)(idx % base); idx /= base; }
     return r;
 }
+#define RT_HALTON 32u
+static float rt_halton_table[2][RT_HALTON];
+static void rt_halton_ready(void) {
+    for (UINT i = 0; i < RT_HALTON; ++i) { rt_halton_table[0][i] = rt_halton_of(i, 2); rt_halton_table[1][i] = rt_halton_of(i, 3); }
+}
+#define rt_halton(idx, base) rt_halton_table[(base) - 2u][idx]
 static DWORD rt_hash(DWORD x) {
     x ^= x >> 16; x *= 0x7feb352du;
     x ^= x >> 15; x *= 0x846ca68bu;
@@ -259,6 +274,9 @@ static BOOL rt_ensure_pools(void) {
     if (rt_pools_ready) return TRUE;
     rt_tris        = (RtTri *)rt_valloc(RT_MAX_TRIS * sizeof(RtTri));
     rt_tri_idx     = (int *)rt_valloc(RT_MAX_TRIS * sizeof(int));
+    rt_tri_visit   = (int *)rt_valloc(RT_MAX_TRIS * sizeof(int));
+    rt_wide        = (RtWide *)rt_valloc(RT_MAX_TRIS * sizeof(RtWide));
+    rt_packs       = (RtPack *)rt_valloc(RT_MAX_TRIS * sizeof(RtPack));
     rt_nodes       = (RtBvhNode *)rt_valloc(RT_MAX_NODES * sizeof(RtBvhNode));
     rt_tri_rad_a   = (float *)rt_valloc(RT_MAX_TRIS * 3 * sizeof(float));
     rt_tri_rad_b   = (float *)rt_valloc(RT_MAX_TRIS * 3 * sizeof(float));
@@ -280,7 +298,7 @@ static BOOL rt_ensure_pools(void) {
     rt_ship_verts  = (LitVertex *)rt_valloc(RT_SHIP_FRAME_VERTS * sizeof(LitVertex));
     rt_ship_norm_pool = (RtVec3 *)rt_valloc(RT_SHIP_NORM_MODELS * RT_SHIP_NORM_MAXV * sizeof(RtVec3));
     rt_pools_ready = rt_tris && rt_tri_idx && rt_nodes && rt_tri_rad_a && rt_tri_rad_b &&
-                     rt_tri_emit && rt_tri_source && ship_face_tint && rt_tr_verts && rt_road_ctrs && rt_track_colors &&
+                     rt_tri_emit && rt_tri_source && rt_tri_visit && rt_wide && rt_packs && ship_face_tint && rt_tr_verts && rt_road_ctrs && rt_track_colors &&
                      rt_track_tags && rt_track_level && rt_scn_orig_rgb && rt_scn_world && rt_scn_norms &&
                      rt_scn_emissive && rt_frame_verts && rt_frame_tris && rt_frame_lists &&
                      rt_ship_verts && rt_ship_norm_pool;
@@ -348,92 +366,196 @@ static int rt_bvh_build_node(int first, int count) {
     return ni;
 }
 
-static void rt_bvh_build(void) {
-    for (UINT i = 0; i < rt_tri_count; ++i) rt_tri_idx[i] = (int)i;
-    rt_node_count = 0;
-    if (rt_tri_count > 0) rt_bvh_build_node(0, (int)rt_tri_count);
-}
-
-static BOOL rt_ray_aabb(RtVec3 o, RtVec3 invd, float tmax, RtVec3 bmin, RtVec3 bmax) {
-    float tx1 = (bmin.x - o.x) * invd.x, tx2 = (bmax.x - o.x) * invd.x;
-    float tmin = tx1 < tx2 ? tx1 : tx2, tfar = tx1 > tx2 ? tx1 : tx2;
-    float ty1 = (bmin.y - o.y) * invd.y, ty2 = (bmax.y - o.y) * invd.y;
-    float tmy = ty1 < ty2 ? ty1 : ty2, tfy = ty1 > ty2 ? ty1 : ty2;
-    if (tmy > tmin) tmin = tmy;
-    if (tfy < tfar) tfar = tfy;
-    float tz1 = (bmin.z - o.z) * invd.z, tz2 = (bmax.z - o.z) * invd.z;
-    float tmz = tz1 < tz2 ? tz1 : tz2, tfz = tz1 > tz2 ? tz1 : tz2;
-    if (tmz > tmin) tmin = tmz;
-    if (tfz < tfar) tfar = tfz;
-    return tfar >= (tmin > 0.0f ? tmin : 0.0f) && tmin < tmax;
-}
-
-static BOOL rt_bvh_occluded(RtVec3 o, RtVec3 d, float tmin_g, float tmax) {
-    if (!rt_node_count) return FALSE;
-    RtVec3 invd = rv3(1.0f / (rt_fabs(d.x) > 1e-8f ? d.x : 1e-8f),
-                      1.0f / (rt_fabs(d.y) > 1e-8f ? d.y : 1e-8f),
-                      1.0f / (rt_fabs(d.z) > 1e-8f ? d.z : 1e-8f));
-    int stack[64], sp = 0;
-    stack[sp++] = 0;
-    while (sp > 0) {
-        const RtBvhNode *nd = rt_nodes + stack[--sp];
-        if (!rt_ray_aabb(o, invd, tmax, nd->bmin, nd->bmax)) continue;
-        if (nd->count > 0) {
-            for (int i = 0; i < nd->count; ++i) {
-                const RtTri *tr = rt_tris + rt_tri_idx[nd->first + i];
-                RtVec3 pvec = rv3_cross(d, tr->e2);
-                float det = rv3_dot(tr->e1, pvec);
-                if (rt_fabs(det) < 1e-7f) continue;
-                float inv_det = 1.0f / det;
-                RtVec3 tvec = rv3_sub(o, tr->v0);
-                float bu = rv3_dot(tvec, pvec) * inv_det;
-                if (bu < 0.0f || bu > 1.0f) continue;
-                RtVec3 qvec = rv3_cross(tvec, tr->e1);
-                float bv = rv3_dot(d, qvec) * inv_det;
-                if (bv < 0.0f || bu + bv > 1.0f) continue;
-                float t = rv3_dot(tr->e2, qvec) * inv_det;
-                if (t > tmin_g && t < tmax) return TRUE;
+/* The tree is walked right child first: a place's turn in that walk decides between two
+ * triangles at one distance, in whatever order they are met. */
+static int rt_wide_of(int node) {
+    int kid[4];
+    UINT n = 0, me = rt_wide_count++;
+    RtWide *w = rt_wide + me;
+    if (rt_nodes[node].count > 0) kid[n++] = node;
+    else {
+        if (rt_nodes[node].left >= 0) kid[n++] = rt_nodes[node].left;
+        if (rt_nodes[node].right >= 0) kid[n++] = rt_nodes[node].right;
+        while (n < 4) { /* the biggest child gives way to its own */
+            int best = -1;
+            float most = -1.0f;
+            for (UINT i = 0; i < n; ++i) {
+                const RtBvhNode *k = rt_nodes + kid[i];
+                if (k->count > 0 || k->left < 0 || k->right < 0) continue;
+                RtVec3 d = rv3_sub(k->bmax, k->bmin);
+                float area = d.x * d.y + d.y * d.z + d.z * d.x;
+                if (area > most) { most = area; best = (int)i; }
+            }
+            if (best < 0) break;
+            const RtBvhNode *k = rt_nodes + kid[best];
+            kid[n++] = k->right;
+            kid[best] = k->left;
+        }
+    }
+    w->count = n;
+    for (UINT i = 0; i < n; ++i) {
+        const RtBvhNode *k = rt_nodes + kid[i];
+        w->box[0][i] = k->bmin.x; w->box[1][i] = k->bmin.y; w->box[2][i] = k->bmin.z;
+        w->box[3][i] = k->bmax.x; w->box[4][i] = k->bmax.y; w->box[5][i] = k->bmax.z;
+        if (k->count > 0) {
+            w->child[i] = (int)rt_pack_count;
+            w->packs[i] = (k->count + 3) / 4;
+            for (int t = 0; t < k->count; t += 4) {
+                RtPack *q = rt_packs + rt_pack_count++;
+                for (int j = 0; j < 4; ++j) { /* a short one's last lanes: nothing, never hit */
+                    int at = k->first + t + j, have = t + j < k->count;
+                    const RtTri *tr = have ? rt_tris + rt_tri_idx[at] : 0;
+                    for (UINT x = 0; x < 3; ++x) {
+                        q->v0[x][j] = have ? rv3_at(tr->v0, x) : 0;
+                        q->e1[x][j] = have ? rv3_at(tr->e1, x) : 0;
+                        q->e2[x][j] = have ? rv3_at(tr->e2, x) : 0;
+                    }
+                    q->tri[j] = have ? rt_tri_idx[at] : -1;
+                    q->turn[j] = have ? rt_tri_visit[at] : 0x7fffffff;
+                }
             }
         } else {
-            if (nd->left >= 0 && sp < 63) stack[sp++] = nd->left;
-            if (nd->right >= 0 && sp < 63) stack[sp++] = nd->right;
+            w->packs[i] = 0;
+            int child = rt_wide_of(kid[i]);
+            w->child[i] = child;
         }
+    }
+    return (int)me;
+}
+static void rt_visit_order(void) {
+    int stack[64], sp = 0, turn = 0;
+    stack[sp++] = 0;
+    while (rt_node_count && sp > 0) {
+        const RtBvhNode *nd = rt_nodes + stack[--sp];
+        if (nd->count > 0) { for (int i = 0; i < nd->count; ++i) rt_tri_visit[nd->first + i] = turn++; continue; }
+        if (nd->left >= 0 && sp < 63) stack[sp++] = nd->left;
+        if (nd->right >= 0 && sp < 63) stack[sp++] = nd->right;
+    }
+}
+static void rt_bvh_build(void) {
+    for (UINT i = 0; i < rt_tri_count; ++i) rt_tri_idx[i] = (int)i;
+    rt_node_count = rt_wide_count = rt_pack_count = 0;
+    if (rt_tri_count > 0) {
+        rt_bvh_build_node(0, (int)rt_tri_count);
+        rt_visit_order();
+        rt_wide_of(0);
+    }
+}
+
+typedef struct RtRay { __m128 o[3], d[3], inv[3]; } RtRay;
+static __inline__ void rt_ray_of(RtRay *r, RtVec3 o, RtVec3 d) {
+    for (UINT x = 0; x < 3; ++x) {
+        float dx = rv3_at(d, x);
+        r->o[x] = _mm_set1_ps(rv3_at(o, x));
+        r->d[x] = _mm_set1_ps(dx);
+        r->inv[x] = _mm_set1_ps(1.0f / (rt_fabs(dx) > 1e-8f ? dx : 1e-8f));
+    }
+}
+/* Which of a node's boxes the ray meets before tmax, and where. */
+static __inline__ int rt_ray_boxes(const RtRay *r, const RtWide *w, __m128 tmax, __m128 *enters) {
+    __m128 lo = _mm_mul_ps(_mm_sub_ps(_mm_load_ps(w->box[0]), r->o[0]), r->inv[0]), hi = _mm_mul_ps(_mm_sub_ps(_mm_load_ps(w->box[3]), r->o[0]), r->inv[0]);
+    __m128 from = _mm_min_ps(lo, hi), to = _mm_max_ps(lo, hi);
+    for (UINT x = 1; x < 3; ++x) {
+        lo = _mm_mul_ps(_mm_sub_ps(_mm_load_ps(w->box[x]), r->o[x]), r->inv[x]);
+        hi = _mm_mul_ps(_mm_sub_ps(_mm_load_ps(w->box[x + 3]), r->o[x]), r->inv[x]);
+        from = _mm_max_ps(from, _mm_min_ps(lo, hi));
+        to = _mm_min_ps(to, _mm_max_ps(lo, hi));
+    }
+    *enters = from;
+    return _mm_movemask_ps(_mm_and_ps(_mm_cmpge_ps(to, _mm_max_ps(from, _mm_setzero_ps())), _mm_cmplt_ps(from, tmax))) & ((1 << w->count) - 1);
+}
+/* Which of four triangles the ray meets past tmin and before tmax, or at it, and where. */
+static __inline__ int rt_ray_triangles(const RtRay *r, const RtPack *q, __m128 tmin, __m128 tmax, __m128 *where) {
+    __m128 e1x = _mm_load_ps(q->e1[0]), e1y = _mm_load_ps(q->e1[1]), e1z = _mm_load_ps(q->e1[2]);
+    __m128 e2x = _mm_load_ps(q->e2[0]), e2y = _mm_load_ps(q->e2[1]), e2z = _mm_load_ps(q->e2[2]);
+    __m128 px = _mm_sub_ps(_mm_mul_ps(r->d[1], e2z), _mm_mul_ps(r->d[2], e2y));
+    __m128 py = _mm_sub_ps(_mm_mul_ps(r->d[2], e2x), _mm_mul_ps(r->d[0], e2z));
+    __m128 pz = _mm_sub_ps(_mm_mul_ps(r->d[0], e2y), _mm_mul_ps(r->d[1], e2x));
+    __m128 det = _mm_add_ps(_mm_add_ps(_mm_mul_ps(e1x, px), _mm_mul_ps(e1y, py)), _mm_mul_ps(e1z, pz));
+    __m128 zero = _mm_setzero_ps(), one = _mm_set1_ps(1.0f);
+    __m128 flat = _mm_cmplt_ps(_mm_andnot_ps(_mm_set1_ps(-0.0f), det), _mm_set1_ps(1e-7f));
+    __m128 inv = _mm_div_ps(one, det);
+    __m128 tx = _mm_sub_ps(r->o[0], _mm_load_ps(q->v0[0])), ty = _mm_sub_ps(r->o[1], _mm_load_ps(q->v0[1])), tz = _mm_sub_ps(r->o[2], _mm_load_ps(q->v0[2]));
+    __m128 u = _mm_mul_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(tx, px), _mm_mul_ps(ty, py)), _mm_mul_ps(tz, pz)), inv);
+    __m128 hit = _mm_andnot_ps(flat, _mm_and_ps(_mm_cmpge_ps(u, zero), _mm_cmple_ps(u, one)));
+    if (!_mm_movemask_ps(hit)) return 0;
+    __m128 qx = _mm_sub_ps(_mm_mul_ps(ty, e1z), _mm_mul_ps(tz, e1y));
+    __m128 qy = _mm_sub_ps(_mm_mul_ps(tz, e1x), _mm_mul_ps(tx, e1z));
+    __m128 qz = _mm_sub_ps(_mm_mul_ps(tx, e1y), _mm_mul_ps(ty, e1x));
+    __m128 v = _mm_mul_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(r->d[0], qx), _mm_mul_ps(r->d[1], qy)), _mm_mul_ps(r->d[2], qz)), inv);
+    __m128 t = _mm_mul_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(e2x, qx), _mm_mul_ps(e2y, qy)), _mm_mul_ps(e2z, qz)), inv);
+    hit = _mm_and_ps(hit, _mm_and_ps(_mm_cmpge_ps(v, zero), _mm_cmple_ps(_mm_add_ps(u, v), one)));
+    hit = _mm_and_ps(hit, _mm_and_ps(_mm_cmpgt_ps(t, tmin), _mm_cmple_ps(t, tmax)));
+    *where = t;
+    return _mm_movemask_ps(hit);
+}
+/* A ray's way through the tree: nodes and leaves yet to see, and where it meets them. */
+typedef struct RtStep { int child, packs; float enters; } RtStep;
+static BOOL rt_bvh_occluded(RtVec3 o, RtVec3 d, float tmin_g, float tmax) {
+    if (!rt_wide_count) return FALSE;
+    RtRay r;
+    RtStep stack[128];
+    UINT sp = 0;
+    rt_ray_of(&r, o, d);
+    __m128 tmin4 = _mm_set1_ps(tmin_g), tmax4 = _mm_set1_ps(tmax);
+    stack[sp].child = 0; stack[sp++].packs = 0;
+    while (sp > 0) {
+        RtStep at = stack[--sp];
+        for (int k = 0; k < at.packs; ++k) {
+            __m128 t;
+            int hit = rt_ray_triangles(&r, rt_packs + at.child + k, tmin4, tmax4, &t);
+            if (hit & _mm_movemask_ps(_mm_cmplt_ps(t, tmax4))) return TRUE;
+        }
+        if (at.packs) continue;
+        const RtWide *w = rt_wide + at.child;
+        __m128 from;
+        int met = rt_ray_boxes(&r, w, tmax4, &from);
+        for (UINT i = 0; i < w->count; ++i)
+            if ((met >> i & 1) && sp < 128) { stack[sp].child = w->child[i]; stack[sp++].packs = w->packs[i]; }
     }
     return FALSE;
 }
 
+/* The nearest triangle, nearer boxes first. */
 static BOOL rt_bvh_closest(RtVec3 o, RtVec3 d, float tmin_g, float tmax, float *out_t, int *out_tri) {
-    if (!rt_node_count) return FALSE;
-    RtVec3 invd = rv3(1.0f / (rt_fabs(d.x) > 1e-8f ? d.x : 1e-8f),
-                      1.0f / (rt_fabs(d.y) > 1e-8f ? d.y : 1e-8f),
-                      1.0f / (rt_fabs(d.z) > 1e-8f ? d.z : 1e-8f));
-    int stack[64], sp = 0;
-    stack[sp++] = 0;
+    if (!rt_wide_count) return FALSE;
+    RtRay r;
+    RtStep stack[128];
+    UINT sp = 0;
+    int best_tri = -1, best_turn = 0;
     float best_t = tmax;
-    int best_tri = -1;
+    rt_ray_of(&r, o, d);
+    __m128 tmin4 = _mm_set1_ps(tmin_g), best4 = _mm_set1_ps(tmax);
+    stack[sp].child = 0; stack[sp].enters = 0; stack[sp++].packs = 0;
     while (sp > 0) {
-        const RtBvhNode *nd = rt_nodes + stack[--sp];
-        if (!rt_ray_aabb(o, invd, best_t, nd->bmin, nd->bmax)) continue;
-        if (nd->count > 0) {
-            for (int i = 0; i < nd->count; ++i) {
-                int ti = rt_tri_idx[nd->first + i];
-                const RtTri *tr = rt_tris + ti;
-                RtVec3 pvec = rv3_cross(d, tr->e2);
-                float det = rv3_dot(tr->e1, pvec);
-                if (rt_fabs(det) < 1e-7f) continue;
-                float inv_det = 1.0f / det;
-                RtVec3 tvec = rv3_sub(o, tr->v0);
-                float bu = rv3_dot(tvec, pvec) * inv_det;
-                if (bu < 0.0f || bu > 1.0f) continue;
-                RtVec3 qvec = rv3_cross(tvec, tr->e1);
-                float bv = rv3_dot(d, qvec) * inv_det;
-                if (bv < 0.0f || bu + bv > 1.0f) continue;
-                float t = rv3_dot(tr->e2, qvec) * inv_det;
-                if (t > tmin_g && t < best_t) { best_t = t; best_tri = ti; }
+        RtStep at = stack[--sp];
+        if (at.enters > best_t) continue;
+        for (int k = 0; k < at.packs; ++k) {
+            const RtPack *q = rt_packs + at.child + k;
+            __m128 t4;
+            int hit = rt_ray_triangles(&r, q, tmin4, best4, &t4);
+            if (!hit) continue;
+            float t[4] __attribute__((aligned(16)));
+            _mm_store_ps(t, t4);
+            for (UINT j = 0; j < 4; ++j) {
+                if (!(hit >> j & 1) || t[j] > best_t || (t[j] == best_t && (best_tri < 0 || q->turn[j] >= best_turn))) continue;
+                best_t = t[j]; best_tri = q->tri[j]; best_turn = q->turn[j];
             }
-        } else {
-            if (nd->left >= 0 && sp < 63) stack[sp++] = nd->left;
-            if (nd->right >= 0 && sp < 63) stack[sp++] = nd->right;
+            best4 = _mm_set1_ps(best_t);
+        }
+        if (at.packs) continue;
+        const RtWide *w = rt_wide + at.child;
+        __m128 from4;
+        int met = rt_ray_boxes(&r, w, best4, &from4);
+        if (!met) continue;
+        float from[4] __attribute__((aligned(16)));
+        _mm_store_ps(from, from4);
+        UINT first = sp;
+        for (UINT i = 0; i < w->count; ++i) {
+            if (!(met >> i & 1) || sp >= 128) continue;
+            UINT put = sp++; /* the farthest lowest */
+            while (put > first && stack[put - 1].enters < from[i]) { stack[put] = stack[put - 1]; --put; }
+            stack[put].child = w->child[i]; stack[put].packs = w->packs[i]; stack[put].enters = from[i];
         }
     }
     if (best_tri >= 0) { *out_t = best_t; *out_tri = best_tri; return TRUE; }
@@ -521,12 +643,9 @@ typedef struct RtBakeContext {
     RtVec3 sun_dir;
     RtVec3 sun_t, sun_b;
     UINT pass; /* 0 = direct tris, 1 = bounce tris, 2 = final gather track, 3 = final gather scene */
-    UINT count;
 } RtBakeContext;
 
 static RtBakeContext rt_ctx;
-
-typedef struct RtWorkerArgs { UINT start, end; } RtWorkerArgs;
 
 static void rt_eval_tri_direct(UINT t_idx) {
     const SceneTrackProfile *p = rt_ctx.prof;
@@ -713,6 +832,20 @@ static void rt_final_gather_sample(RtVec3 P, RtVec3 N, BYTE orig_r, BYTE orig_g,
         float amb_floor = 0.035f * p->rt_sky_fill * (0.45f + 0.55f * sky_ao);
         float ao_mod = (0.62f + 0.38f * contact_ao) * (0.88f + 0.12f * sky_ao);
         float sh_mod = tot_w > 0.05f ? (0.82f + 0.26f * local_vis) : 1.0f;
+        if (is_track && p->rt_scene_light > 0 && sky_ao > 0.05f) {
+            /* Under the open sky the moon casts the shadow of what stands there on the road. */
+            float turned = rv3_dot(N, rt_ctx.sun_dir);
+            UINT seen = 0;
+            for (UINT s = 0; turned > 0.02f && s < 8; ++s) {
+                float u1 = rt_fmod1(rt_halton(s + 1, 2) + rx), u2 = rt_fmod1(rt_halton(s + 1, 3) + ry);
+                float rad = light_sqrt(u1) * p->rt_sun_cone, sn, cs;
+                rt_sincos(6.2831853f * u2, &sn, &cs);
+                RtVec3 rdir = rv3_norm(rv3_add(rt_ctx.sun_dir, rv3_add(rv3_mul(rt_ctx.sun_t, rad * cs), rv3_mul(rt_ctx.sun_b, rad * sn))));
+                if (!rt_bvh_occluded(orig, rdir, 85.0f, 120000.0f)) ++seen;
+            }
+            float lit = (float)seen * 0.125f * light_clamp(turned / (rt_ctx.sun_dir.y > 0.2f ? rt_ctx.sun_dir.y : 0.2f), 0, 1.35f);
+            sh_mod *= 1.0f + light_smoothstep(0.05f, 0.40f, sky_ao) * light_clamp(p->rt_scene_light, 0, 1) * (0.56f + 0.54f * lit - 1.0f);
+        }
         float sp = is_track ? 0.34f : 0.26f;
         float gi_w = p->rt_gi_bounce * 0.52f;
         float ar = lr * sp + gr * gi_w, ag = lg * sp + gg * gi_w, ab = lb * sp + gb * gi_w;
@@ -882,6 +1015,39 @@ static BYTE rt_classify_face_level(UINT f) {
     return (tags_ok2 && max_err2 <= 14) ? 1 : 2; /* 1=2x2, 2=4x4 */
 }
 
+/* The light the road is painted in, a colour to a face, passes from each face into the
+ * next like light, and not at all round an edge; pads keep their own. */
+static BYTE (*rt_paint)[4][3];
+static void rt_paint_track(const BYTE *faces, UINT count, UINT vertices, BOOL blend) {
+    static int head[16384], link[SCENE_TRACK_MAX_FACES * 4];
+    if (!rt_paint) rt_paint = (BYTE (*)[4][3])rt_valloc(SCENE_TRACK_MAX_FACES * 12u);
+    if (!rt_paint) return;
+    for (UINT v = 0; v < vertices; ++v) head[v] = -1;
+    for (UINT i = 0; i < count * 4u; ++i) {
+        UINT v = ((const WORD *)(faces + (i >> 2) * 20))[i & 3];
+        link[i] = -1;
+        if (v < vertices) { link[i] = head[v]; head[v] = (int)i; }
+    }
+    for (UINT f = 0; f < count; ++f) {
+        const BYTE *fp = faces + f * 20;
+        const SHORT *n = (const SHORT *)(fp + 8);
+        for (UINT k = 0; k < 4; ++k) {
+            UINT v = ((const WORD *)fp)[k], sum[3] = {0, 0, 0}, met = 0;
+            for (int i = blend && !(fp[15] & 0x3a) && v < vertices ? head[v] : -1; i >= 0; i = link[i]) {
+                const BYTE *o = faces + ((UINT)i >> 2) * 20;
+                const SHORT *m = (const SHORT *)(o + 8);
+                if ((o[15] & 0x3a) || (int)n[0] * m[0] + (int)n[1] * m[1] + (int)n[2] * m[2] < 4096 * 4096 / 100 * 62) continue;
+                for (UINT q = 0; q < 3; ++q) sum[q] += scene_track_orig_rgb[((UINT)i >> 2) * 3u + q];
+                ++met;
+            }
+            for (UINT q = 0; q < 3; ++q) rt_paint[f][k][q] = met ? (BYTE)((sum[q] + met / 2u) / met) : scene_track_orig_rgb[f * 3u + q];
+        }
+    }
+}
+static void rt_paint_at(UINT f, float u, float v, BYTE *rgb) { /* corners go round the face */
+    for (UINT q = 0; q < 3; ++q)
+        rgb[q] = (BYTE)(((float)rt_paint[f][0][q] * (1 - u) + (float)rt_paint[f][1][q] * u) * (1 - v) + ((float)rt_paint[f][3][q] * (1 - u) + (float)rt_paint[f][2][q] * u) * v + 0.5f);
+}
 static void rt_eval_track_face(UINT f) {
     const BYTE *fp = rt_ctx.faces + f * 20;
     UINT v0 = *(const WORD *)(fp + 0), v1 = *(const WORD *)(fp + 2);
@@ -890,9 +1056,6 @@ static void rt_eval_track_face(UINT f) {
     RtVec3 N = rv3_norm(rv3((float)(*(const SHORT *)(fp + 8)) / 4096.0f,
                             -(float)(*(const SHORT *)(fp + 10)) / 4096.0f,
                             (float)(*(const SHORT *)(fp + 12)) / 4096.0f));
-    BYTE r = scene_track_orig_rgb[f * 3 + 0];
-    BYTE g = scene_track_orig_rgb[f * 3 + 1];
-    BYTE b = scene_track_orig_rgb[f * 3 + 2];
     RtVec3 ctr = rv3_mul(rv3_add(rv3_add(P0, P1), rv3_add(P2, P3)), 0.25f);
     for (UINT gy = 0; gy < RT_GRID; ++gy) {
         float fv = (float)gy / (float)RT_SUB;
@@ -903,7 +1066,9 @@ static void rt_eval_track_face(UINT f) {
             RtVec3 P = rv3_add(rv3_mul(top, 1.0f - fv), rv3_mul(bot, fv));
             RtVec3 Ps = rv3_add(rv3_mul(P, 0.96f), rv3_mul(ctr, 0.04f));
             UINT slot = f * RT_GRID_VERTS + gy * RT_GRID + gx;
-            rt_final_gather_sample(Ps, N, r, g, b, TRUE, FALSE, slot * 2654435761u,
+            BYTE rgb[3];
+            rt_paint_at(f, fu, fv, rgb);
+            rt_final_gather_sample(Ps, N, rgb[0], rgb[1], rgb[2], TRUE, FALSE, slot * 2654435761u,
                                    rt_track_colors + slot, rt_track_tags + slot);
         }
     }
@@ -924,46 +1089,16 @@ static void rt_eval_scn_obj(UINT oi) {
     }
 }
 
-static DWORD WINAPI rt_worker_proc(void *param) {
-    const RtWorkerArgs *a = (const RtWorkerArgs *)param;
-    for (UINT i = a->start; i < a->end; ++i) {
-        if (rt_ctx.pass == 0) rt_eval_tri_direct(i);
-        else if (rt_ctx.pass == 1) rt_eval_tri_bounce(i);
-        else if (rt_ctx.pass == 2) rt_eval_track_face(i);
-        else rt_eval_scn_obj(i);
-    }
-    return 0;
+static void rt_eval(UINT i, void *arg) {
+    (void)arg;
+    if (rt_ctx.pass == 0) rt_eval_tri_direct(i);
+    else if (rt_ctx.pass == 1) rt_eval_tri_bounce(i);
+    else if (rt_ctx.pass == 2) rt_eval_track_face(i);
+    else rt_eval_scn_obj(i);
 }
-
 static void rt_run_pass(UINT pass, UINT count) {
-    if (!count) return;
     rt_ctx.pass = pass;
-    rt_ctx.count = count;
-    if (count < 128) {
-        RtWorkerArgs single = {0, count};
-        rt_worker_proc(&single);
-        return;
-    }
-    RtWorkerArgs args[RT_WORKERS];
-    HANDLE threads[RT_WORKERS - 1];
-    UINT launched = 0;
-    for (UINT w = 0; w < RT_WORKERS; ++w) {
-        args[w].start = (count * w) / RT_WORKERS;
-        args[w].end   = (count * (w + 1)) / RT_WORKERS;
-    }
-    for (UINT w = 1; w < RT_WORKERS; ++w) {
-        threads[w - 1] = CreateThread(0, 65536, rt_worker_proc, args + w, 0, 0);
-        if (threads[w - 1]) ++launched;
-        else rt_worker_proc(args + w);
-    }
-    rt_worker_proc(args + 0);
-    for (UINT w = 1; w < RT_WORKERS; ++w) {
-        if (threads[w - 1]) {
-            WaitForSingleObject(threads[w - 1], INFINITE);
-            CloseHandle(threads[w - 1]);
-        }
-    }
-    (void)launched;
+    work_run(rt_eval, 0, count, pass < 2 ? 64u : 1u); /* a face has 25 points, an object up to hundreds */
 }
 
 /* Restore original SCENE.PRM colors & tags when RT is disabled or switching off. */
@@ -982,8 +1117,18 @@ static void rt_restore_scenery(void) {
 static void ship_scenery_colours(void);
 static void ship_probes_reset(void);
 static void track_metal_forget(void);
+static void lm_forget(void);
+static void ref_forget(void);
+static const ShadowList *backdrop_lists; /* backdrop_patch.c: the sky's own faces */
+static UINT backdrop_count;
+static BOOL lm_bake(const SceneTrackProfile *p, UINT sets);
+static void ref_bake(const SceneTrackProfile *p);
+static void lm_draw(UINT o, int before);
 static void rt_forget_level(void) {
     track_metal_forget();
+    lm_forget();
+    ref_forget();
+    backdrop_lists = 0; backdrop_count = 0;
     rt_baked_valid = FALSE;
     rt_baked_track_ptr = 0;
     rt_baked_scn_head = 0;
@@ -1210,6 +1355,7 @@ static void rt_prepare_track(UINT slot) {
     rt_bvh_build();
 
     /* 4. Multi-Bounce GI Bake (Pass 1 Direct -> Pass 2 N Radiosity Bounces -> Pass 3 Final Gather) */
+    rt_halton_ready();
     rt_ctx.prof = p;
     rt_ctx.faces = tfaces;
     rt_ctx.face_count = (UINT)fcnt;
@@ -1226,8 +1372,11 @@ static void rt_prepare_track(UINT slot) {
             rt_tri_rad_a[t] = rt_tri_rad_b[t];
         }
     }
+    rt_paint_track(tfaces, (UINT)fcnt, (UINT)vcnt, p->rt_scene_light > 0);
+    if (!rt_paint) { rt_baked_valid = FALSE; return; }
     rt_run_pass(2, (UINT)fcnt);
     rt_run_pass(3, rt_scn_obj_count);
+    if (!lm_bake(p, sets)) ref_bake(p);
     ship_scenery_colours();
 
     /* Keep base TRACK.TRF face RGBs synced to center sample (for any non-subdivided fallback) */
@@ -1319,6 +1468,7 @@ static void rt_write_1x1_inplace(LitVertex *src_v, UINT face_start, UINT face_co
 }
 
 static BOOL track_metal_section(BYTE *entry, UINT face_start, UINT face_count);
+static void track_far_layers(const BYTE *entry, UINT face_start, UINT face_count, RtVec3 moved, const LitVertex *src, const LitVertex *v, const WORD *voff, const BYTE *bucket, const WORD *flags);
 static void track_metal_scenery(UINT o, int before);
 static void rt_subdivide_track_entry(BYTE *entry, UINT face_start, UINT face_count) {
     if (rt_baked_valid) ship_track_tints(entry, face_start, face_count);
@@ -1329,6 +1479,8 @@ static void rt_subdivide_track_entry(BYTE *entry, UINT face_start, UINT face_cou
     const ShadowList *src_lists = *(const ShadowList *const *)(entry + 0x50);
     UINT sets = *(const WORD *)(game + 0xc8620) + 1;
     if (!src_v || !src_lists || src_vc != face_count * 4 || sets > 32) return;
+    /* The drawn points are the game's: the world's, moved by the camera's place (1d2a0). */
+    RtVec3 moved = rv3_sub(rt_tr_verts[*(const WORD *)(rt_baked_track_ptr + face_start * 20)], rv3(src_v->x * 4096.0f, -src_v->y * 4096.0f, src_v->z * 4096.0f));
 
     /* Purely static per-face subdivision based strictly on baked rt_track_level[f]
      * (0=1x1, 1=2x2, 2=4x4). Never depends on camera distance, so baked shadows and
@@ -1341,6 +1493,7 @@ static void rt_subdivide_track_entry(BYTE *entry, UINT face_start, UINT face_cou
     /* Fast path: every face in this section is 1x1 -> write baked 4-corner colors in-place. */
     if (!any_sub || rt_frame_sec_used >= RT_FRAME_MAX_SECTIONS || face_count > 256) {
         rt_write_1x1_inplace(src_v, face_start, face_count);
+        track_far_layers(entry, face_start, face_count, moved, src_v, 0, 0, 0, 0);
         return;
     }
 
@@ -1380,6 +1533,7 @@ static void rt_subdivide_track_entry(BYTE *entry, UINT face_start, UINT face_cou
     if (!need_v || rt_frame_vert_used + need_v > RT_FRAME_MAX_VERTS ||
         rt_frame_tri_used + need_t > RT_FRAME_MAX_TRIS) {
         rt_write_1x1_inplace(src_v, face_start, face_count);
+        track_far_layers(entry, face_start, face_count, moved, src_v, 0, 0, 0, 0);
         return;
     }
 
@@ -1476,6 +1630,7 @@ static void rt_subdivide_track_entry(BYTE *entry, UINT face_start, UINT face_cou
     *(LitVertex **)(entry + 0x48) = dst_v;
     *(UINT *)(entry + 0x4c) = need_v;
     *(ShadowList **)(entry + 0x50) = dst_lists;
+    track_far_layers(entry, face_start, face_count, moved, src_v, dst_v, face_voff, face_bucket, face_flags);
 }
 
 /* World-space camera, Y-up, in the same interpolated pose the ships draw in.
@@ -1626,6 +1781,7 @@ static void rt_light_ship_entry(const BYTE *object, int before) {
             equal(scn_ref->baked_skel, skel, 18) &&
             equal(scn_ref->baked_skel + 18, skel + 0x14, 12)) {
             track_metal_scenery((UINT)scn_i, before);
+            lm_draw((UINT)scn_i, before);
             return; /* Unmoved static scenery: keep its 4-bounce static bake! */
         }
         if (!rt_skeleton_matrix(obj_m, skel, 0)) return;
@@ -1637,7 +1793,7 @@ static void rt_light_ship_entry(const BYTE *object, int before) {
                          rt_fabs(obj_m[0]  - scn_ref->baked_m[0])  +
                          rt_fabs(obj_m[5]  - scn_ref->baked_m[5])  +
                          rt_fabs(obj_m[10] - scn_ref->baked_m[10]);
-            if (diff < 1e-4f) return; /* Unmoved child-skeleton scenery */
+            if (diff < 1e-4f) { lm_draw((UINT)scn_i, before); return; } /* Unmoved child-skeleton scenery */
         }
     }
 
@@ -1672,10 +1828,11 @@ static void rt_light_ship_entry(const BYTE *object, int before) {
         }
     }
 
-    RtVec3 local_ctr;
+    /* (A metal ship needs neither.) */
+    RtVec3 local_ctr = rv3(0, 0, 0);
     float local_rad = 0;
-    const RtVec3 *local_norms = rt_ship_get_normals(object, src_v, vc, &local_ctr, &local_rad);
-    if (!local_norms) return;
+    const RtVec3 *local_norms = 0;
+    if (matched_ship < 0 && !(local_norms = rt_ship_get_normals(object, src_v, vc, &local_ctr, &local_rad))) return;
 
     /* World position (Y-up Wipeout units) and Y-up local basis (Bx=+X, By=+Y_down, Bz=+Z) */
     RtVec3 P_world, Bx = rv3(1, 0, 0), By = rv3(0, -1, 0), Bz = rv3(0, 0, 1);
@@ -1725,7 +1882,45 @@ static void rt_light_ship_entry(const BYTE *object, int before) {
     const SceneTrackProfile *p = rt_ctx.prof;
     if (!p) return;
 
-    /* 1. Probe hemisphere sky/cave visibility & 4-bounce wall GI + downward road bounce
+    /* 1. On night tracks, gather up to 6 nearest visible local area lights with live BVH occlusion */
+    RtVec3 nl_dir[6];
+    float nl_rgb[6][3];
+    UINT nl_count = 0;
+    if (p->rt_mode == SCENE_RT_NIGHT_LOCAL) {
+        UINT max_nl = (matched_ship >= 0 || local_rad >= 180.0f) ? 6u : 3u;
+        float best_a[6] = {0, 0, 0, 0, 0, 0};
+        for (UINT li = 0; li < rt_light_count; ++li) {
+            const RtLocalLight *L = rt_lights + li;
+            RtVec3 toL = rv3_sub(L->pos, probe);
+            float d2 = rv3_dot(toL, toL);
+            if (d2 > L->range * L->range || d2 < 100.0f) continue;
+            float dist = light_sqrt(d2);
+            float fall = 1.0f - dist / L->range;
+            float atten = L->power * fall * fall / (1.0f + d2 * 4.5e-8f);
+            if (atten < 0.025f) continue;
+            UINT slot_k = nl_count;
+            if (nl_count == max_nl) {
+                UINT min_k = 0;
+                for (UINT k = 1; k < max_nl; ++k) if (best_a[k] < best_a[min_k]) min_k = k;
+                if (atten <= best_a[min_k]) continue;
+                slot_k = min_k;
+            }
+            RtVec3 ldir = rv3_mul(toL, 1.0f / dist);
+            if (rt_bvh_occluded(probe, ldir, 70.0f, dist > 260.0f ? dist - 260.0f : dist)) continue;
+            if (slot_k == nl_count) ++nl_count;
+            best_a[slot_k] = atten;
+            nl_dir[slot_k] = ldir;
+            nl_rgb[slot_k][0] = L->r * atten;
+            nl_rgb[slot_k][1] = L->g * atten;
+            nl_rgb[slot_k][2] = L->b * atten;
+        }
+    }
+
+    /* Race ships are metal (ship_metal.c), where their pages and mesh are ready. */
+    if (matched_ship >= 0 && ship_metal_draw(before, object, matched_ship, src_v, vc, p, probe, nl_dir, nl_rgb, nl_count)) return;
+    if (!local_norms && !(local_norms = rt_ship_get_normals(object, src_v, vc, &local_ctr, &local_rad))) return;
+
+    /* 2. Probe hemisphere sky/cave visibility & 4-bounce wall GI + downward road bounce
      *    Ships & large moving objects (trains/drones/droid): 6 hemi + 1 down;
      *    Small fast projectiles (mines/rockets): 4 hemi + 1 down. */
     UINT n_hemi = (matched_ship >= 0 || local_rad >= 180.0f) ? 6u : 4u;
@@ -1754,7 +1949,7 @@ static void rt_light_ship_entry(const BYTE *object, int before) {
         }
     }
 
-    /* 2. Soft multi-point sun shadow visibility on day tracks */
+    /* 3. Soft multi-point sun shadow visibility on day tracks */
     float sun_raw = 0;
     if (p->rt_mode != SCENE_RT_NIGHT_LOCAL) {
         if (matched_ship >= 0 || local_rad >= 180.0f) {
@@ -1792,43 +1987,6 @@ static void rt_light_ship_entry(const BYTE *object, int before) {
     float sky_ao  = sm->sky;
     float s_gi_r  = sm->gi[0],  s_gi_g = sm->gi[1],  s_gi_b = sm->gi[2];
     float s_gd_r  = sm->gnd[0], s_gd_g = sm->gnd[1], s_gd_b = sm->gnd[2];
-
-    /* 3. On night tracks, gather up to 6 nearest visible local area lights with live BVH occlusion */
-    RtVec3 nl_dir[6];
-    float nl_rgb[6][3];
-    UINT nl_count = 0;
-    if (p->rt_mode == SCENE_RT_NIGHT_LOCAL) {
-        UINT max_nl = (matched_ship >= 0 || local_rad >= 180.0f) ? 6u : 3u;
-        float best_a[6] = {0, 0, 0, 0, 0, 0};
-        for (UINT li = 0; li < rt_light_count; ++li) {
-            const RtLocalLight *L = rt_lights + li;
-            RtVec3 toL = rv3_sub(L->pos, probe);
-            float d2 = rv3_dot(toL, toL);
-            if (d2 > L->range * L->range || d2 < 100.0f) continue;
-            float dist = light_sqrt(d2);
-            float fall = 1.0f - dist / L->range;
-            float atten = L->power * fall * fall / (1.0f + d2 * 4.5e-8f);
-            if (atten < 0.025f) continue;
-            UINT slot_k = nl_count;
-            if (nl_count == max_nl) {
-                UINT min_k = 0;
-                for (UINT k = 1; k < max_nl; ++k) if (best_a[k] < best_a[min_k]) min_k = k;
-                if (atten <= best_a[min_k]) continue;
-                slot_k = min_k;
-            }
-            RtVec3 ldir = rv3_mul(toL, 1.0f / dist);
-            if (rt_bvh_occluded(probe, ldir, 70.0f, dist > 260.0f ? dist - 260.0f : dist)) continue;
-            if (slot_k == nl_count) ++nl_count;
-            best_a[slot_k] = atten;
-            nl_dir[slot_k] = ldir;
-            nl_rgb[slot_k][0] = L->r * atten;
-            nl_rgb[slot_k][1] = L->g * atten;
-            nl_rgb[slot_k][2] = L->b * atten;
-        }
-    }
-
-    /* Race ships are metal (ship_metal.c), where their pages and mesh are ready. */
-    if (matched_ship >= 0 && ship_metal_draw(before, object, matched_ship, src_v, vc, p, probe, sun_vis, nl_dir, nl_rgb, nl_count)) return;
 
     /* 4. Shade a non-destructive per-frame copy of the moving object's LitVertex array */
     LitVertex *dst_v = rt_ship_verts + rt_ship_vert_used;

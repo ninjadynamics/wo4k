@@ -168,17 +168,25 @@ static BYTE *ui_hd_join_logo(const BYTE *atlas,UINT size,UINT *width,UINT *heigh
     }
     return joined;
 }
-static void ui_hd_scale_saturation(const BYTE *src,BYTE *dst,UINT count,float sat) {
-    for(UINT i=0;i<count;++i) {
-        const BYTE *s=src+i*4;BYTE *d=dst+i*4;
-        float r=(float)s[2],g=(float)s[1],b=(float)s[0]; /* D3D 32-bit BGRA */
-        float y=0.299f*r+0.587f*g+0.114f*b;
-        float nr=y+sat*(r-y),ng=y+sat*(g-y),nb=y+sat*(b-y);
-        d[2]=(BYTE)(nr<0?0:(nr>255?255:nr+0.5f));
-        d[1]=(BYTE)(ng<0?0:(ng>255?255:ng+0.5f));
-        d[0]=(BYTE)(nb<0?0:(nb>255?255:nb+0.5f));
-        d[3]=s[3];
+typedef struct UiHdShade {const BYTE *src;BYTE *dst;UINT width;float sat;} UiHdShade;
+static void ui_hd_shade_row(UINT row,void *arg) {
+    const UiHdShade *w=(const UiHdShade *)arg;
+    const __m128i low=_mm_set1_epi32(255),alpha=_mm_set1_epi32((int)0xff000000u);
+    const __m128 top=_mm_set1_ps(255.0f),half=_mm_set1_ps(0.5f),sat=_mm_set1_ps(w->sat);
+    const BYTE *src=w->src+row*w->width*4;BYTE *dst=w->dst+row*w->width*4;
+    for(UINT x=0;x<w->width;x+=4) { /* D3D 32-bit BGRA */
+        __m128i c=_mm_loadu_si128((const __m128i *)(src+x*4)),out=_mm_and_si128(c,alpha);
+        __m128 r=_mm_cvtepi32_ps(_mm_and_si128(_mm_srli_epi32(c,16),low)),g=_mm_cvtepi32_ps(_mm_and_si128(_mm_srli_epi32(c,8),low)),b=_mm_cvtepi32_ps(_mm_and_si128(c,low));
+        __m128 y=_mm_add_ps(_mm_add_ps(_mm_mul_ps(_mm_set1_ps(0.299f),r),_mm_mul_ps(_mm_set1_ps(0.587f),g)),_mm_mul_ps(_mm_set1_ps(0.114f),b));
+        r=_mm_add_ps(y,_mm_mul_ps(sat,_mm_sub_ps(r,y)));g=_mm_add_ps(y,_mm_mul_ps(sat,_mm_sub_ps(g,y)));b=_mm_add_ps(y,_mm_mul_ps(sat,_mm_sub_ps(b,y)));
+        r=_mm_add_ps(_mm_max_ps(_mm_min_ps(r,top),_mm_setzero_ps()),half);g=_mm_add_ps(_mm_max_ps(_mm_min_ps(g,top),_mm_setzero_ps()),half);b=_mm_add_ps(_mm_max_ps(_mm_min_ps(b,top),_mm_setzero_ps()),half);
+        out=_mm_or_si128(out,_mm_or_si128(_mm_slli_epi32(_mm_cvttps_epi32(r),16),_mm_or_si128(_mm_slli_epi32(_mm_cvttps_epi32(g),8),_mm_cvttps_epi32(b))));
+        _mm_storeu_si128((__m128i *)(dst+x*4),out);
     }
+}
+static void ui_hd_scale_saturation(const BYTE *src,BYTE *dst,UINT width,float sat) { /* a page, width a multiple of 4 */
+    UiHdShade w={src,dst,width,sat};
+    work_run(ui_hd_shade_row,&w,width,64);
 }
 static void ship_page_loaded(UINT slot,const char *filename,UINT page,UINT pages);
 static void ship_page_fallback(UINT slot);
@@ -187,11 +195,22 @@ static BOOL ship_icon_sheet(const char *filename);
 #define SHIP_NO_PAINT 0xffu /* a sheet without ships on it */
 static void ship_metal_build(UINT slot,UINT page,const BYTE *pixels,UINT width);
 static void track_metal_page(const char *filename,UINT page,BYTE *pixels,UINT width);
-static BOOL ui_hd_load(UINT slot,const char *filename,UINT index,UINT pages,BOOL cycled,BOOL advert,
+/* Pages are read and put together some at a time; what follows needs them in order. */
+#define UI_HD_AHEAD 6u
+typedef struct UiHdReady {const char *filename;UINT first,pages,width[UI_HD_AHEAD];BYTE *pixels[UI_HD_AHEAD];} UiHdReady;
+static void ui_hd_ready_page(UINT i,void *arg) {
+    UiHdReady *r=(UiHdReady *)arg;
+    r->pixels[i]=hd_asset_pixels(r->filename,r->first+i,r->pages,r->width+i);
+}
+static void ui_hd_ready(UiHdReady *r,const char *filename,UINT first,UINT pages) {
+    r->filename=filename;r->first=first;r->pages=pages;
+    for(UINT i=0;i<UI_HD_AHEAD;++i){r->pixels[i]=0;r->width[i]=0;}
+    work_run(ui_hd_ready_page,r,pages-first<UI_HD_AHEAD?pages-first:UI_HD_AHEAD,1);
+}
+static BOOL ui_hd_load(UINT slot,const char *filename,UINT index,UINT pages,BOOL cycled,BOOL advert,BYTE *pixels,UINT width,
                        UiHdPage *page,UiHdPage *opaque,UiHdPage *shade,UiHdPage *sun) {
     BOOL logo=index==0 && startup_name(filename,"xllogo.tga");
     if(logo)ui_hd_release(&ui_hd_logo);
-    UINT width=0;BYTE *pixels=hd_asset_pixels(filename,index,pages,&width);
     if(cycled)pixels=palette_cycle_page(filename,index,pages,pixels,&width);
     if(advert)pixels=board_advert_page(filename,index,pages,pixels,&width);
     if(!pixels)return FALSE;
@@ -206,9 +225,9 @@ static BOOL ui_hd_load(UINT slot,const char *filename,UINT index,UINT pages,BOOL
         if(width<=2048 && scene_any_dynamic_sat()) {
             BYTE *variant=VirtualAlloc(0,width*width*4,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
             if(variant) {
-                ui_hd_scale_saturation(pixels,variant,width*width,0.82f);
+                ui_hd_scale_saturation(pixels,variant,width,0.82f);
                 if(ui_hd_upload(variant,width,width,shade))shade->world=TRUE;
-                ui_hd_scale_saturation(pixels,variant,width*width,0.91f);
+                ui_hd_scale_saturation(pixels,variant,width,0.91f);
                 if(ui_hd_upload(variant,width,width,sun))sun->world=TRUE;
                 VirtualFree(variant,0,MEM_RELEASE);
             }
@@ -235,12 +254,14 @@ static void ui_hd_commit_page(UINT slot,const UiHdPage *fresh) {
 static void __cdecl ui_native_load(int unused,const char *filename,SHORT first,SHORT count) {
     old_ui_native_load(unused,filename,first,count);
     if(first<0 || count<1 || (UINT)first+(UINT)count>UI_HD_PAGE_COUNT)return;
+    UiHdReady ready;
     UINT loaded=0;int cycled=palette_cycle_claim(filename,(UINT)first,(UINT)count);
     int advert=board_advert_claim(filename,(UINT)first,(UINT)count);
     for(UINT i=0;i<(UINT)count;++i){
         UiHdPage fresh={0},opaque={0},shade={0},sun={0};
+        if(i%UI_HD_AHEAD==0)ui_hd_ready(&ready,filename,i,(UINT)count);
         ship_page_loaded((UINT)first+i,filename,i,(UINT)count);
-        if(ui_hd_load((UINT)first+i,filename,i,(UINT)count,(int)i==cycled,(int)i==advert,&fresh,&opaque,&shade,&sun)){
+        if(ui_hd_load((UINT)first+i,filename,i,(UINT)count,(int)i==cycled,(int)i==advert,ready.pixels[i%UI_HD_AHEAD],ready.width[i%UI_HD_AHEAD],&fresh,&opaque,&shade,&sun)){
             ++loaded;wo_render_event("ui_hd_loaded_slot",(UINT)first+i);wo_render_event("ui_hd_loaded_width",fresh.width);
         }
         ship_page_fallback((UINT)first+i);
@@ -260,6 +281,13 @@ static UINT ui_hd_world_sat_tier(const BYTE *triangle,const TLVertex *vertices,U
     /* Average 3 corners: SHADE(0.66x)=0, SOFT-SHADE(0.84x)=1, FULL(1.00x)=2.
      * Boundary triangles between shade and sunlight smoothly land on 0.84x. */
     UINT sum=0;
+    if((const void *)vertices==vertex_kind_of && count<=vertex_kind_count) {
+        static const BYTE tone[32]={2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,0,1,2,2,2,2,2,2,2,2,2,2};
+        const WORD *t=(const WORD *)triangle;
+        if(t[0]>=count || t[1]>=count || t[2]>=count)return 0;
+        sum=tone[vertex_kind[t[0]]]+tone[vertex_kind[t[1]]]+tone[vertex_kind[t[2]]];
+        return sum<=1u?1u:(sum<=4u?2u:0u);
+    }
     for(UINT k=0;k<3;++k) {
         UINT idx=((const WORD *)triangle)[k];
         if(idx>=count)return 0;
@@ -398,7 +426,8 @@ static __attribute__((noinline)) UINT ui_hd_rewrite(const BYTE *input,UINT lengt
                  * faces carry whatever their data holds) testing texture
                  * times vertex alpha cut the panel out of the track. */
                 if(wanted[3]==2 && original[0])wanted[3]=4;
-                if(!original[0] && vertices)for(UINT j=0;j<count;++j)for(UINT k=0;k<3;++k){
+                static UINT sampled; /* a diagnostic: one draw in sixteen says as much */
+                if(!original[0] && vertices && !(++sampled&15))for(UINT j=0;j<count;++j)for(UINT k=0;k<3;++k){
                     UINT index=((const WORD *)(input+offset+4+j*8))[k];
                     if(index<vertex_count && vertices[index].color>>24<127){++hd_low_alpha_triangles;break;}
                 }
@@ -536,7 +565,7 @@ static BOOL ui_hd_prepare(BYTE *instructions,UINT length,TLVertex *vertices,UINT
     if(*count>65535 || *count>capacity)return FALSE;
     if(capacity>65535)capacity=65535;
     UINT initial=*count,used=initial,offset=0;DWORD handle=0;
-    for(UINT i=0;i<initial;++i)ui_hd_vertex_map[i]=65535;
+    BOOL mapped=FALSE;
     while(offset<length){
         if(length-offset<4)return FALSE;
         UINT opcode=instructions[offset],size=instructions[offset+1],n=*(WORD *)(instructions+offset+2),bytes=4+size*n;
@@ -545,6 +574,7 @@ static BOOL ui_hd_prepare(BYTE *instructions,UINT length,TLVertex *vertices,UINT
         int slot=ui_hd_slot(handle);
         if(opcode==3 && slot>=0 && !ui_hd_pages[slot].world){
             if(size!=8)return FALSE;
+            if(!mapped){for(UINT i=0;i<initial;++i)ui_hd_vertex_map[i]=65535;mapped=TRUE;}
             for(UINT i=0;i<n;++i)for(UINT corner=0;corner<3;++corner){
                 WORD *index=(WORD *)(instructions+offset+4+i*8+corner*2);
                 if(*index>=initial)return FALSE;
@@ -573,7 +603,7 @@ static void ui_hd_finish_buffer(BYTE *buffer) {
     if(!ui_hd_prepare(ui_hd_source,length,(TLVertex *)buffer,&count,vertex_capacity)){wo_render_event("ui_hd_vertex_capacity",vertex_capacity);return;}
     UINT n=capacity>4?ui_hd_rewrite(ui_hd_source,length,ui_hd_instructions,capacity-4,(const TLVertex *)buffer,count):0;
     if(n){copy(start,ui_hd_instructions,n);*(BYTE **)(game+0x631d54)=start+n;*(UINT *)(game+0x631d50)=count;}
-    for(UINT i=0;i<count;++i)if(((TLVertex *)buffer)[i].specular==UI_HD_LOGO_TAG)((TLVertex *)buffer)[i].specular=0;
+    if(buffer!=vertex_kind_of)for(UINT i=0;i<count;++i)if(((TLVertex *)buffer)[i].specular==UI_HD_LOGO_TAG)((TLVertex *)buffer)[i].specular=0; /* (never in the world's) */
 }
 static void ui_hd_finish(void){ui_hd_finish_buffer(*(BYTE **)(game+0x7c9690));}
 static void hd_world_finish(void){ui_hd_finish_buffer(*(BYTE **)(game+0x53f190));}

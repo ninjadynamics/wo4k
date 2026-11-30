@@ -137,7 +137,12 @@ static void fixture_write_code(DWORD *operand,DWORD value){
 #include "test_menu_art_alignment.c"
 #include "test_hud_layout.c"
 #include "test_startup_launch.c"
+#include "test_same_pictures.c"
+static void test_scene_light(BYTE *image);
+static void test_track_reflect(BYTE *image);
 #include "test_scene_lighting.c"
+#include "test_scene_light.c"
+#include "test_track_reflect.c"
 #include "test_keyboard_focus.c"
 #include "test_native_transform_finish.c"
 #include "test_world_material_gpu.c"

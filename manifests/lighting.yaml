@@ -37,7 +37,15 @@
 # Metal track (it reflects what is round it; 0 = painted, as baked):
 #   rt_track_metal: 0..1 the road and its walls
 #   rt_scene_metal: 0..1 the scenery
-#   rt_track_shine: 0..2 lamps and sun on that metal (0 = none)
+#   rt_track_wet:   0..2 how much the road mirrors of what stands round it (0 = nothing)
+#   rt_track_rough: 0..1 how far that is drawn out (ice 0.1, asphalt 0.5)
+#   rt_track_ripple: 0..2 how much its water moves (ice 0, rain 1)
+#   rt_track_shine: 0..2 lamps on that metal, or by day (rt_mode: day_full) the sky (0 = none)
+#
+# Scenery lit by the texel (a light texture traced when a level loads):
+#   rt_scene_light: 0..2 sun or moon, and the lamps of the night, with their shadows
+#                   (0 = the scenery's corners alone are lit, as before)
+#   sun_dir:        at night it is where the moon stands
 #
 # Dynamic saturation (Purkinje-only, strictly capped <= 1.00x native saturation):
 #   rt_dynamic_sat: true | false (0.66x deep shade / 0.84x soft shade / 1.00x lit)
@@ -50,6 +58,10 @@ defaults:
   rt_ship_shine: 1.00
   rt_ship_round: 0.60
   rt_ship_exhaust: 1.00
+  rt_scene_light: 1.00
+  rt_track_wet: 1.00
+  rt_track_rough: 0.50
+  rt_track_ripple: 0.35
   shadows: 65
   highlights: 100
   exposure: 1.70
@@ -102,6 +114,9 @@ tracks:
     shadow_depth: 0.82
     shadow_floor: 0.07
     shadow_ceil: 0.20
+    rt_track_metal: 1.00
+    rt_track_rough: 0.12
+    rt_track_ripple: 0.00
     rt_mode: day_full
     rt_sun_boost: 1.15
     rt_sky_fill: 0.84
@@ -123,6 +138,8 @@ tracks:
     shadow_depth: 0.82
     shadow_floor: 0.07
     shadow_ceil: 0.20
+    rt_track_metal: 1.00
+    rt_track_wet: 0.90
     rt_mode: day_full
     rt_sun_boost: 1.16
     rt_sky_fill: 0.86
@@ -143,6 +160,8 @@ tracks:
     shadow_depth: 0.84
     shadow_floor: 0.06
     shadow_ceil: 0.22
+    rt_track_metal: 1.00
+    rt_track_wet: 0.90
     rt_mode: day_full
     rt_sun_boost: 0.92
     rt_sky_fill: 1.14
@@ -157,6 +176,9 @@ tracks:
     contrast: 1.00
     gamma: 0.90
     rt_track_metal: 1.00
+    rt_track_wet: 1.25
+    rt_track_rough: 0.42
+    rt_track_ripple: 1.00
     rt_mode: night_local
     rt_sky_fill: 0.35
     rt_gi_bounce: 0.60
@@ -168,6 +190,9 @@ tracks:
     exposure: 1.74
     contrast: 1.00
     gamma: 0.90
+    rt_track_metal: 1.00
+    rt_track_shine: 1.35
+    sun_dir: [0.72, 0.42, 0.30]
     rt_mode: night_local
     rt_sky_fill: 0.38
     rt_gi_bounce: 0.62
@@ -186,6 +211,7 @@ tracks:
     shadow_depth: 0.84
     shadow_floor: 0.08
     shadow_ceil: 0.24
+    rt_track_metal: 1.00
     rt_mode: night_local
     rt_sky_fill: 0.42
     rt_gi_bounce: 0.68
@@ -204,6 +230,7 @@ tracks:
     shadow_depth: 0.84
     shadow_floor: 0.06
     shadow_ceil: 0.22
+    rt_track_metal: 1.00
     rt_mode: night_local
     rt_sky_fill: 0.42
     rt_gi_bounce: 0.65

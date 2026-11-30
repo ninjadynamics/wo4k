@@ -57,8 +57,11 @@ static BYTE *refresh_camera(void);
 #define ICON_METAL_TAG 0x574f5341u
 #define ICON_GLEAM_TAG 0x574f5342u
 #define ICON_SHINE_TAG 0x574f5343u
+#define SCENE_LIGHT_TAG 0x574f534cu
+#define TRACK_MIRROR_TAG 0x574f5457u
 /* ship_metal_texture.c: pages by the game's texture handle or slot, 0 where there is none. */
 static DWORD ship_sky_handle,ship_icon_handle,ship_studio_handle;
+static DWORD lm_handle,ref_handle; /* scene_lightmap.c, track_reflect.c */
 static void ship_sky_load(void);
 static void ship_sky_at(float x,float z,float *rgb);
 static DWORD ship_metal_handle(DWORD texture);
@@ -69,6 +72,12 @@ static BOOL ship_slot_canopy(UINT slot,float u,float v);
 static BOOL ship_page_colour(UINT slot,float u,float v,float *rgb);
 static float ship_exhaust_level(int ship);
 #define PS1_ADD_VERTEX_TAG 0x574f4131u
+/* What each vertex of the buffer being finished is, by its tag, worked out once: the
+ * kinds of effect_triangle_kind, then the bake's tones. Other buffers go by the tags. */
+enum { KIND_NONE=0, KIND_TRAIL=2, KIND_SKY=4, KIND_SPRITE=5, KIND_LIGHT=18, KIND_MIRROR=19, KIND_LAST_EFFECT=19, KIND_SHADE=20, KIND_SUN=21, KIND_MID=22, KIND_OTHER=23 };
+static BYTE vertex_kind[65536];
+static const void *vertex_kind_of;
+static UINT vertex_kind_count,vertex_kind_mask;
 #define PS1_SUB_VERTEX_TAG 0x574f5332u
 static void fix_queued_matrix(int before,const BYTE *skeleton);
 static void initialize_sprites(void);
@@ -116,6 +125,10 @@ static void update_projection(void) {
 static BOOL equal(const BYTE *a,const BYTE *b,UINT n) {while(n--)if(*a++!=*b++)return FALSE;return TRUE;}
 static __attribute__((noinline)) void copy(BYTE *a,const BYTE *b,UINT n) {
     if(a<=b || a>=b+n) {
+        if(n>=64) {
+            UINT words=n>>2;n&=3;
+            __asm__ volatile("rep movsl":"+D"(a),"+S"(b),"+c"(words)::"memory");
+        }
         while(n>=4){*(DWORD *)a=*(const DWORD *)b;a+=4;b+=4;n-=4;}
     }
     while(n--)*a++=*b++;
@@ -138,6 +151,8 @@ static void *hook(UINT rva,const BYTE *expected,UINT n,const void *replacement) 
 }
 #include "hud_text.c"
 #include "menu_patch.c"
+#include "work.c"
+#include "view_cull.c"
 #include "scene_lighting.c"
 #include "shadow_patch.c"
 #include "rt_lighting.c"
@@ -161,6 +176,8 @@ static void *hook(UINT rva,const BYTE *expected,UINT n,const void *replacement) 
 #include "dx_error.c"
 #include "ui_hd.c"
 #include "ship_metal_texture.c"
+#include "scene_lightmap.c"
+#include "track_reflect.c"
 #include "credits_patch.c"
 #include "sprite_patch.c"
 #include "hud_layout.c"
@@ -377,6 +394,7 @@ static void fix_queued_matrix(int before,const BYTE *skeleton) {
         }
     }
 }
+static BOOL view_cull_scenery; /* the scenery is being queued */
 static void __cdecl render_object(BYTE *object,int mode,BYTE *rgb) {
     update_projection();
     int before=*(int *)(game+0x53f19c);
@@ -386,6 +404,9 @@ static void __cdecl render_object(BYTE *object,int mode,BYTE *rgb) {
     if(installed && object) {
         fix_queued_matrix(before,*(BYTE **)(object+0x30));
         capture_ship_glow_matrix(object,before);
+        if(view_cull_scenery && *(int *)(game+0x53f19c)==before+1 && view_misses_entry(render_entries+before*96)) {
+            *(int *)(game+0x53f19c)=before;return;
+        }
         if(menu_model_depth)ship_menu_metal(object,before);
         else if(!is_backdrop)rt_light_ship_entry(object,before);
         else if(backdrop_count && *(int *)(game+0x53f19c)==before+1)queue_backdrop_flash();
@@ -419,6 +440,7 @@ static void __cdecl section_objects(void *unused,BYTE *camera) {
     SetFn set=(SetFn)(game+0x4d7f0);
     RotFn rot=(RotFn)(game+0x56e10);
     BYTE *next=distance_active?objects[0]:0;
+    if(distance_active){view_cull_begin(refresh_camera());view_cull_scenery=view_cull.valid;}
     for(int i=count-1;distance_active?next!=0:i>=0;--i) {
         BYTE *object=distance_active?next:objects[indices[i]],*skeleton=*(BYTE **)(object+0x30);
         if(distance_active)next=*(BYTE **)(object+0x3c);
@@ -434,6 +456,7 @@ static void __cdecl section_objects(void *unused,BYTE *camera) {
         if(x < -half_width-r || x > half_width+r || y < -120-r || y > 120+r)continue;
         render_object(object,0,0);++scenery_visible;
     }
+    view_cull_scenery=FALSE;
     ++*(int *)(game+0x899d0);
 }
 

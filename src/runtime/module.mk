@@ -34,6 +34,9 @@ $(X86_BUILD)/obj/%.o: src/runtime/%.c
 	$(call MKDIR,$(@D))
 	$(CLANG) $(X86_CFLAGS) -MMD -MP -c $< -o $@
 
+# The renderer works in every frame; the simulation keeps the code it was tested with.
+$(X86_BUILD)/obj/render_patch.o $(X86_BUILD)/tests/test_render_init.o: X86_CFLAGS += -O2
+
 # The HD texture catalog is generated from manifests/hd-textures.json.
 $(X86_BUILD)/obj/render_patch.o: $(GENERATED)/hd_catalog.h
 

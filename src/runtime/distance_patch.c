@@ -52,8 +52,11 @@ static void draw_complete_track(BYTE *camera) {
     track_sections_last=track_faces_last=track_vertices_last=track_incomplete_last=0;
     backdrop_count=0;
     /* One section per native call keeps temporary per-texture face buckets
-     * bounded, including long tracks. Every original face is submitted. */
+     * bounded, including long tracks. Every face that can show is submitted. */
+    view_track_begin(track);
+    view_cull_begin(skeleton);
     for(int i=0;i<count;++i) {
+        if(view_misses_section((UINT)i))continue;
         int before=*(int *)(game+0x53f19c);
         draw(sections+i*156,skeleton,1);
         int after=*(int *)(game+0x53f19c);

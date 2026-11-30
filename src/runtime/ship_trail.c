@@ -95,14 +95,24 @@ static void ship_trail_draw(int ship) {
     }
     if (rows < 3) return;
     float whole = gone < TRAIL_STEP * (float)(TRAIL_ROWS - 1u) ? gone : TRAIL_STEP * (float)(TRAIL_ROWS - 1u);
-    LitVertex *v = ship_metal_alloc(rows * TRAIL_COLUMNS);
-    if (!v) return;
     RtVec3 cam[TRAIL_ROWS];
     for (UINT r = 0; r < rows; ++r) {
         RtVec3 p = rv3_mul(row[r], 1.0f / 4096.0f);
         cam[r] = rv3(p.x * m[0] + p.y * m[4] + p.z * m[8] + m[12], p.x * m[1] + p.y * m[5] + p.z * m[9] + m[13], p.x * m[2] + p.y * m[6] + p.z * m[10] + m[14]);
     }
+    /* Out of view altogether? */
+    float lo[3] = {1e9f, 1e9f, 1e9f}, hi[3] = {-1e9f, -1e9f, -1e9f}, far_off = 0;
+    for (UINT r = 0; r < rows; ++r) for (UINT q = 0; q < 3; ++q) {
+        float x = rv3_at(cam[r], q);
+        if (x < lo[q]) lo[q] = x;
+        if (x > hi[q]) hi[q] = x;
+    }
+    for (UINT q = 0; q < 3; ++q) far_off += (hi[q] - lo[q]) * (hi[q] - lo[q]) * 0.25f;
+    view_cull_now();
+    if (view_misses(0.5f * (lo[0] + hi[0]), 0.5f * (lo[1] + hi[1]), 0.5f * (lo[2] + hi[2]), light_sqrt(far_off) + 0.03f)) return;
     static const float across[TRAIL_COLUMNS] = {-1.0f, -0.40f, 0, 0.40f, 1.0f}, soft[TRAIL_COLUMNS] = {0, 0.42f, 1.0f, 0.42f, 0};
+    LitVertex *v = ship_metal_alloc(rows * TRAIL_COLUMNS);
+    if (!v) return;
     BOOL any = FALSE;
     for (UINT r = 0; r < rows; ++r) {
         float s = (float)r * TRAIL_STEP, share = whole > 1.0f ? s / whole : 1.0f, k = 1.0f - share;

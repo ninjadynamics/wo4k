@@ -209,7 +209,12 @@ static __attribute__((noinline)) void test_scene_lighting(BYTE *image,const WCHA
             /* Shipped config enables baked RT and Purkinje dynamic saturation (capped <=1.0x). */
             for(UINT s=1;s<SCENE_TRACK_SLOTS;++s) {
                 if(scene_profiles[s].rt_mode==SCENE_RT_OFF || !scene_profiles[s].rt_dynamic_sat)ExitProcess(160);
+                if(s<=8 && scene_profiles[s].rt_track_metal!=1.0f)ExitProcess(391); /* every track's road */
             }
+            /* By slot: Talon's Reach, Sagarmatha (ice), Valparaiso, Phenitia Park, Gare d'Europa (rain), Odessa Keys, Vostok Island, Spilskinanke. */
+            static const float wet[9]={1,1,1,0.9f,0.9f,1.25f,1,1,1};
+            for(UINT s=1;s<=8;++s)if(rt_fabs(scene_profiles[s].rt_track_wet-wet[s])>0.001f || scene_profiles[s].rt_scene_light!=1.0f)ExitProcess(445);
+            if(scene_profiles[2].rt_track_ripple!=0 || scene_profiles[2].rt_track_rough>=scene_profiles[1].rt_track_rough*0.5f || scene_profiles[5].rt_track_ripple<=scene_profiles[6].rt_track_ripple)ExitProcess(446);
         }
     }
     /* Verify stray-caster exclusion rules (drones, airships, translucent/water excluded; cliffs/arches kept). */
@@ -574,9 +579,9 @@ static __attribute__((noinline)) void test_scene_lighting(BYTE *image,const WCHA
             /* between the places, past their edges too */
             for(UINT i=0;i<FIELD_CELLS;++i)for(UINT q=0;q<4;++q)fs.cell[i][q]=(float)i;
             float at[4];
-            ship_field_at(&fs,rv3(-1,0,-1),at);if(rt_fabs(at[0])>0.001f)ExitProcess(335);
-            ship_field_at(&fs,rv3(1,0,1),at);if(rt_fabs(at[3]-11)>0.001f)ExitProcess(336);
-            ship_field_at(&fs,rv3(0,0,0),at);if(rt_fabs(at[1]-5.5f)>0.01f)ExitProcess(337);
+            _mm_storeu_ps(at,ship_field_at(&fs,rv3(-1,0,-1)));if(rt_fabs(at[0])>0.001f)ExitProcess(335);
+            _mm_storeu_ps(at,ship_field_at(&fs,rv3(1,0,1)));if(rt_fabs(at[3]-11)>0.001f)ExitProcess(336);
+            _mm_storeu_ps(at,ship_field_at(&fs,rv3(0,0,0)));if(rt_fabs(at[1]-5.5f)>0.01f)ExitProcess(337);
             /* on the hull itself, as drawn */
             UINT hull[2][3]={{0,0,0},{0,0,0}};
             mp->rt_ship_metal=1;ship_metal_pages[0].handle=88;
@@ -641,14 +646,14 @@ static __attribute__((noinline)) void test_scene_lighting(BYTE *image,const WCHA
             ShipProbe *pr=ship_probe+14;float was[3],now[3],most=0;
             ship_rays_init();
             for(UINT i=0;i<SHIP_RAYS;++i)for(UINT q=0;q<3;++q)pr->light[i][q]=0.1f;
-            ship_probe_fit(pr,0,0,0,1);ship_probe_light(pr,rv3(0,1,0),was);
+            ship_probe_fit(pr,0,0,0,1);rgb_store(was,ship_probe_light(pr,rv3(0,1,0)));
             if(was[0]<0.08f || was[0]>0.12f)ExitProcess(252);
             for(UINT i=0;i<SHIP_RAYS;++i)for(UINT q=0;q<3;++q)pr->light[i][q]=2.0f;
-            ship_probe_fit(pr,0,0,0,0.045f);ship_probe_light(pr,rv3(0,1,0),now);
+            ship_probe_fit(pr,0,0,0,0.045f);rgb_store(now,ship_probe_light(pr,rv3(0,1,0)));
             if(now[0]-was[0]>0.10f || now[0]<=was[0])ExitProcess(253);
             for(UINT i=0;i<SHIP_RAYS;++i)for(UINT q=0;q<3;++q)pr->light[i][q]=ship_ray[i].x>0.3f?1.5f:0.02f;
             ship_probe_fit(pr,0,0,0,1);
-            for(UINT i=0;i<=720;++i){float sn,cs;rt_sincos(i*0.00872665f,&sn,&cs);ship_probe_light(pr,rv3(cs,0.2f*sn,sn),now);
+            for(UINT i=0;i<=720;++i){float sn,cs;rt_sincos(i*0.00872665f,&sn,&cs);rgb_store(now,ship_probe_light(pr,rv3(cs,0.2f*sn,sn)));
                 if(i && rt_fabs(now[0]-was[0])>most)most=rt_fabs(now[0]-was[0]);was[0]=now[0];}
             if(most>0.02f)ExitProcess(254);
             pr->valid=FALSE;
@@ -710,7 +715,7 @@ static __attribute__((noinline)) void test_scene_lighting(BYTE *image,const WCHA
                     *(LitVertex **)(tent+0x48)=tsrc;*(UINT *)(tent+0x4c)=4;*(ShadowList **)(tent+0x50)=tls;*(int *)(image+0x53f19c)=1;
                     rt_subdivide_track_entry(tent,1,1);
                     if(!k){if(track_metal_built || *(LitVertex **)(tent+0x48)!=tsrc || *(UINT *)(tent+0x4c)!=4 || *(int *)(image+0x53f19c)!=1)ExitProcess(266);continue;}
-                    if(!round){if(!track_metal_built || !track_probe[0].ready)ExitProcess(267);track_metal_ready=TRUE;track_metal_share=1;++ui_present_serial;rt_begin_track_frame();}
+                    if(!round){if(!track_metal_built)ExitProcess(267);for(UINT w=0;w<3 && !track_metal_ready;++w)track_metal_probes();if(!track_probe[0].ready || track_metal_share!=1)ExitProcess(267);track_metal_ready=TRUE;track_metal_share=1;++ui_present_serial;rt_begin_track_frame();}
                 }
                 if(!k)continue;
                 const LitVertex *tv=*(LitVertex **)(tent+0x48);const ShadowList *tl=*(ShadowList **)(tent+0x50);UINT tn=*(UINT *)(tent+0x4c);
@@ -743,7 +748,8 @@ static __attribute__((noinline)) void test_scene_lighting(BYTE *image,const WCHA
             {
                 static DWORD seen_colour[81];UINT lit=0;
                 rt_track_level[1]=0;for(UINT i=0;i<RT_GRID_VERTS;++i)rt_track_tags[RT_GRID_VERTS+i]=0;
-                mp->rt_track_metal=1;
+                float keep_sky=mp->rt_track_shine;
+                mp->rt_track_metal=1;mp->rt_track_shine=0; /* the metal alone: with the sky on it, it is about as light as the bake */
                 for(UINT round=0;round<2;++round){
                     static LitVertex moved_src[4];
                     for(UINT i=0;i<4;++i){moved_src[i]=tsrc[i];if(round){moved_src[i].x-=4500.0f/4096;moved_src[i].y+=1600.0f/4096;moved_src[i].z-=500.0f/4096;}}
@@ -760,6 +766,7 @@ static __attribute__((noinline)) void test_scene_lighting(BYTE *image,const WCHA
                     }
                     if(!round && lit<40)ExitProcess(291); /* the metal shows */
                 }
+                mp->rt_track_shine=keep_sky;
             }
             /* The added layer: its own texture, additive, the sheen on for it alone. */
             {
@@ -776,6 +783,43 @@ static __attribute__((noinline)) void test_scene_lighting(BYTE *image,const WCHA
                 }
                 if(seen!=1 || tex!=5 || st[27] || st[29] || st[18]!=2 || st[14]!=1)ExitProcess(278);
                 clear_effect_tags((BYTE *)mv,3,FALSE);if(mv[0].reserved)ExitProcess(279);
+            }
+            /* By day a wet road has the sky on it: brighter where the bake lets light through,
+             * in its own colour, and not where it lets none. */
+            {
+                UINT keep_mode=mp->rt_mode;float keep_shine=mp->rt_track_shine,got[3][2][3];
+                static const float paints[3][3]={{0.004f,0.004f,0.004f},{0.40f,0.25f,0.15f},{0.30f,0.30f,0.30f}};
+                static TrackLight none;
+                track_profile=mp;mp->rt_mode=SCENE_RT_DAY_FULL;mp->rt_track_metal=1;track_metal_share=1;
+                for(UINT i=0;i<3;++i)for(UINT on=0;on<2;++on){
+                    TrackPoint pt={0};
+                    pt.p=rv3_add(track_eye,rv3(0,-300,900));pt.n=rv3(0,1,0);
+                    for(UINT q=0;q<3;++q)pt.c[q]=paints[i][q];
+                    mp->rt_track_shine=(float)on;
+                    track_shade(&pt,&none,&none,0,1,0,1,1);
+                    for(UINT q=0;q<3;++q)got[i][on][q]=pt.base[q];
+                }
+                for(UINT q=0;q<3;++q){
+                    if(got[0][1][q]-got[0][0][q]>0.02f)ExitProcess(392);
+                    if(got[1][1][q]<got[1][0][q]*1.08f || got[2][1][q]<got[2][0][q]*1.08f)ExitProcess(393);
+                }
+                if(rt_fabs(got[2][1][0]-got[2][1][2])>0.01f || got[1][1][0]<got[1][1][1]*1.2f || got[1][1][1]<got[1][1][2]*1.2f)ExitProcess(394);
+                mp->rt_mode=keep_mode;mp->rt_track_shine=keep_shine;
+            }
+            /* Its tiles: red and white of one brightness keep their edge, and each its colour. */
+            {
+                BYTE *tile=VirtualAlloc(0,256*256*4,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
+                if(!tile)ExitProcess(395);
+                ship_tables();
+                for(UINT y=0;y<256;++y)for(UINT x=0;x<256;++x){BYTE *c=tile+(y*256+x)*4;c[2]=200;c[1]=c[0]=x<64?30:200;c[3]=255;}
+                track_metal_tile(tile,256,0,0,128,128);
+                for(UINT y=0;y<128;++y)for(UINT x=0;x<128;++x){
+                    const BYTE *c=tile+(y*256+x)*4;
+                    if(x<64 && c[2]<c[1]*3)ExitProcess(396);
+                    if(x>=64 && (c[2]>c[1]+c[1]/8 || c[2]+c[2]/8<c[1]))ExitProcess(397);
+                }
+                for(UINT y=0;y<256;++y)for(UINT x=128;x<256;++x){const BYTE *c=tile+(y*256+x)*4;if(c[2]!=200 || c[1]!=200)ExitProcess(398);}
+                VirtualFree(tile,0,MEM_RELEASE);
             }
             /* The race's sheets are numbered as the profiles are, and only they are the road's. */
             if(track_page_slot("nrace01.tga")!=1 || track_page_slot("Pics\\NRACE08.TGA")!=8 || track_page_slot("nrace09.tga") || track_page_slot("menuhf.tga") || track_page_slot("nra"))ExitProcess(280);
@@ -1204,8 +1248,9 @@ static __attribute__((noinline)) void test_scene_lighting(BYTE *image,const WCHA
     refresh_active=saved_ref_act;
 
     /* Verify softened Purkinje saturation floor (~0.82x = 210/256 instead of steep 0.66x) */
-    ui_hd_scale_saturation((const BYTE[]) {20, 20, 120, 255}, ret_buf, 1, 0.82f);
-    if(ret_buf[2]<104 || ret_buf[2]>112)ExitProcess(188);
+    test_same_pictures();
+    test_scene_light(image);
+    test_track_reflect(image);
 
     rt_scn_obj_count=0;
 

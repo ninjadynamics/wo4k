@@ -43,9 +43,11 @@ static const ShipPaint *ship_paint_at(UINT page, float u, float v) {
 /* --- Linear light --- */
 static float ship_linear[256];
 static BYTE ship_encoded[4097];
+static float ship_lifted[256], track_lifted[256]; /* how far paint is lifted to metal, by its brightest channel */
 static void ship_tables(void) {
     if (ship_linear[255] > 0) return;
     for (UINT i = 0; i < 256; ++i) ship_linear[i] = light_pow((float)i / 255.0f, 2.2f);
+    for (UINT i = 0; i < 256; ++i) { ship_lifted[i] = light_pow(ship_linear[i], 0.92f) * 1.18f; track_lifted[i] = light_pow(ship_linear[i], 0.98f) * 1.08f; }
     for (UINT i = 0; i <= 4096; ++i) ship_encoded[i] = (BYTE)(light_pow((float)i / 4096.0f, 1.0f / 2.2f) * 255.0f + 0.5f);
 }
 static BYTE ship_encode(float x) { return ship_encoded[(UINT)(light_clamp(x, 0, 1) * 4096.0f + 0.5f)]; }
@@ -158,6 +160,81 @@ static void ship_glass_build(UINT slot, const BYTE *glass, UINT width) {
     if (!ship_upload(mask, 256, 1, ship_glass_pages + slot)) wo_render_event("ship_glass_error", slot);
     VirtualFree(mask, 0, MEM_RELEASE);
 }
+/* A page being made: what its rows need. */
+typedef struct ShipBuild { const BYTE *pixels; BYTE *metal, *glass; UINT page, width; } ShipBuild;
+static BYTE ship_paint_cell[32][32]; /* of 8 x 8 native texels: paint + 1 */
+static float ship_panels[SHIP_PAINTS]; /* a plain panel's average lift; 0: not one */
+static void ship_pane_row(UINT y_at, void *arg) {
+    const ShipBuild *b = (const ShipBuild *)arg;
+    int k = (int)(b->width / 256), y = (int)y_at;
+    for (UINT i = 0; i < SHIP_PAINTS; ++i) {
+        const ShipPaint *p = ship_paint + i;
+        if (p->page != b->page || !ship_paint_canopy(p->id)) continue;
+        int x0 = p->x * k, y0 = p->y * k, x1 = x0 + p->w * k, y1 = y0 + p->h * k;
+        if (y < y0 || y >= y1) continue;
+        for (int x = x0; x < x1; ++x) {
+            float sum = 0, n = 0;
+            for (int dy = -k; dy <= k; ++dy) for (int dx = -k; dx <= k; ++dx) {
+                int sx = x + dx, sy = y + dy;
+                if (sx < x0 || sy < y0 || sx >= x1 || sy >= y1) continue;
+                sum += ship_canopy_glass(p->id, b->pixels + (sy * (int)b->width + sx) * 4);
+                n += 1;
+            }
+            b->glass[y * (int)b->width + x] = (BYTE)(light_smoothstep(0.35f, 0.62f, sum / n) * 255.0f + 0.5f);
+        }
+    }
+}
+static void ship_metal_row(UINT row, void *arg) {
+    const ShipBuild *b = (const ShipBuild *)arg;
+    int k = (int)(b->width / 256);
+    for (UINT column = 0; column < 32; ++column) {
+        static const ShipPaint unknown = {0, 0, 0, 0, 0, 0};
+        const ShipPaint *p = ship_paint_cell[row][column] ? ship_paint + ship_paint_cell[row][column] - 1 : &unknown;
+        BOOL canopy = p != &unknown && ship_paint_canopy(p->id);
+        float panel = p != &unknown ? ship_panels[p - ship_paint] : 0;
+        int x0 = p->x * k, y0 = p->y * k, x1 = x0 + p->w * k, y1 = y0 + p->h * k;
+        for (int y = (int)row * 8 * k; y < (int)(row + 1) * 8 * k; ++y) for (int x = (int)column * 8 * k; x < (int)(column + 1) * 8 * k; ++x) {
+            const BYTE *src = b->pixels + (y * (int)b->width + x) * 4;
+            float c[3], hi = 0;
+            BYTE top = 0;
+            for (UINT q = 0; q < 3; ++q) {
+                c[q] = ship_linear[src[2 - q]];
+                if (c[q] > hi) { hi = c[q]; top = src[2 - q]; }
+            }
+            /* There is no map of what is bare and what is not: the paint says it. What
+             * is painted bright reflects, what is painted dark hardly does. */
+            float lift = ship_lifted[top];
+            /* Plain panels: their scribbled shading reads as bark, so most of it goes. */
+            if (panel > 0) lift = panel + (lift - panel) * 0.30f;
+            float steel = lift * 0.9f;
+            if (lift > 0.96f) lift = 0.96f;
+            if (steel > 0.36f) steel = 0.36f;
+            float g = ship_grit(x, y);
+            float pane = canopy ? (float)b->glass[y * (int)b->width + x] / 255.0f : 0, ring = 0;
+            if (canopy && pane < 1) for (int dy = -2; dy <= 2; ++dy) for (int dx = -2; dx <= 2; ++dx) {
+                int sx = x + dx * k / 2, sy = y + dy * k / 2;
+                if (sx < x0 || sy < y0 || sx >= x1 || sy >= y1) continue;
+                float near_pane = (float)b->glass[sy * (int)b->width + sx] / 255.0f;
+                if (near_pane > ring) ring = near_pane;
+            }
+            BYTE *m = b->metal + (y * (int)b->width + x) * 4;
+            for (UINT q = 0; q < 3; ++q) {
+                /* The metal itself carries the paint's colour. */
+                /* All of it: grey let in here, in linear light, is most of a colour gone. */
+                float a = hi > 0 ? lift * (c[q] / hi) : 0;
+                a += (steel * (q == 2 ? 1.06f : 1.0f) - a) * 0.012f;
+                if (ring > 0) a += (0.11f * (q == 2 ? 1.06f : 1.0f) - a) * ring * 0.85f; /* the canopy's steel frame */
+                float soft = a * g;
+                /* The panes stay the painted glass, a little deeper so the sky on them shows. */
+                float tint = q == 0 ? 0.34f : (q == 1 ? 0.42f : 0.54f);
+                if (canopy && p->id == 52) tint *= 2.6f; /* Piranha's pane is painted dark */
+                soft += (c[q] * tint + (p->id == 52 ? 0.05f : 0.0f) - soft) * pane;
+                m[2 - q] = ship_encode(soft);
+            }
+            m[3] = 255; /* a hull has no holes: the sheet's black is paint here */
+        }
+    }
+}
 static void ship_metal_build(UINT slot, UINT page, const BYTE *pixels, UINT width) {
     if (slot >= SHIP_SLOTS || !pixels || width < 256 || width > 2048) return;
     ship_tables();
@@ -165,93 +242,33 @@ static void ship_metal_build(UINT slot, UINT page, const BYTE *pixels, UINT widt
     BYTE *metal = VirtualAlloc(0, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     BYTE *glass = VirtualAlloc(0, width * width, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     int k = (int)(width / 256);
+    ShipBuild build = {pixels, metal, glass, page, width};
     if (metal && glass) {
         /* Panes, softened over the steps of the small painting. */
-        for (UINT i = 0; i < SHIP_PAINTS; ++i) {
-            const ShipPaint *p = ship_paint + i;
-            if (p->page != page || !ship_paint_canopy(p->id)) continue;
-            int x0 = p->x * k, y0 = p->y * k, x1 = x0 + p->w * k, y1 = y0 + p->h * k;
-            for (int y = y0; y < y1; ++y) for (int x = x0; x < x1; ++x) {
-                float sum = 0, n = 0;
-                for (int dy = -k; dy <= k; ++dy) for (int dx = -k; dx <= k; ++dx) {
-                    int sx = x + dx, sy = y + dy;
-                    if (sx < x0 || sy < y0 || sx >= x1 || sy >= y1) continue;
-                    sum += ship_canopy_glass(p->id, pixels + (sy * (int)width + sx) * 4);
-                    n += 1;
-                }
-                glass[y * (int)width + x] = (BYTE)(light_smoothstep(0.35f, 0.62f, sum / n) * 255.0f + 0.5f);
-            }
-        }
+        work_run(ship_pane_row, &build, 256u * (UINT)k, 8);
         /* Every texel, whether or not the table knows its picture: the table only
          * says where the canopies are. */
-        static BYTE cell[32][32]; /* of 8 x 8 native texels: paint + 1 */
-        for (UINT y = 0; y < 32; ++y) for (UINT x = 0; x < 32; ++x) cell[y][x] = 0;
+        for (UINT y = 0; y < 32; ++y) for (UINT x = 0; x < 32; ++x) ship_paint_cell[y][x] = 0;
         for (UINT i = 0; i < SHIP_PAINTS; ++i) {
             const ShipPaint *p = ship_paint + i;
             if (p->page != page) continue;
             for (UINT y = p->y / 8u; y < (p->y + p->h) / 8u && y < 32; ++y)
-                for (UINT x = p->x / 8u; x < (p->x + p->w) / 8u && x < 32; ++x) cell[y][x] = (BYTE)(i + 1);
+                for (UINT x = p->x / 8u; x < (p->x + p->w) / 8u && x < 32; ++x) ship_paint_cell[y][x] = (BYTE)(i + 1);
         }
-        static float panels[SHIP_PAINTS]; /* a plain panel's average lift; 0: not one */
         for (UINT i = 0; i < SHIP_PAINTS; ++i) {
             const ShipPaint *p = ship_paint + i;
-            panels[i] = 0;
+            ship_panels[i] = 0;
             if (p->page != page || !ship_paint_panel(p->id)) continue;
             float sum = 0;
             for (int y = p->y * k; y < (p->y + p->h) * k; ++y) for (int x = p->x * k; x < (p->x + p->w) * k; ++x) {
                 const BYTE *c = pixels + (y * (int)width + x) * 4;
                 BYTE top = c[0] > c[1] ? c[0] : c[1];
                 if (c[2] > top) top = c[2];
-                sum += light_pow(ship_linear[top], 0.92f) * 1.18f;
+                sum += ship_lifted[top];
             }
-            panels[i] = sum / (float)(p->w * k * p->h * k);
+            ship_panels[i] = sum / (float)(p->w * k * p->h * k);
         }
-        for (UINT row = 0; row < 32; ++row) for (UINT column = 0; column < 32; ++column) {
-            static const ShipPaint unknown = {0, 0, 0, 0, 0, 0};
-            const ShipPaint *p = cell[row][column] ? ship_paint + cell[row][column] - 1 : &unknown;
-            BOOL canopy = p != &unknown && ship_paint_canopy(p->id);
-            float panel = p != &unknown ? panels[p - ship_paint] : 0;
-            int x0 = p->x * k, y0 = p->y * k, x1 = x0 + p->w * k, y1 = y0 + p->h * k;
-            for (int y = (int)row * 8 * k; y < (int)(row + 1) * 8 * k; ++y) for (int x = (int)column * 8 * k; x < (int)(column + 1) * 8 * k; ++x) {
-                const BYTE *src = pixels + (y * (int)width + x) * 4;
-                float c[3], hi = 0;
-                for (UINT q = 0; q < 3; ++q) {
-                    c[q] = ship_linear[src[2 - q]];
-                    if (c[q] > hi) hi = c[q];
-                }
-                /* There is no map of what is bare and what is not: the paint says it. What
-                 * is painted bright reflects, what is painted dark hardly does. */
-                float lift = light_pow(hi, 0.92f) * 1.18f;
-                /* Plain panels: their scribbled shading reads as bark, so most of it goes. */
-                if (panel > 0) lift = panel + (lift - panel) * 0.30f;
-                float steel = lift * 0.9f;
-                if (lift > 0.96f) lift = 0.96f;
-                if (steel > 0.36f) steel = 0.36f;
-                float g = ship_grit(x, y);
-                float pane = canopy ? (float)glass[y * (int)width + x] / 255.0f : 0, ring = 0;
-                if (canopy && pane < 1) for (int dy = -2; dy <= 2; ++dy) for (int dx = -2; dx <= 2; ++dx) {
-                    int sx = x + dx * k / 2, sy = y + dy * k / 2;
-                    if (sx < x0 || sy < y0 || sx >= x1 || sy >= y1) continue;
-                    float near_pane = (float)glass[sy * (int)width + sx] / 255.0f;
-                    if (near_pane > ring) ring = near_pane;
-                }
-                BYTE *m = metal + (y * (int)width + x) * 4;
-                for (UINT q = 0; q < 3; ++q) {
-                    /* The metal itself carries the paint's colour. */
-                    /* All of it: grey let in here, in linear light, is most of a colour gone. */
-                    float a = hi > 0 ? lift * (c[q] / hi) : 0;
-                    a += (steel * (q == 2 ? 1.06f : 1.0f) - a) * 0.012f;
-                    if (ring > 0) a += (0.11f * (q == 2 ? 1.06f : 1.0f) - a) * ring * 0.85f; /* the canopy's steel frame */
-                    float soft = a * g;
-                    /* The panes stay the painted glass, a little deeper so the sky on them shows. */
-                    float tint = q == 0 ? 0.34f : (q == 1 ? 0.42f : 0.54f);
-                    if (canopy && p->id == 52) tint *= 2.6f; /* Piranha's pane is painted dark */
-                    soft += (c[q] * tint + (p->id == 52 ? 0.05f : 0.0f) - soft) * pane;
-                    m[2 - q] = ship_encode(soft);
-                }
-                m[3] = 255; /* a hull has no holes: the sheet's black is paint here */
-            }
-        }
+        work_run(ship_metal_row, &build, 32, 1);
         BOOL ok = ship_upload(metal, width, width >= 1024 ? 5 : 3, ship_metal_pages + slot);
         ship_glass_build(slot, glass, width);
         wo_render_event("ship_metal_page", ok ? slot : 1000 + slot);
@@ -280,10 +297,64 @@ static BOOL track_region_road(const WCHAR *png) {
     }
     return FALSE;
 }
+enum { LOW = 64 };
+static float track_tile_calm[LOW][LOW], track_tile_hue[LOW][LOW][3];
+typedef struct TrackTile { BYTE *pixels; UINT width, x0, y0, w, h; } TrackTile;
+/* How far two paints are of different colour, however bright: 0 for shades of one, 1 for
+ * red and white. Next to black a hue means nothing. */
+static float track_hue_apart(const float *a, float atop, const float *b, float btop) {
+    float most = 0, dim = atop < btop ? atop : btop;
+    if (dim <= 0.01f) return 0;
+    for (UINT q = 0; q < 3; ++q) {
+        float d = rt_fabs(a[q] / atop - b[q] / btop);
+        if (d > most) most = d;
+    }
+    return light_smoothstep(0.25f, 0.55f, most) * light_smoothstep(0.01f, 0.05f, dim);
+}
+static void track_tile_row(UINT y, void *arg) {
+    const TrackTile *t = (const TrackTile *)arg;
+    BYTE *pixels = t->pixels;
+    UINT width = t->width, x0 = t->x0, y0 = t->y0, w = t->w, h = t->h, k = width / 256u;
+    float (*calm)[LOW] = track_tile_calm, (*hue)[LOW][3] = track_tile_hue;
+    for (UINT x = 0; x < w; ++x) {
+        BYTE *m = pixels + ((y0 + y) * width + x0 + x) * 4;
+        float c[3], hi = 0;
+        BYTE top = 0;
+        for (UINT q = 0; q < 3; ++q) { c[q] = ship_linear[m[2 - q]]; if (c[q] > hi) { hi = c[q]; top = m[2 - q]; } }
+        float fx = (float)x * LOW / (float)w - 0.5f, fy = (float)y * LOW / (float)h - 0.5f;
+        if (fx < 0) fx = 0;
+        if (fy < 0) fy = 0;
+        UINT ix = (UINT)fx, iy = (UINT)fy, jx = ix + 1 < LOW ? ix + 1 : ix, jy = iy + 1 < LOW ? iy + 1 : iy;
+        if (ix >= LOW) ix = jx = LOW - 1;
+        if (iy >= LOW) iy = jy = LOW - 1;
+        fx -= (float)ix; fy -= (float)iy;
+        float base = (calm[iy][ix] * (1 - fx) + calm[iy][jx] * fx) * (1 - fy) + (calm[jy][ix] * (1 - fx) + calm[jy][jx] * fx) * fy;
+        float lift = track_lifted[top], d = lift - base, lo = c[0] < c[1] ? c[0] : c[1];
+        if (c[2] < lo) lo = c[2];
+        lift = base + d * (0.55f + 0.45f * light_smoothstep(0.05f, 0.16f, rt_fabs(d)));
+        if (lift < 0.02f) lift = 0.02f;
+        if (lift > 0.92f) lift = 0.92f;
+        float steel = 0.05f + lift * 0.9f;
+        if (steel > 0.36f) steel = 0.36f;
+        float grey = 0.04f - 0.04f * light_smoothstep(0.15f, 0.55f, hi > 0 ? 1.0f - lo / hi : 0); /* bare steel where there is no colour */
+        /* Coarse grain, like asphalt or cast metal. Nothing finer: these pages have no
+         * mipmaps, and fine grit would crawl in the distance. */
+        int gx = (int)((x0 + x) * 4u / (k ? k : 1u)), gy = (int)((y0 + y) * 4u / (k ? k : 1u));
+        float g = 1.0f + (ship_smooth_noise(gx, gy, 7) - 0.5f) * 0.34f + (ship_smooth_noise(gx + 291, gy + 53, 19) - 0.5f) * 0.26f + (ship_smooth_noise(gx + 77, gy + 811, 61) - 0.5f) * 0.18f;
+        float calm_hue[3], calm_share = 0.75f;
+        for (UINT q = 0; q < 3; ++q)
+            calm_hue[q] = (hue[iy][ix][q] * (1 - fx) + hue[iy][jx][q] * fx) * (1 - fy) + (hue[jy][ix][q] * (1 - fx) + hue[jy][jx][q] * fx) * fy;
+        calm_share *= 1.0f - track_hue_apart(c, hi, calm_hue, 1.0f); /* the edge of another paint stays sharp */
+        for (UINT q = 0; q < 3; ++q) {
+            float a = hi > 0 ? lift * (c[q] / hi + (calm_hue[q] - c[q] / hi) * calm_share) : 0;
+            a += (steel * (q == 2 ? 1.06f : 1.0f) - a) * grey;
+            m[2 - q] = ship_encode(a * g);
+        }
+    }
+}
 static void track_metal_tile(BYTE *pixels, UINT width, UINT x0, UINT y0, UINT w, UINT h) {
-    enum { LOW = 64 };
-    static float low[LOW][LOW], calm[LOW][LOW], tint[LOW][LOW][3], hue[LOW][LOW][3];
-    UINT k = width / 256u;
+    static float low[LOW][LOW], tint[LOW][LOW][3], tops[LOW][LOW];
+    float (*calm)[LOW] = track_tile_calm, (*hue)[LOW][3] = track_tile_hue;
     /* The tile's broad tones, without its streaks, kept apart where the paint changes. */
     for (UINT y = 0; y < LOW; ++y) for (UINT x = 0; x < LOW; ++x) {
         float sum = 0;
@@ -296,6 +367,8 @@ static void track_metal_tile(BYTE *pixels, UINT width, UINT x0, UINT y0, UINT w,
             sum += ship_linear[top];
         }
         low[y][x] = light_pow(sum / 16.0f, 0.98f) * 1.08f;
+        tops[y][x] = tint[y][x][0] > tint[y][x][1] ? tint[y][x][0] : tint[y][x][1];
+        if (tint[y][x][2] > tops[y][x]) tops[y][x] = tint[y][x][2];
     }
     for (int y = 0; y < LOW; ++y) for (int x = 0; x < LOW; ++x) {
         float sum = 0, n = 0, mix[3] = {0, 0, 0};
@@ -303,6 +376,7 @@ static void track_metal_tile(BYTE *pixels, UINT width, UINT x0, UINT y0, UINT w,
             int sx = x + dx, sy = y + dy;
             if (sx < 0 || sy < 0 || sx >= LOW || sy >= LOW) continue;
             float d = rt_fabs(low[sy][sx] - low[y][x]), q = 1.0f - light_smoothstep(0.06f, 0.16f, d);
+            if (q > 0) q *= 1.0f - track_hue_apart(tint[sy][sx], tops[sy][sx], tint[y][x], tops[y][x]);
             sum += low[sy][sx] * q; n += q;
             for (UINT k = 0; k < 3; ++k) mix[k] += tint[sy][sx][k] * q;
         }
@@ -311,37 +385,8 @@ static void track_metal_tile(BYTE *pixels, UINT width, UINT x0, UINT y0, UINT w,
         if (mix[2] > top) top = mix[2];
         for (UINT k = 0; k < 3; ++k) hue[y][x][k] = top > 0 ? mix[k] / top : 1.0f;
     }
-    for (UINT y = 0; y < h; ++y) for (UINT x = 0; x < w; ++x) {
-        BYTE *m = pixels + ((y0 + y) * width + x0 + x) * 4;
-        float c[3], hi = 0;
-        for (UINT q = 0; q < 3; ++q) { c[q] = ship_linear[m[2 - q]]; if (c[q] > hi) hi = c[q]; }
-        float fx = (float)x * LOW / (float)w - 0.5f, fy = (float)y * LOW / (float)h - 0.5f;
-        if (fx < 0) fx = 0;
-        if (fy < 0) fy = 0;
-        UINT ix = (UINT)fx, iy = (UINT)fy, jx = ix + 1 < LOW ? ix + 1 : ix, jy = iy + 1 < LOW ? iy + 1 : iy;
-        if (ix >= LOW) ix = jx = LOW - 1;
-        if (iy >= LOW) iy = jy = LOW - 1;
-        fx -= (float)ix; fy -= (float)iy;
-        float base = (calm[iy][ix] * (1 - fx) + calm[iy][jx] * fx) * (1 - fy) + (calm[jy][ix] * (1 - fx) + calm[jy][jx] * fx) * fy;
-        float lift = light_pow(hi, 0.98f) * 1.08f, d = lift - base, lo = c[0] < c[1] ? c[0] : c[1];
-        if (c[2] < lo) lo = c[2];
-        lift = base + d * (0.55f + 0.45f * light_smoothstep(0.05f, 0.16f, rt_fabs(d)));
-        if (lift < 0.02f) lift = 0.02f;
-        if (lift > 0.92f) lift = 0.92f;
-        float steel = 0.05f + lift * 0.9f;
-        if (steel > 0.36f) steel = 0.36f;
-        float grey = 0.04f - 0.04f * light_smoothstep(0.15f, 0.55f, hi > 0 ? 1.0f - lo / hi : 0); /* bare steel where there is no colour */
-        /* Coarse grain, like asphalt or cast metal. Nothing finer: these pages have no
-         * mipmaps, and fine grit would crawl in the distance. */
-        int gx = (int)((x0 + x) * 4u / (k ? k : 1u)), gy = (int)((y0 + y) * 4u / (k ? k : 1u));
-        float g = 1.0f + (ship_smooth_noise(gx, gy, 7) - 0.5f) * 0.34f + (ship_smooth_noise(gx + 291, gy + 53, 19) - 0.5f) * 0.26f + (ship_smooth_noise(gx + 77, gy + 811, 61) - 0.5f) * 0.18f;
-        for (UINT q = 0; q < 3; ++q) {
-            float calm_hue = (hue[iy][ix][q] * (1 - fx) + hue[iy][jx][q] * fx) * (1 - fy) + (hue[jy][ix][q] * (1 - fx) + hue[jy][jx][q] * fx) * fy;
-            float a = hi > 0 ? lift * (c[q] / hi + (calm_hue - c[q] / hi) * 0.75f) : 0;
-            a += (steel * (q == 2 ? 1.06f : 1.0f) - a) * grey;
-            m[2 - q] = ship_encode(a * g);
-        }
-    }
+    TrackTile tile = {pixels, width, x0, y0, w, h};
+    work_run(track_tile_row, &tile, h, 16);
 }
 static void track_metal_page(const char *filename, UINT page, BYTE *pixels, UINT width) {
     UINT slot = track_page_slot(filename);
@@ -371,6 +416,7 @@ static BOOL ship_slot_canopy(UINT slot, float u, float v) {
  * sheets, read the first time a surface near a ship asks. */
 static float ship_page_small[SHIP_SLOTS * 1024][3]; /* linear RGB */
 static BYTE ship_page_small_state[SHIP_SLOTS]; /* 0 unread, 1 there, 2 none */
+static BYTE ship_page_clear[SHIP_SLOTS * 8192]; /* a bit to a texel: nothing is drawn there */
 static BOOL ship_page_colour(UINT slot, float u, float v, float *rgb) {
     if (slot >= SHIP_SLOTS || !ship_page_source[slot].known) return FALSE;
     float (*small)[3] = ship_page_small + slot * 1024;
@@ -380,6 +426,11 @@ static BOOL ship_page_colour(UINT slot, float u, float v, float *rgb) {
         const ShipPageSource *s = ship_page_source + slot;
         BYTE *page = hd_native_page(s->name, s->page, s->pages, 256);
         if (page) {
+            BYTE *clear = ship_page_clear + slot * 8192;
+            for (UINT i = 0; i < 8192; ++i) {
+                clear[i] = 0;
+                for (UINT k = 0; k < 8; ++k) if (!page[(i * 8 + k) * 4 + 3]) clear[i] |= (BYTE)(1u << k);
+            }
             for (UINT y = 0; y < 32; ++y) for (UINT x = 0; x < 32; ++x) {
                 float sum[3] = {0, 0, 0};
                 for (UINT k = 0; k < 64; ++k) {
@@ -396,6 +447,16 @@ static BOOL ship_page_colour(UINT slot, float u, float v, float *rgb) {
     UINT x = (UINT)(light_clamp(u, 0, 0.999f) * 32.0f), y = (UINT)(light_clamp(v, 0, 0.999f) * 32.0f);
     for (UINT q = 0; q < 3; ++q) rgb[q] = small[y * 32 + x][q];
     return TRUE;
+}
+/* Is a part of a page cut out? */
+static BOOL ship_page_holes(UINT slot, float u0, float v0, float u1, float v1) {
+    float rgb[3];
+    if (!ship_page_colour(slot, u0, v0, rgb)) return FALSE;
+    const BYTE *clear = ship_page_clear + slot * 8192;
+    UINT x0 = (UINT)(light_clamp(u0, 0, 0.999f) * 256.0f), x1 = (UINT)(light_clamp(u1, 0, 0.999f) * 256.0f);
+    UINT y0 = (UINT)(light_clamp(v0, 0, 0.999f) * 256.0f), y1 = (UINT)(light_clamp(v1, 0, 0.999f) * 256.0f), n = 0, all = 0;
+    for (UINT y = y0; y <= y1; ++y) for (UINT x = x0; x <= x1; ++x) { ++all; n += clear[(y * 256 + x) >> 3] >> (x & 7) & 1u; }
+    return n * 64u > all;
 }
 /* A slot got a new page: nothing made from the old one holds. */
 static void ship_page_loaded(UINT slot, const char *filename, UINT page, UINT pages) {

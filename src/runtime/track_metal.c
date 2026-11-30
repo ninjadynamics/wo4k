@@ -15,16 +15,17 @@
 #define TRACK_CUT_8 3600.0f
 #define TRACK_CUT_4 9500.0f
 #define TRACK_CUT_2 20000.0f
+#define TRACK_DAY_SKY 0.48f
 #define TRACK_FLARE_REACH 1500.0f /* how far a ship's exhaust lights the track */
 #define TRACK_SECTIONS 1024u
 #define TRACK_NO_SECTION 0xffffu
 #define TRACK_GRID 9u
-typedef struct TrackProbe { float light[SHIP_SH][3]; BOOL ready; } TrackProbe;
+typedef struct TrackProbe { float light[SHIP_SH][4]; BOOL ready; } TrackProbe;
 typedef struct TrackPair { WORD a, b; } TrackPair; /* the sections a vertex belongs to */
 typedef struct TrackFlare { RtVec3 at; float level; } TrackFlare;
-typedef struct TrackPoint { RtVec3 p, n; float x, y, z, u, v, c[3], base[3], over[3], sheen[3]; } TrackPoint;
+typedef struct TrackPoint { RtVec3 p, n; float x, y, z, u, v, c[3], base[3], over[3], sheen[3], damp; } TrackPoint;
 /* The light along the track between one end of a face and the other. */
-typedef struct TrackLight { float sh[SHIP_SH][3], run, hue[3]; RtVec3 over, along; } TrackLight;
+typedef struct TrackLight { float sh[SHIP_SH][4], run, hue[3]; RtVec3 over, along; } TrackLight;
 /* The far track: what its light adds at the corners, worked out a few sections a
  * frame. It is drawn by the bake's own path, at the bake's own cut. */
 static SHORT (*track_far)[4][3];
@@ -55,11 +56,19 @@ static float track_size[TRACK_SECTIONS]; /* from its centre to its farthest vert
 static float track_lamp_wave = 1.0f / 6500.0f; /* lamps to a unit of track: a whole number to a lap */
 static float track_run[TRACK_SECTIONS]; /* how far along the track a section is */
 static BOOL refresh_ship_pose(int ship, float *position, float *nose, float *wing);
+/* What lies over the road: its light by the texel (scene_lightmap.c), and what it mirrors. */
+typedef struct RefFace { WORD a, b; float w[4]; BOOL wet; } RefFace; /* its pictures, and b's share at its corners */
+static RefFace *ref_face;
+static BOOL ref_frame(void);
+static void ref_point(LitVertex *one, LitVertex *two, const LitVertex *place, RtVec3 at, RtVec3 n, const RefFace *f, float w, float damp, BOOL moves);
+static BOOL lm_road_uv(UINT face, float fu, float fv, float *u, float *v);
+static BOOL lm_road_lit(UINT face);
 
 static BOOL track_metal_owns(const void *vertices) {
     return rt_frame_verts && (const LitVertex *)vertices >= rt_frame_verts && (const LitVertex *)vertices < rt_frame_verts + RT_FRAME_MAX_VERTS;
 }
-static void track_metal_forget(void) { track_metal_built = track_metal_ready = FALSE; track_metal_share = 0; track_metal_serial = 0; }
+static UINT track_metal_waited;
+static void track_metal_forget(void) { track_metal_built = track_metal_ready = FALSE; track_metal_share = 0; track_metal_serial = 0; track_metal_waited = 0; }
 static BOOL track_metal_pools(void) {
     if (!track_probe) track_probe = (TrackProbe *)rt_valloc(TRACK_SECTIONS * sizeof(TrackProbe));
     if (!track_vertex_pair) track_vertex_pair = (TrackPair *)rt_valloc(16384 * sizeof(TrackPair));
@@ -207,31 +216,30 @@ static void track_metal_build(void) {
     }
     track_metal_built = TRUE;
 }
-/* A few probes a frame, the nearest first. They need the faces' colours, which the
- * first frame's drawing fills in. */
-static void track_metal_probes(void) {
-    if (track_metal_ready) {
-        track_metal_share += (1.0f - track_metal_share) * 0.02f;
-        return;
-    }
+/* All of them at once, as soon as the faces' colours are known, which the first frames'
+ * drawing fills in: none of it is seen to come. */
+static void track_probe_of(UINT s, void *arg) {
+    (void)arg;
     static const RtVec3 none;
-    for (UINT budget = 0; budget < 3; ++budget) {
-        UINT pick = TRACK_SECTIONS;
-        float best = 1e30f;
-        for (UINT s = 0; s < track_sections; ++s) if (!track_probe[s].ready) {
-            RtVec3 d = rv3_sub(track_centre[s], track_eye);
-            float d2 = rv3_dot(d, d);
-            if (d2 < best) { best = d2; pick = s; }
-        }
-        if (pick == TRACK_SECTIONS) { track_metal_ready = TRUE; return; }
-        static ShipProbe scratch;
-        RtVec3 at = rv3_add(track_centre[pick], rv3(0, 520.0f, 0));
-        ship_rays_init();
-        for (UINT r = 0; r < SHIP_RAYS; ++r) ship_radiance(track_profile, at, ship_ray[r], scratch.light[r]);
-        ship_probe_fit(&scratch, &none, 0, 0, 1.0f);
-        copy((BYTE *)track_probe[pick].light, (const BYTE *)scratch.sh, sizeof(track_probe[pick].light));
-        track_probe[pick].ready = TRUE;
+    ShipProbe scratch;
+    rt_zero(&scratch, sizeof(scratch));
+    RtVec3 at = rv3_add(track_centre[s], rv3(0, 520.0f, 0));
+    for (UINT r = 0; r < SHIP_RAYS; ++r) ship_radiance(track_profile, at, ship_ray[r], scratch.light[r]);
+    ship_probe_fit(&scratch, &none, 0, 0, 1.0f);
+    copy((BYTE *)track_probe[s].light, (const BYTE *)scratch.sh, sizeof(track_probe[s].light));
+    track_probe[s].ready = TRUE;
+}
+static void track_metal_probes(void) {
+    if (track_metal_ready) { track_metal_share = 1.0f; return; }
+    if (++track_metal_waited < 3) { /* every section is drawn in these (view_misses_section) */
+        UINT missing = 0;
+        for (UINT f = 0; f < rt_baked_face_count; ++f) if (track_face_section[f] != TRACK_NO_SECTION && ship_face_tint[f][0] < 0) ++missing;
+        if (missing) return;
     }
+    ship_rays_init();
+    work_run(track_probe_of, 0, track_sections, 8);
+    track_metal_ready = TRUE;
+    track_metal_share = 1.0f;
 }
 static BOOL track_metal_begin(void) {
     if (track_metal_serial == ui_present_serial + 1u) return track_metal_frame;
@@ -241,6 +249,7 @@ static BOOL track_metal_begin(void) {
     track_profile = scene_profiles + slot;
     if (!rt_baked_valid || !scene_yaml_loaded || scene_light_capture || track_profile->rt_mode == SCENE_RT_OFF ||
         (track_profile->rt_track_metal <= 0 && track_profile->rt_scene_metal <= 0) || !ship_shine_eye(&track_eye)) return FALSE;
+    ship_shown_ready();
     if (!track_metal_built) track_metal_build();
     if (!track_metal_built) return FALSE;
     track_metal_probes();
@@ -272,7 +281,7 @@ static BOOL track_metal_seen(RtVec3 at, float size, float far_off) {
 }
 static void track_light_at(TrackPair pair, TrackLight *l) {
     const TrackProbe *a = track_probe + pair.a, *b = track_probe + pair.b;
-    for (UINT k = 0; k < SHIP_SH; ++k) for (UINT q = 0; q < 3; ++q) l->sh[k][q] = 0.5f * (a->light[k][q] + b->light[k][q]);
+    for (UINT k = 0; k < SHIP_SH; ++k) _mm_storeu_ps(l->sh[k], _mm_mul_ps(_mm_set1_ps(0.5f), _mm_add_ps(_mm_loadu_ps(a->light[k]), _mm_loadu_ps(b->light[k]))));
     for (UINT q = 0; q < 3; ++q) l->hue[q] = 0.5f * (track_hue[pair.a][q] + track_hue[pair.b][q]);
     RtVec3 da = rv3_sub(track_centre[track_next[pair.a]], track_centre[pair.a]), db = rv3_sub(track_centre[track_next[pair.b]], track_centre[pair.b]);
     RtVec3 along = rv3_add(rv3_norm(da), rv3_norm(db));
@@ -316,6 +325,7 @@ static __attribute__((flatten)) void track_shade(TrackPoint *t, const TrackLight
         RtVec3 d = rv3_sub(track_flare[i].at, t->p);
         flared = rv3_dot(d, d) < TRACK_FLARE_REACH * TRACK_FLARE_REACH;
     }
+    t->damp = -1.0f;
     if (m < 0.004f && !flared) return;
     RtVec3 V = rv3_mul(rel, -near_rel), N = t->n;
     float ndv = rv3_dot(N, V);
@@ -328,14 +338,14 @@ static __attribute__((flatten)) void track_shade(TrackPoint *t, const TrackLight
     RtVec3 R = rv3_sub(rv3_mul(N, 2.0f * ndv), V);
     float y[SHIP_SH], l[3], lit[3] = {0, 0, 0};
     ship_sh_basis(R, y);
-    float graze = 1.0f - ndv, fresnel = 0.42f + 0.30f * graze * graze * graze, damp = rows >= 0 ? track_damp(t->p) : 1.0f;
+    float graze = 1.0f - ndv, fresnel = 0.42f + 0.30f * graze * graze * graze, damp = t->damp = rows >= 0 ? track_damp(t->p) : 1.0f;
     float look = 0.42f + 1.25f * light_smoothstep(-0.05f, 0.80f, R.y);
-    float around[3] = {0, 0, 0}, u = 1.0f - w;
+    float around[3], u = 1.0f - w;
     BOOL lifted = rows >= 0 && track_page_lifted && track_page_lifted == rt_baked_slot; /* the scenery's pages are as they were */
-    for (UINT k = 0; k < SHIP_SH; ++k) {
-        const float *x = a->sh[k], *z = b->sh[k];
-        around[0] += (x[0] * u + z[0] * w) * y[k]; around[1] += (x[1] * u + z[1] * w) * y[k]; around[2] += (x[2] * u + z[2] * w) * y[k];
-    }
+    __m128 sum = _mm_setzero_ps(), wu = _mm_set1_ps(u), ww = _mm_set1_ps(w);
+    for (UINT k = 0; k < SHIP_SH; ++k)
+        sum = _mm_add_ps(sum, _mm_mul_ps(_mm_add_ps(_mm_mul_ps(_mm_loadu_ps(a->sh[k]), wu), _mm_mul_ps(_mm_loadu_ps(b->sh[k]), ww)), _mm_set1_ps(y[k])));
+    rgb_store(around, sum);
     /* A coloured metal shows its surroundings in its own colour: how bright they are
      * comes from the probe, their hue mostly from the light the face was painted in. */
     float own[3], bright = 0, most = 0.02f;
@@ -345,11 +355,12 @@ static __attribute__((flatten)) void track_shade(TrackPoint *t, const TrackLight
         own[q] = track_decoded(t->c[q]);
         if (own[q] > most) most = own[q];
     }
+    float dark = rows >= 0 && ref_handle ? 1.0f - (0.20f + 0.40f * graze * graze * graze) * track_profile->rt_track_wet * m : 1.0f; /* wet stone is darker, under what it mirrors */
     for (UINT q = 0; q < 3; ++q) {
         float env = bright * 1.08f * (own[q] / most) * (0.85f + 0.15f * (own[q] / most));
-        l[q] = own[q] * (1.0f - (lifted ? 0.54f : 0.50f) * m) + env * look * fresnel * (0.75f + 0.25f * damp) * (0.25f + 0.75f * t->c[q]) * m * (lifted ? 0.52f : 0.7f);
+        l[q] = own[q] * (1.0f - (lifted ? 0.54f : 0.50f) * m) * dark + env * look * fresnel * (0.75f + 0.25f * damp) * (0.25f + 0.75f * t->c[q]) * m * (lifted ? 0.52f : 0.7f) * (rows >= 0 ? track_profile->rt_track_wet : 1.0f);
     }
-    float shine = track_profile->rt_track_shine * m, lamp_hue[3];
+    float shine = track_profile->rt_track_shine * m * (rows >= 0 ? 0.5f + 0.5f * track_profile->rt_track_wet : 1.0f), lamp_hue[3];
     if (track_profile->rt_mode == SCENE_RT_NIGHT_LOCAL) {
         /* At night the lamps have the colour of the light on this very spot or, where
          * there is next to none, of its stretch of track. */
@@ -358,6 +369,12 @@ static __attribute__((flatten)) void track_shade(TrackPoint *t, const TrackLight
         float here = light_smoothstep(0.0015f, 0.012f, mine), strong = 0.10f + 0.90f * (mine / most);
         for (UINT q = 0; q < 3; ++q) lamp_hue[q] = strong * ((a->hue[q] * u + b->hue[q] * w) * (1.0f - here) + (mine > 0 ? own[q] / mine : 0) * here);
     } else for (UINT q = 0; q < 3; ++q) lamp_hue[q] = 0.10f + 0.90f * (own[q] / most);
+    if (shine > 0 && rows >= 0 && track_profile->rt_mode == SCENE_RT_DAY_FULL) {
+        /* By day it is the sky that lies on a wet road, as much of it as the bake lets
+         * through: more on its damp patches, less between them. */
+        float sky = TRACK_DAY_SKY * (0.45f + 0.55f * damp) * shine;
+        for (UINT q = 0; q < 3; ++q) l[q] += own[q] * sky;
+    }
     if (shine > 0 && rows >= 0 && track_profile->rt_mode != SCENE_RT_DAY_FULL) {
         /* Lamps over the track, each where it hangs: the road is lit under them and less
          * between. Nothing here knows where the eye is. A mirror image of a row of lamps
@@ -391,12 +408,10 @@ static __attribute__((flatten)) void track_shade(TrackPoint *t, const TrackLight
             lit[q] += ship_exhaust_rgb[q] * s * 3.0f;
         }
     }
-    for (UINT q = 0; q < 3; ++q) {
-        float full = ship_shown(l[q] + lit[q]);
-        t->base[q] = full > 1.0f ? 1.0f : full;
-        t->over[q] = light_clamp(full - t->base[q], 0, 1) * (1.0f - light_smoothstep(12000.0f, 18500.0f, dist));
-        t->sheen[q] = 0;
-    }
+    __m128 full = ship_shown_rgb(_mm_add_ps(rgb_load(l), rgb_load(lit))), shown = _mm_min_ps(full, _mm_set1_ps(1.0f));
+    rgb_store(t->base, shown);
+    rgb_store(t->over, _mm_mul_ps(rgb_clamp(_mm_sub_ps(full, shown)), _mm_set1_ps(1.0f - light_smoothstep(12000.0f, 18500.0f, dist))));
+    t->sheen[0] = t->sheen[1] = t->sheen[2] = 0;
 }
 static TrackPoint track_grid[TRACK_GRID * TRACK_GRID], track_half[TRACK_GRID * TRACK_GRID];
 static void track_midpoint(TrackPoint *m, const TrackPoint *a, const TrackPoint *b) {
@@ -422,7 +437,7 @@ static void track_ease(TrackPoint *p, const TrackPoint *a, const TrackPoint *b, 
         p->base[q] = x + (p->base[q] - x) * own; p->over[q] = o + (p->over[q] - o) * own; p->sheen[q] = s + (p->sheen[q] - s) * own;
     }
 }
-static DWORD track_colour(const float *c) { return ship_colour(c); }
+static __inline__ DWORD track_colour(const float *c) { return rgb_colour(rgb_load(c)); }
 static UINT track_tone_at(UINT x, UINT y, UINT cells) { /* the baked sample nearest a point */
     return ((y * RT_SUB + cells / 2u) / cells) * RT_GRID + (x * RT_SUB + cells / 2u) / cells;
 }
@@ -463,7 +478,7 @@ static float track_face_metal(const BYTE *face) { return track_profile->rt_track
 /* A section too far off to be cut: its corners, every few frames. */
 static void track_metal_far(UINT section, UINT face_start, UINT face_count, float dist) {
     DWORD since = ui_present_serial + 1u - track_far_serial[section], period = dist < 30000.0f ? 4u : (dist < 55000.0f ? 8u : 16u);
-    if (!track_far_serial[section] || since > 60u || (since && (ui_present_serial + section) % period == 0)) {
+    if (!track_far_serial[section] || since > period || (since && (ui_present_serial + section) % period == 0)) { /* (it was out of view) */
         track_far_serial[section] = ui_present_serial + 1u;
         for (UINT f = face_start; f < face_start + face_count; ++f) {
             const BYTE *face = rt_baked_track_ptr + f * 20;
@@ -478,11 +493,114 @@ static void track_metal_far(UINT section, UINT face_start, UINT face_count, floa
     }
     track_far_face = track_far;
 }
+/* A layer over a section, for the frame: its points, and its triangles by page. */
+typedef struct TrackLayer { LitVertex *v; ShadowList *lists; UINT verts; } TrackLayer;
+static BOOL track_layer(TrackLayer *l, UINT verts, UINT tris) {
+    if (!verts || verts > 60000 || rt_frame_sec_used >= RT_FRAME_MAX_SECTIONS || rt_frame_vert_used + verts > RT_FRAME_MAX_VERTS || rt_frame_tri_used + tris > RT_FRAME_MAX_TRIS) return FALSE;
+    l->v = rt_frame_verts + rt_frame_vert_used; l->verts = verts;
+    l->lists = rt_frame_lists + rt_frame_sec_used * 32;
+    rt_frame_vert_used += verts;
+    ++rt_frame_sec_used;
+    for (UINT s = 0; s < 32; ++s) { l->lists[s].count = 0; l->lists[s].triangles = 0; }
+    return TRUE;
+}
+static void track_layer_entry(const BYTE *entry, const TrackLayer *l, BOOL blended) {
+    int at = *(int *)(game + 0x53f19c);
+    if (at < 1 || at + 1 > 4096) return;
+    BYTE *extra = render_entries + at * 96;
+    copy(extra, entry, 96);
+    *(UINT *)(extra + 0x40) = 0;
+    *(const LitVertex **)(extra + 0x48) = l->v;
+    *(UINT *)(extra + 0x4c) = l->verts;
+    *(const ShadowList **)(extra + 0x50) = l->lists;
+    *(UINT *)(extra + 0x54) = blended;
+    *(UINT *)(extra + 0x58) = 0;
+    *(int *)(game + 0x53f19c) = at + 1;
+}
+static void track_light_point(LitVertex *v, const LitVertex *place, UINT face, float fu, float fv) {
+    v->x = place->x; v->y = place->y; v->z = place->z;
+    v->reserved = SCENE_LIGHT_TAG;
+    v->specular = 0;
+    v->color = 0xffffffffu;
+    lm_road_uv(face, fu, fv, &v->u, &v->v);
+}
+/* The same for a section drawn by the bake's own path. Its light lies on its very points;
+ * what it mirrors needs no more than its corners, drawn a hair nearer to the eye, which
+ * is where the points' own space begins. src: those corners, in their order round a face. */
+static void track_far_layers(const BYTE *entry, UINT face_start, UINT face_count, RtVec3 moved, const LitVertex *src, const LitVertex *v, const WORD *voff, const BYTE *bucket, const WORD *flags) {
+    if (track_metal_serial != ui_present_serial + 1u || !track_metal_frame || track_profile->rt_track_metal <= 0 || !distance_active) return;
+    UINT section = track_face_section[face_start];
+    if (section >= track_sections) return;
+    RtVec3 gone = rv3_sub(track_centre[section], track_eye);
+    float gone_by = light_sqrt(rv3_dot(gone, gone)) - track_size[section];
+    BOOL wet = ref_frame(), both = gone_by < 60000.0f;
+    UINT wet_faces = 0, lit_verts = 0, lit_tris = 0;
+    for (UINT q = 0; q < face_count; ++q) {
+        if (bucket && bucket[q] == 255) continue;
+        UINT n = voff ? 1u << rt_track_level[face_start + q] : 1u;
+        if (wet && ref_face[face_start + q].wet) ++wet_faces;
+        if (voff && n > 1 && gone_by < 42000.0f && lm_road_lit(face_start + q)) { lit_verts += (n + 1u) * (n + 1u); lit_tris += n * n * 2u; }
+    }
+    TrackLayer light, mirror;
+    if (track_layer(&light, lit_verts, lit_tris)) {
+        UINT at = 0;
+        static WORD first[256];
+        for (UINT q = 0; q < face_count; ++q) {
+            if (bucket[q] == 255) continue;
+            UINT f = face_start + q, n = 1u << rt_track_level[f];
+            if (n < 2 || !lm_road_lit(f)) continue;
+            first[q] = (WORD)at;
+            for (UINT i = 0; i < (n + 1u) * (n + 1u); ++i)
+                track_light_point(light.v + at + i, v + voff[q] + i, f, (float)(i % (n + 1u)) / (float)n, (float)(i / (n + 1u)) / (float)n);
+            at += (n + 1u) * (n + 1u);
+        }
+        for (UINT s = 0; s < 32; ++s) {
+            ShadowTriangle *t = rt_frame_tris + rt_frame_tri_used;
+            UINT made = 0;
+            for (UINT q = 0; q < face_count; ++q) {
+                UINT f = face_start + q, n = 1u << rt_track_level[f];
+                if (bucket[q] != s || n < 2 || !lm_road_lit(f)) continue;
+                made = track_cell_triangles(t, made, first[q], n + 1u, n, 3, flags[q]);
+            }
+            light.lists[s].count = made; light.lists[s].triangles = t;
+            rt_frame_tri_used += made;
+        }
+        track_layer_entry(entry, &light, FALSE);
+    }
+    UINT passes = both ? 2u : 1u;
+    if (wet && track_layer(&mirror, wet_faces * 8u, wet_faces * 4u)) {
+        ShadowTriangle *t = rt_frame_tris + rt_frame_tri_used;
+        UINT made = 0, at = 0;
+        for (UINT q = 0; q < face_count; ++q) {
+            UINT f = face_start + q;
+            if ((bucket && bucket[q] == 255) || !ref_face[f].wet) continue;
+            const RefFace *r = ref_face + f;
+            RefFace alone = *r;
+            if (!both) { float sum = r->w[0] + r->w[2]; alone.a = sum > 1.0f ? r->b : r->a; } /* that far off one will do: always the same */
+            for (UINT i = 0; i < 4; ++i) {
+                const LitVertex *c = src + q * 4u + i;
+                RtVec3 p = rv3_add(moved, rv3(c->x * 4096.0f, -c->y * 4096.0f, c->z * 4096.0f));
+                LitVertex place;
+                place.x = c->x * 0.9985f; place.y = c->y * 0.9985f; place.z = c->z * 0.9985f;
+                ref_point(mirror.v + at + i, mirror.v + at + 4u + i, &place, p, track_normal[f][i], both ? r : &alone, both ? r->w[i] : 0, track_damp(p), FALSE);
+            }
+            for (UINT k = 0; k < passes; ++k) {
+                t[made++] = (ShadowTriangle){(WORD)(at + 2), (WORD)(at + 1), (WORD)at, 0x700};
+                t[made++] = (ShadowTriangle){(WORD)(at + 3), (WORD)(at + 2), (WORD)at, 0x700};
+                at += 4u;
+            }
+            if (!both) at += 4u;
+        }
+        mirror.lists[0].count = made; mirror.lists[0].triangles = t;
+        rt_frame_tri_used += made;
+        track_layer_entry(entry, &mirror, TRUE);
+    }
+}
 /* Draw a section as metal instead. FALSE: it is left to its baked colours. */
 static BOOL track_metal_section(BYTE *entry, UINT face_start, UINT face_count) {
     track_far_face = 0;
     if (!track_metal_begin() || track_profile->rt_track_metal <= 0 || !face_count || face_count > 64 ||
-        face_start + face_count > rt_baked_face_count || rt_frame_sec_used >= RT_FRAME_MAX_SECTIONS) return FALSE;
+        face_start + face_count > rt_baked_face_count || rt_frame_sec_used + 3u > RT_FRAME_MAX_SECTIONS) return FALSE;
     UINT section = track_face_section[face_start];
     if (section >= track_sections) return FALSE;
     if (!track_metal_seen(track_centre[section], track_size[section], TRACK_METAL_FAR)) return FALSE;
@@ -533,8 +651,23 @@ static BOOL track_metal_section(BYTE *entry, UINT face_start, UINT face_count) {
         tris += cells[q] * cells[q] * 2u;
     }
     if (!verts || verts > 4000 || tris > 1600 || rt_frame_vert_used + verts * 2u > RT_FRAME_MAX_VERTS || rt_frame_tri_used + tris > RT_FRAME_MAX_TRIS) return FALSE;
+    BOOL wet = distance_active && ref_frame();
+    static WORD mirror_first[64], light_first[64];
+    UINT wet_verts = 0, wet_tris = 0, lit_verts = 0, lit_tris = 0;
+    for (UINT q = 0; q < face_count; ++q) {
+        if (bucket[q] == 255) continue;
+        UINT points = (cells[q] + 1u) * (cells[q] + 1u);
+        if (wet && ref_face[face_start + q].wet) { mirror_first[q] = (WORD)wet_verts; wet_verts += points * 2u; wet_tris += cells[q] * cells[q] * 4u; }
+        if (distance_active && lm_road_lit(face_start + q)) { light_first[q] = (WORD)lit_verts; lit_verts += points; lit_tris += cells[q] * cells[q] * 2u; }
+    }
+    UINT own_verts = rt_frame_vert_used;
+    rt_frame_vert_used += verts * 2u; /* its own two, then what lies over them */
+    TrackLayer light, mirror;
+    BOOL room = rt_frame_tri_used + tris + lit_tris + wet_tris <= RT_FRAME_MAX_TRIS;
+    BOOL lighted = room && track_layer(&light, lit_verts, lit_tris), mirrored = room && track_layer(&mirror, wet_verts, wet_tris);
+    rt_frame_vert_used = own_verts;
     LitVertex *out = rt_frame_verts + rt_frame_vert_used, *gleam = distance_active ? out + verts : 0;
-    ShadowList *out_lists = rt_frame_lists + rt_frame_sec_used * 32;
+    ShadowList *out_lists = rt_frame_lists + rt_frame_sec_used++ * 32;
     BOOL any = FALSE;
     for (UINT q = 0; q < face_count; ++q) {
         if (bucket[q] == 255) continue;
@@ -618,6 +751,18 @@ static BOOL track_metal_section(BYTE *entry, UINT face_start, UINT face_count) {
                 }
             }
         }
+        for (UINT i = 0; i < wide * wide && (lighted || mirrored); ++i) {
+            const TrackPoint *p = track_grid + i;
+            float fu = (float)(i % wide) / (float)cells[q], fv = (float)(i / wide) / (float)cells[q];
+            LitVertex place;
+            place.x = p->x; place.y = p->y; place.z = p->z;
+            if (lighted && lm_road_lit(f)) track_light_point(light.v + light_first[q] + i, &place, f, fu, fv);
+            if (mirrored && ref_face[f].wet) {
+                const RefFace *r = ref_face + f;
+                float w = (r->w[0] * (1 - fu) + r->w[1] * fu) * (1 - fv) + (r->w[3] * (1 - fu) + r->w[2] * fu) * fv;
+                ref_point(mirror.v + mirror_first[q] + i, mirror.v + mirror_first[q] + wide * wide + i, &place, p->p, p->n, r, w, p->damp < 0 ? track_damp(p->p) : p->damp, TRUE);
+            }
+        }
         if (!mixed[q]) for (UINT i = 0; i < wide * wide; ++i)
             any |= track_emit(out + first[q] + i, gleam ? gleam + first[q] + i : 0, track_grid + i,
                               rt_tag_for_tier(tags[track_tone_at(i % wide, i / wide, cells[q])]));
@@ -648,12 +793,29 @@ static BOOL track_metal_section(BYTE *entry, UINT face_start, UINT face_count) {
         out_lists[s].count = n; out_lists[s].triangles = t;
         rt_frame_tri_used += n;
     }
-    rt_frame_vert_used += any ? verts * 2u : verts;
-    ++rt_frame_sec_used;
+    for (UINT s = 0; s < 32 && lighted; ++s) {
+        ShadowTriangle *t = rt_frame_tris + rt_frame_tri_used;
+        UINT n = 0;
+        for (UINT q = 0; q < face_count; ++q) if (bucket[q] == s && lm_road_lit(face_start + q))
+            n = track_cell_triangles(t, n, light_first[q], cells[q] + 1u, cells[q], 3, flags[q]);
+        light.lists[s].count = n; light.lists[s].triangles = t;
+        rt_frame_tri_used += n;
+    }
+    if (mirrored) {
+        ShadowTriangle *t = rt_frame_tris + rt_frame_tri_used;
+        UINT n = 0;
+        for (UINT q = 0; q < face_count; ++q) if (bucket[q] != 255 && ref_face[face_start + q].wet) for (UINT k = 0; k < 2; ++k)
+            n = track_cell_triangles(t, n, mirror_first[q] + k * (cells[q] + 1u) * (cells[q] + 1u), cells[q] + 1u, cells[q], 3, 0x700);
+        mirror.lists[0].count = n; mirror.lists[0].triangles = t;
+        rt_frame_tri_used += n;
+    }
+    rt_frame_vert_used = own_verts + verts * 2u + (lighted ? lit_verts : 0) + (mirrored ? wet_verts : 0);
     *(LitVertex **)(entry + 0x48) = out;
     *(UINT *)(entry + 0x4c) = verts;
     *(ShadowList **)(entry + 0x50) = out_lists;
+    if (lighted) track_layer_entry(entry, &light, FALSE);
     if (any) ship_metal_entry(entry, gleam, verts, out_lists);
+    if (mirrored) track_layer_entry(entry, &mirror, TRUE);
     return TRUE;
 }
 /* Scenery that stands where it was baked: walls, pipes, girders. Its own vertices are
@@ -674,7 +836,7 @@ static void track_metal_scenery(UINT o, int before) {
     RtVec3 d = rv3_sub(track_object_at[o], track_eye);
     float gone_by = light_sqrt(rv3_dot(d, d)) - track_object_size[o];
     DWORD since = ui_present_serial + 1u - track_object_serial[o], period = gone_by < 5000.0f ? 1u : (gone_by < 14000.0f ? 3u : (gone_by < 40000.0f ? 8u : 16u));
-    if (track_object_serial[o] && !flared && !track_object_lit[o] && since <= 90u && (ui_present_serial + o) % period != 0) return;
+    if (track_object_serial[o] && !flared && !track_object_lit[o] && since <= period && (ui_present_serial + o) % period != 0) return;
     track_object_serial[o] = ui_present_serial + 1u;
     UINT s = track_object_section[o];
     TrackPair pair = {(WORD)s, track_next[s]};

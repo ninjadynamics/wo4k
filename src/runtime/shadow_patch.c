@@ -92,22 +92,73 @@ static BOOL emit_material(BYTE *output,UINT *length,UINT capacity,UINT *effectiv
     }
     *length+=4+changed*8;return TRUE;
 }
+static BYTE tag_kind(DWORD tag) {
+    switch(tag) {
+    case TRAIL_VERTEX_TAG:return KIND_TRAIL;
+    case SKY_VERTEX_TAG:return KIND_SKY;
+    case SPRITE_VERTEX_TAG:return KIND_SPRITE;
+    case PS1_ADD_VERTEX_TAG:return 7;
+    case PS1_SUB_VERTEX_TAG:return 8;
+    case SHIP_MIRROR_TAG:return 9;
+    case SHIP_GLEAM_TAG:return 10;
+    case SHIP_METAL_TAG:return 11;
+    case TRACK_GLEAM_TAG:return 12;
+    case SHIP_GLASS_TAG:return 13;
+    case SHIP_HALO_TAG:return 14;
+    case ICON_METAL_TAG:return 15;
+    case ICON_GLEAM_TAG:return 16;
+    case ICON_SHINE_TAG:return 17;
+    case SCENE_LIGHT_TAG:return KIND_LIGHT;
+    case TRACK_MIRROR_TAG:return KIND_MIRROR;
+    case RT_BAKED_SHADE_TAG:return KIND_SHADE;
+    case RT_BAKED_SUN_TAG:return KIND_SUN;
+    case RT_BAKED_MID_TAG:return KIND_MID;
+    }
+    return tag?KIND_OTHER:KIND_NONE;
+}
+static void vertex_kinds_begin(const BYTE *vertices,UINT count) {
+    DWORD last=0;UINT kind=0,mask=0;
+    vertex_kind_of=0;
+    if(count>65536)return;
+    for(UINT i=0;i<count;++i) {
+        DWORD tag=*(const DWORD *)(vertices+i*32+12);
+        if(tag!=last){last=tag;kind=(tag>>16)==0x574fu?tag_kind(tag):(tag?KIND_OTHER:KIND_NONE);mask|=1u<<kind;}
+        vertex_kind[i]=(BYTE)kind;
+    }
+    if(count && !*(const DWORD *)(vertices+12))mask|=1;
+    vertex_kind_of=vertices;vertex_kind_count=count;vertex_kind_mask=mask;
+}
+/* Every tag this code knows, done with. */
+static void vertex_kinds_clear(BYTE *vertices) {
+    for(UINT i=0;i<vertex_kind_count;++i)
+        if(vertex_kind[i] && vertex_kind[i]!=KIND_OTHER)*(DWORD *)(vertices+i*32+12)=0;
+    vertex_kind_of=0;
+}
 static UINT effect_triangle_kind(const BYTE *triangle,const BYTE *vertices,UINT count,BOOL screen) {
     if(!vertices)return 0;
     UINT first=((const WORD *)triangle)[0];
     if(first>=count)return 0;
+    if(!screen && vertices==vertex_kind_of) {
+        UINT kind=vertex_kind[first],b=((const WORD *)triangle)[1],c=((const WORD *)triangle)[2];
+        if(!kind || kind>KIND_LAST_EFFECT || b>=count || c>=count || vertex_kind[b]!=kind || vertex_kind[c]!=kind)return 0;
+        return kind;
+    }
     DWORD wanted=screen?FLARE_VERTEX_TAG:*(const DWORD *)(vertices+first*32+12);
-    if(!screen && wanted!=TRAIL_VERTEX_TAG && wanted!=SKY_VERTEX_TAG && wanted!=SPRITE_VERTEX_TAG && wanted!=PS1_ADD_VERTEX_TAG && wanted!=PS1_SUB_VERTEX_TAG && wanted!=SHIP_METAL_TAG && wanted!=SHIP_GLEAM_TAG && wanted!=SHIP_MIRROR_TAG && wanted!=TRACK_GLEAM_TAG && wanted!=SHIP_GLASS_TAG && wanted!=SHIP_HALO_TAG && wanted!=ICON_METAL_TAG && wanted!=ICON_GLEAM_TAG && wanted!=ICON_SHINE_TAG)return 0;
+    UINT kind=screen?3:tag_kind(wanted);
+    if(!kind || kind>KIND_LAST_EFFECT)return 0;
     for(UINT corner=0;corner<3;++corner) {
         UINT index=((const WORD *)triangle)[corner];
         if(index>=count || *(const DWORD *)(vertices+index*32+(screen?24:12))!=wanted)return 0;
     }
-    return screen?3:(wanted==SKY_VERTEX_TAG?4:(wanted==SPRITE_VERTEX_TAG?5:(wanted==PS1_ADD_VERTEX_TAG?7:(wanted==PS1_SUB_VERTEX_TAG?8:(wanted==SHIP_MIRROR_TAG?9:(wanted==SHIP_GLEAM_TAG?10:(wanted==SHIP_METAL_TAG?11:(wanted==TRACK_GLEAM_TAG?12:(wanted==SHIP_GLASS_TAG?13:(wanted==SHIP_HALO_TAG?14:(wanted==ICON_METAL_TAG?15:(wanted==ICON_GLEAM_TAG?16:(wanted==ICON_SHINE_TAG?17:2)))))))))))));
+    return kind;
 }
 static void clear_effect_tags(BYTE *vertices,UINT count,BOOL screen) {
     for(UINT i=0;i<count;++i) {
         DWORD *tag=(DWORD *)(vertices+i*32+(screen?24:12));
-        if(*tag==(screen?FLARE_VERTEX_TAG:TRAIL_VERTEX_TAG) || (!screen && (*tag==SKY_VERTEX_TAG || *tag==SPRITE_VERTEX_TAG || *tag==PS1_ADD_VERTEX_TAG || *tag==PS1_SUB_VERTEX_TAG || *tag==SHIP_METAL_TAG || *tag==SHIP_GLEAM_TAG || *tag==SHIP_MIRROR_TAG || *tag==TRACK_GLEAM_TAG || *tag==SHIP_GLASS_TAG || *tag==SHIP_HALO_TAG || *tag==ICON_METAL_TAG || *tag==ICON_GLEAM_TAG || *tag==ICON_SHINE_TAG)))*tag=0;
+        if(!*tag)continue;
+        if(screen){if(*tag==FLARE_VERTEX_TAG)*tag=0;continue;}
+        UINT kind=tag_kind(*tag);
+        if(kind && kind<=KIND_LAST_EFFECT)*tag=0;
     }
 }
 static const UINT trail_values[6]={1,5,2,4,0,1};
@@ -121,6 +172,8 @@ static const UINT ship_mirror_values[6]={1,9,2,2,0,1};
 /* Light: screen, the source over what the source leaves of the screen. It
  * brightens what it falls on and never flattens it. */
 static const UINT light_screen_values[6]={1,2,4,2,0,1};
+/* Scenery's light (scene_lightmap.c): the screen, times twice it. */
+static const UINT scene_light_values[6]={1,9,3,2,0,1};
 /* Their pages have mipmaps; afterwards the world's own filter. */
 static BOOL ship_filter(BYTE *out,UINT *written,UINT capacity,UINT filter,BOOL hull,BOOL sheen){
     UINT states=hull?2:1;
@@ -135,6 +188,7 @@ static const UINT ps1_invert_values[6]={1,10,1,2,0,1};
 static WORD ps1_white_indices[16384];
 static UINT ps1_white_vertices(BYTE *buffer,UINT count,UINT capacity,WORD *indices){
     if(count>16384 || capacity>65535 || count>capacity)return 0;
+    if(buffer==vertex_kind_of && !(vertex_kind_mask&1u<<8))return count; /* none */
     UINT needed=0;
     for(UINT i=0;i<count;++i)if(((LitVertex *)buffer)[i].reserved==PS1_SUB_VERTEX_TAG)++needed;
     if(needed>capacity-count)return 0;
@@ -264,6 +318,19 @@ static UINT rewrite_effect_material_ps1(const BYTE *input,UINT length,BYTE *outp
                     if(!ship_filter(output,&written,capacity,filter,TRUE,FALSE))return effect_rewrite_failed();
                     touched=TRUE;first=last;continue;
                 }
+                if(kind==KIND_LIGHT || kind==KIND_MIRROR){
+                    UINT run=(last-first)*8;DWORD own=kind==KIND_LIGHT?lm_handle:ref_handle;
+                    if(own){
+                        if(!ps1_texture_state(output,&written,capacity,own) || !ship_filter(output,&written,capacity,2,FALSE,FALSE) ||
+                           !emit_material(output,&written,capacity,effective,kind==KIND_LIGHT?scene_light_values:light_screen_values) ||
+                           written+4+run>capacity)return effect_rewrite_failed();
+                        output[written]=3;output[written+1]=8;*(WORD *)(output+written+2)=(WORD)(last-first);
+                        copy(output+written+4,triangle,run);written+=4+run;
+                        if(!ship_filter(output,&written,capacity,filter,FALSE,FALSE) ||
+                           !ps1_texture_state(output,&written,capacity,texture))return effect_rewrite_failed();
+                    }
+                    touched=TRUE;first=last;continue;
+                }
                 if(kind>=9){
                     /* Without its page a layer draws nothing, rather than a wrong texture. */
                     DWORD own=kind==9?ship_sky_handle:(kind==17?ship_studio_handle:(kind>=15?ship_icon_handle:(kind==13?ship_glass_handle(texture):ship_metal_handle(texture))));
@@ -311,7 +378,7 @@ static UINT rewrite_effect_material(const BYTE *input,UINT length,BYTE *output,U
  * that would be a grey sheet, so the same sum is done here, and those take only what
  * darkens: they go out with the rest in a fade, and a flash passes them by. */
 static BOOL light_layer(DWORD tag) {
-    return tag==SHIP_GLEAM_TAG || tag==SHIP_MIRROR_TAG || tag==TRACK_GLEAM_TAG || tag==SHIP_GLASS_TAG || tag==SHIP_HALO_TAG || tag==ICON_GLEAM_TAG || tag==ICON_SHINE_TAG;
+    return tag==SHIP_GLEAM_TAG || tag==SHIP_MIRROR_TAG || tag==TRACK_GLEAM_TAG || tag==TRACK_MIRROR_TAG || tag==SHIP_GLASS_TAG || tag==SHIP_HALO_TAG || tag==ICON_GLEAM_TAG || tag==ICON_SHINE_TAG;
 }
 static void flash_vertices(BYTE *vertices,UINT count) {
     int flash=*(int *)(game+0x8bba8),add[3]; /* blue, green, red: as they lie */
@@ -320,6 +387,7 @@ static void flash_vertices(BYTE *vertices,UINT count) {
     add[2]=*(SHORT *)(game+0x5192de)+flash;
     for(UINT i=0;i<count;++i) {
         BYTE *c=vertices+i*32+16;
+        if(*(DWORD *)(vertices+i*32+12)==SCENE_LIGHT_TAG)continue; /* a share of what is under it, which has the flash */
         BOOL light=light_layer(*(DWORD *)(vertices+i*32+12));
         int v[3],top=0;
         for(UINT q=0;q<3;++q){v[q]=c[q]+(light && add[q]>0?0:add[q]);if(v[q]>top)top=v[q];}
@@ -338,6 +406,7 @@ static void __cdecl finish_transform(void) {
             UINT capacity=(UINT)(buffer+size-start);
             if(capacity>sizeof(shadow_instructions))capacity=sizeof(shadow_instructions);
             /* Leave the native epilogue four bytes for D3DOP_EXIT. */
+            vertex_kinds_begin(buffer,count);
             UINT augmented=ps1_white_vertices(buffer,count,(UINT)(start-buffer)/32,ps1_white_indices);
             UINT rewritten=capacity>4?rewrite_effect_material_ps1(start,(UINT)(end-start),shadow_instructions,capacity-4,
                 shadows_active?((DWORD *)(game+0xc7910))[15]:0,shadows_active?((DWORD *)(game+0xc7910))[16]:0,
@@ -345,15 +414,18 @@ static void __cdecl finish_transform(void) {
             if(rewritten) {
                 copy(start,shadow_instructions,rewritten);
                 *(BYTE **)(game+0x631d54)=start+rewritten;
-                if(augmented>count){count=augmented;*(UINT *)(game+0x631d50)=count;}
+                if(augmented>count) { /* the white ones have no tags */
+                    for(UINT i=count;i<augmented;++i)vertex_kind[i]=KIND_NONE;
+                    count=augmented;*(UINT *)(game+0x631d50)=count;
+                }
                 if(!(shadow_material_batches++%300))wo_render_event("render_soft_shadow_batches",shadow_material_batches);
             }
             /* Classify the final material states, before effect tags are cleared. */
             scene_lighting_finish();
             if(fading && *(DWORD *)(game+0x8ace0)){flash_vertices(buffer,count);flashed=TRUE;}
-            clear_effect_tags(buffer,count,FALSE);
             hd_world_finish();
-            rt_clear_baked_tags(buffer,count);
+            if(vertex_kind_of)vertex_kinds_clear(buffer);
+            else {clear_effect_tags(buffer,count,FALSE);rt_clear_baked_tags(buffer,count);}
         }
     }
     if(flashed)game[0x519290]=0;

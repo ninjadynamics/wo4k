@@ -17,6 +17,9 @@ GetFileSizeEx@8
 VirtualProtect@16
 GetCurrentProcess@0
 GetProcessTimes@20
+GetCurrentThread@0
+GetProcessAffinityMask@12
+SetThreadAffinityMask@8
 GetSystemTimeAsFileTime@4
 FileTimeToSystemTime@8
 FlushInstructionCache@12

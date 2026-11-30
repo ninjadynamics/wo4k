@@ -2,6 +2,7 @@
  * It must not become a depth-writing wall around the newly complete scene. */
 static LitVertex backdrop_vertices[2048];
 static UINT backdrop_count;
+static const ShadowList *backdrop_lists;
 /* Lightning lights the track and what stands round it, vertex by vertex, but a night
  * sky's picture is black, and above the sky's ring of faces there is only the screen's
  * clear colour. So the sky itself flashes: a sheet of light over all of it, behind the
@@ -44,4 +45,5 @@ static void capture_backdrop(int before) {
     copy((BYTE *)backdrop_vertices,*(const BYTE **)(entry+0x48),count*32);
     for(UINT i=0;i<count;++i)backdrop_vertices[i].reserved=SKY_VERTEX_TAG;
     *(void **)(entry+0x48)=backdrop_vertices;backdrop_count=count;
+    backdrop_lists=*(const ShadowList *const *)(entry+0x50);
 }
