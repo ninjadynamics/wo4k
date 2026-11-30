@@ -54,7 +54,8 @@ static BYTE ship_encode(float x) { return ship_encoded[(UINT)(light_clamp(x, 0, 
 
 /* --- Uploading with mipmaps: brushed grain is finer than a distant hull's pixels --- */
 static const GUID ship_texture_iid = {0x2cdcd9e0,0x25a0,0x11cf,{0xa3,0x1a,0x00,0xaa,0x00,0xb9,0x33,0x56}};
-static BOOL ship_upload(BYTE *pixels, UINT width, UINT levels, UiHdPage *page) {
+/* apart: its alpha is a picture of its own, not its colour's coverage */
+static BOOL ship_upload_as(BYTE *pixels, UINT width, UINT levels, UiHdPage *page, BOOL apart) {
     IDirectDraw *dd = *(IDirectDraw **)(game + 0xc8b50);
     IDirect3DDevice *device = *(IDirect3DDevice **)(game + 0xc8d10);
     ui_hd_release(page);
@@ -84,14 +85,15 @@ static BOOL ship_upload(BYTE *pixels, UINT width, UINT levels, UiHdPage *page) {
         }
         /* Halve in place for the next level; colour counts by its coverage. */
         for (UINT y = 0; y < w / 2; ++y) for (UINT x = 0; x < w / 2; ++x) {
-            UINT sum[3] = {0, 0, 0}, a = 0;
+            UINT sum[3] = {0, 0, 0}, a = 0, all = 0;
             for (UINT k = 0; k < 4; ++k) {
                 const BYTE *c = pixels + ((y * 2 + (k >> 1)) * w + x * 2 + (k & 1)) * 4;
-                a += c[3];
-                for (UINT i = 0; i < 3; ++i) sum[i] += (UINT)c[i] * c[3];
+                UINT share = apart ? 1u : c[3];
+                a += c[3]; all += share;
+                for (UINT i = 0; i < 3; ++i) sum[i] += (UINT)c[i] * share;
             }
             BYTE *d = pixels + (y * (w / 2) + x) * 4;
-            for (UINT i = 0; i < 3; ++i) d[i] = a ? (BYTE)((sum[i] + a / 2) / a) : 0;
+            for (UINT i = 0; i < 3; ++i) d[i] = all ? (BYTE)((sum[i] + all / 2) / all) : 0;
             d[3] = (BYTE)((a + 2) / 4);
         }
         IDirectDrawSurface *next = 0;
@@ -109,6 +111,7 @@ static BOOL ship_upload(BYTE *pixels, UINT width, UINT levels, UiHdPage *page) {
     page->width = width;
     return TRUE;
 }
+static BOOL ship_upload(BYTE *pixels, UINT width, UINT levels, UiHdPage *page) { return ship_upload_as(pixels, width, levels, page, FALSE); }
 
 /* --- Metal pages --- */
 static float ship_noise(int x, int y) { return (float)(rt_hash((DWORD)x * 374761393u + (DWORD)y * 668265263u) & 1023u) * (1.0f / 1023.0f); }
@@ -144,6 +147,9 @@ static int ship_texture_slot(DWORD texture) {
     return -1;
 }
 static DWORD ship_glass_handle(DWORD texture) { int s = ship_texture_slot(texture); return s < 0 ? 0 : ship_glass_pages[s].handle; }
+static UiHdPage ship_relief_pages[SHIP_SLOTS];
+static DWORD ship_relief_handle(DWORD texture) { int s = ship_texture_slot(texture); return s < 0 ? 0 : ship_relief_pages[s].handle; }
+static BOOL ship_relief_ready(UINT slot) { return slot < SHIP_SLOTS && ship_relief_pages[slot].handle != 0; }
 static BOOL ship_glass_ready(UINT slot) { return slot < SHIP_SLOTS && ship_glass_pages[slot].handle != 0; }
 /* White where a pane is, black elsewhere, at the sheet's native size. */
 static void ship_glass_build(UINT slot, const BYTE *glass, UINT width) {
@@ -235,6 +241,92 @@ static void ship_metal_row(UINT row, void *arg) {
         }
     }
 }
+/* --- Relief --- how high a hull is at each texel of its paint. Nobody made a map of that;
+ * the paint says it: thin dark lines are the joints between panels, thin light ones stand
+ * up. Between them it is smooth: broad shapes are paint, and lie flat. */
+#define RELIEF_SIZE 512u
+#define RELIEF_THIN 3  /* texels each way: what is wider is no line */
+typedef struct ShipRelief { const BYTE *pixels; UINT width, page; float *in, *out; int sign, along; BYTE *done; const float *tall, *deep; } ShipRelief;
+static void relief_tone_row(UINT y, void *arg) {
+    const ShipRelief *r = (const ShipRelief *)arg;
+    UINT k = r->width / RELIEF_SIZE;
+    for (UINT x = 0; x < RELIEF_SIZE; ++x) {
+        UINT sum = 0;
+        for (UINT j = 0; j < k; ++j) for (UINT i = 0; i < k; ++i) {
+            const BYTE *c = r->pixels + ((y * k + j) * r->width + x * k + i) * 4u;
+            BYTE top = c[0] > c[1] ? c[0] : c[1];
+            sum += (UINT)(c[2] > top ? c[2] : top) + (2u * c[1] + c[2] + c[0]) / 4u;
+        }
+        r->out[y * RELIEF_SIZE + x] = (float)sum / (510.0f * (float)(k * k));
+    }
+}
+/* The most (sign 1) or the least (-1) of those beside it, along or down the page. */
+static void relief_spread_row(UINT y, void *arg) {
+    const ShipRelief *r = (const ShipRelief *)arg;
+    float s = (float)r->sign;
+    for (int x = 0; x < (int)RELIEF_SIZE; ++x) {
+        float most = -2.0f;
+        for (int k = -RELIEF_THIN; k <= RELIEF_THIN; ++k) {
+            int i = x + (r->along ? k : 0), j = (int)y + (r->along ? 0 : k);
+            if (i < 0 || j < 0 || i >= (int)RELIEF_SIZE || j >= (int)RELIEF_SIZE) continue;
+            float v = s * r->in[j * (int)RELIEF_SIZE + i];
+            if (v > most) most = v;
+        }
+        r->out[y * RELIEF_SIZE + (UINT)x] = s * most;
+    }
+}
+static void relief_spread(const float *in, float *out, float *by, int sign) {
+    ShipRelief r = {0};
+    r.sign = sign; r.in = (float *)in; r.out = by; r.along = 1;
+    work_run(relief_spread_row, &r, RELIEF_SIZE, 16);
+    r.in = by; r.out = out; r.along = 0;
+    work_run(relief_spread_row, &r, RELIEF_SIZE, 16);
+}
+static float relief_height(const float *tone, const float *tall, const float *deep, int x, int y) {
+    UINT at = (UINT)y * RELIEF_SIZE + (UINT)x;
+    /* By how much of the paint round it: a joint is as deep in black as in white. */
+    float cut = (deep[at] - tone[at]) / (deep[at] + 0.10f), up = (tone[at] - tall[at]) / (tone[at] + 0.10f);
+    cut = cut / (1.0f + 1.2f * cut); up = up / (1.0f + 1.6f * up);
+    /* Painted panels are smooth: what is no line, but a stain or the painter's hand, is not cut. */
+    cut = cut > 0.10f ? cut - 0.10f : 0; up = up > 0.14f ? up - 0.14f : 0;
+    return 0.5f - 1.75f * cut + 0.60f * up;
+}
+static void relief_write_row(UINT y_at, void *arg) {
+    const ShipRelief *r = (const ShipRelief *)arg;
+    int y = (int)y_at, most = (int)RELIEF_SIZE - 1;
+    for (int x = 0; x < (int)RELIEF_SIZE; ++x) {
+        float sum = 0, all = 0;
+        for (int j = -1; j <= 1; ++j) for (int i = -1; i <= 1; ++i) {
+            int sx = x + i < 0 ? 0 : (x + i > most ? most : x + i), sy = y + j < 0 ? 0 : (y + j > most ? most : y + j);
+            float w = (i ? 1.0f : 2.0f) * (j ? 1.0f : 2.0f);
+            sum += w * relief_height(r->in, r->tall, r->deep, sx, sy); all += w;
+        }
+        const ShipPaint *p = ship_paint_at(r->page, ((float)x + 0.5f) / (float)RELIEF_SIZE, ((float)y + 0.5f) / (float)RELIEF_SIZE);
+        float h = p && ship_paint_canopy(p->id) ? 0.5f : sum / all; /* panes are flat */
+        BYTE *d = r->done + (y_at * RELIEF_SIZE + (UINT)x) * 4u;
+        d[0] = d[1] = d[2] = (BYTE)(light_clamp(h, 0.06f, 0.94f) * 255.0f + 0.5f);
+        d[3] = 255;
+    }
+}
+static void ship_relief_build(UINT slot, UINT page, const BYTE *pixels, UINT width) {
+    if (slot >= SHIP_SLOTS || width < RELIEF_SIZE) return;
+    UINT n = RELIEF_SIZE * RELIEF_SIZE;
+    float *work = (float *)rt_valloc(n * 5u * sizeof(float));
+    BYTE *done = (BYTE *)rt_valloc(n * 4u);
+    if (work && done) {
+        float *tone = work, *more = work + n, *by = work + n * 2u, *deep = work + n * 3u, *tall = work + n * 4u;
+        ShipRelief r = {0};
+        r.pixels = pixels; r.width = width; r.page = page; r.out = tone;
+        work_run(relief_tone_row, &r, RELIEF_SIZE, 16);
+        relief_spread(tone, more, by, 1); relief_spread(more, deep, by, -1); /* without its thin dark lines */
+        relief_spread(tone, more, by, -1); relief_spread(more, tall, by, 1); /* without its thin light ones */
+        r.in = tone; r.tall = tall; r.deep = deep; r.done = done;
+        work_run(relief_write_row, &r, RELIEF_SIZE, 16);
+        if (!ship_upload(done, RELIEF_SIZE, 4, ship_relief_pages + slot)) wo_render_event("ship_relief_error", slot);
+    }
+    if (work) VirtualFree(work, 0, MEM_RELEASE);
+    if (done) VirtualFree(done, 0, MEM_RELEASE);
+}
 static void ship_metal_build(UINT slot, UINT page, const BYTE *pixels, UINT width) {
     if (slot >= SHIP_SLOTS || !pixels || width < 256 || width > 2048) return;
     ship_tables();
@@ -271,6 +363,7 @@ static void ship_metal_build(UINT slot, UINT page, const BYTE *pixels, UINT widt
         work_run(ship_metal_row, &build, 32, 1);
         BOOL ok = ship_upload(metal, width, width >= 1024 ? 5 : 3, ship_metal_pages + slot);
         ship_glass_build(slot, glass, width);
+        ship_relief_build(slot, page, pixels, width);
         wo_render_event("ship_metal_page", ok ? slot : 1000 + slot);
     }
     if (metal) VirtualFree(metal, 0, MEM_RELEASE);
@@ -388,11 +481,13 @@ static void track_metal_tile(BYTE *pixels, UINT width, UINT x0, UINT y0, UINT w,
     TrackTile tile = {pixels, width, x0, y0, w, h};
     work_run(track_tile_row, &tile, h, 16);
 }
+static BOOL lb_listed(UINT slot);
 static void track_metal_page(const char *filename, UINT page, BYTE *pixels, UINT width) {
     UINT slot = track_page_slot(filename);
     if (!slot || !pixels || width < 256 || width > 4096 || width % 256u) return;
     if (!page) track_page_lifted = 0;
     if (!scene_yaml_loaded || scene_profiles[slot].rt_track_metal <= 0 || scene_profiles[slot].rt_mode == SCENE_RT_OFF) return;
+    if (scene_profiles[slot].rt_scene_light > 0 && lb_listed(slot)) return; /* lit for its own paint (light_bake.c): what shines is laid on that */
     ship_tables();
     UINT k = width / 256u;
     for (UINT i = 0; i < hd_region_count; ++i) {
@@ -458,12 +553,15 @@ static BOOL ship_page_holes(UINT slot, float u0, float v0, float u1, float v1) {
     for (UINT y = y0; y <= y1; ++y) for (UINT x = x0; x <= x1; ++x) { ++all; n += clear[(y * 256 + x) >> 3] >> (x & 7) & 1u; }
     return n * 64u > all;
 }
+static void mat_page_loaded(UINT slot);
 /* A slot got a new page: nothing made from the old one holds. */
 static void ship_page_loaded(UINT slot, const char *filename, UINT page, UINT pages) {
     if (slot >= SHIP_SLOTS) return;
     ship_page_small_state[slot] = 0;
     ui_hd_release(ship_metal_pages + slot);
     ui_hd_release(ship_glass_pages + slot);
+    ui_hd_release(ship_relief_pages + slot);
+    mat_page_loaded(slot);
     ShipPageSource *s = ship_page_source + slot;
     UINT n = 0;
     while (filename[n] && n + 1 < sizeof(s->name)) { s->name[n] = filename[n]; ++n; }
@@ -474,10 +572,10 @@ static void ship_page_loaded(UINT slot, const char *filename, UINT page, UINT pa
 static void ship_page_fallback(UINT slot) {
     if (slot >= SHIP_SLOTS || ship_metal_pages[slot].handle) return;
     const ShipPageSource *s = ship_page_source + slot;
-    if (!s->known || (!ship_paint_sheet(s->name, s->page) && !ship_icon_sheet(s->name))) return;
+    if (!s->known || (!ship_paint_sheet(s->name, s->page) && !ship_icon_sheet(s->name) && !prop_page(s->name, s->page))) return;
     BYTE *page = hd_native_page(s->name, s->page, s->pages, 512);
     if (!page) return;
-    ship_metal_build(slot, ship_icon_sheet(s->name) ? SHIP_NO_PAINT : s->page, page, 512);
+    ship_metal_build(slot, ship_paint_sheet(s->name, s->page) ? s->page : SHIP_NO_PAINT, page, 512);
     VirtualFree(page, 0, MEM_RELEASE);
 }
 

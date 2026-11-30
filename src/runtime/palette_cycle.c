@@ -26,6 +26,8 @@ static PaletteCycleFn old_palette_read,old_palette_turn;
 enum {PALETTE_CYCLE_COLOURS=16,PALETTE_CYCLE_STORE=0x665130};
 /* waiting: read, for the scenery sheet about to load. live: on a page of ours. */
 typedef struct PaletteCycle {BOOL waiting,live,turned;UINT slot,x,y,width,height;} PaletteCycle;
+static WORD palette_cycle_before[16]; /* the palette before it last turned */
+static DWORD palette_cycle_seen;      /* when the fall was last drawn */
 static PaletteCycle palette_cycle;
 static BYTE palette_cycle_texels[256*256],palette_cycle_window[8192];
 /* An archive: a count, then for each file a 16-byte name, its size twice and
@@ -173,7 +175,14 @@ static void __cdecl palette_cycle_read(void) {
     wo_render_event("palette_cycle_read",palette_cycle.waiting);
 }
 static void __cdecl palette_cycle_turn(void) {
+    for(UINT i=0;i<PALETTE_CYCLE_COLOURS;++i)palette_cycle_before[i]=((const WORD *)(game+PALETTE_CYCLE_STORE))[i];
     old_palette_turn();palette_cycle.turned=TRUE;
+}
+static void palette_cycle_drawn(const char *name) {
+    static const char fall[]="wfall";
+    if(!palette_cycle.live)return;
+    for(UINT i=0;i<5;++i)if((name[i]|32)!=fall[i])return;
+    palette_cycle_seen=ui_present_serial;
 }
 /* A sheet loading over the picture's page ends what was painted there. The
  * picture last read for begins on the scenery sheet that does: the page of
@@ -201,6 +210,19 @@ static void palette_cycle_paint(BYTE *corner,UINT pitch,UINT scale,const DWORD *
         }
     }
 }
+/* Between its last two states, a part of the way: the bands do not jump from one colour of the
+ * picture to the next thirty times a second, but go from it as the other comes. */
+static void palette_cycle_between(DWORD *colours,float part) {
+    const WORD *now=(const WORD *)(game+PALETTE_CYCLE_STORE);
+    for(UINT i=0;i<PALETTE_CYCLE_COLOURS;++i) {
+        float c[3];
+        for(UINT q=0;q<3;++q) {
+            float a=(float)(palette_cycle_before[i]>>(q*5)&31),b=(float)(now[i]>>(q*5)&31);
+            c[q]=(a+(b-a)*part)*(255.0f/31.0f)+0.5f;
+        }
+        colours[i]=((now[i]&0x7fff)?0xff000000u:0)|(DWORD)c[0]<<16|(DWORD)c[1]<<8|(DWORD)c[2];
+    }
+}
 /* The page of pixels the loader is about to upload, with the picture as the
  * palette now has it. */
 static BYTE *palette_cycle_page(const char *filename,UINT page,UINT pages,BYTE *pixels,UINT *width) {
@@ -212,6 +234,8 @@ static BYTE *palette_cycle_page(const char *filename,UINT page,UINT pages,BYTE *
     wo_render_event("palette_cycle_page",palette_cycle.slot);
     return pixels;
 }
+/* The shaded copies of a page (ui_hd.c) are less coloured. */
+static void ui_hd_scale_saturation(const BYTE *src,BYTE *dst,UINT width,float sat);
 static BOOL palette_cycle_write(IDirectDrawSurface *surface,UINT scale,const DWORD *colours,DWORD solid) {
     RECT area={(LONG)(palette_cycle.x*scale),(LONG)(palette_cycle.y*scale),
         (LONG)((palette_cycle.x+palette_cycle.width)*scale),(LONG)((palette_cycle.y+palette_cycle.height)*scale)};
@@ -230,13 +254,22 @@ static BOOL palette_cycle_write(IDirectDrawSurface *surface,UINT scale,const DWO
 /* Once a frame at most, after it is presented: several steps may have turned
  * the palette since the last one. */
 static void palette_cycle_present(void) {
-    if(!palette_cycle.live || !palette_cycle.turned)return;
+    BOOL between=palette_cycle.live && motion_frame() && ui_present_serial-palette_cycle_seen<=2u; /* in sight: in every frame */
+    if(!palette_cycle.live || (!palette_cycle.turned && !between))return;
     palette_cycle.turned=FALSE;
     UiHdPage *page=ui_hd_pages+palette_cycle.slot,*opaque=ui_hd_opaque_pages+palette_cycle.slot;
-    DWORD colours[PALETTE_CYCLE_COLOURS];palette_cycle_colours(colours);
+    DWORD colours[PALETTE_CYCLE_COLOURS];
+    if(between)palette_cycle_between(colours,1.0f-motion_back()); else palette_cycle_colours(colours);
     if(!page->surface || !palette_cycle_write(page->surface,page->width/256,colours,0) ||
        (opaque->surface && !palette_cycle_write(opaque->surface,opaque->width/256,colours,0xff000000u)))
         palette_cycle.live=FALSE;
+    for(UINT i=0;i<2 && palette_cycle.live;++i) { /* the copies the shade of the scenery picks: they are to turn too */
+        UiHdPage *copy_of=(i?ui_hd_sun_pages:ui_hd_shade_pages)+palette_cycle.slot;
+        DWORD pale[PALETTE_CYCLE_COLOURS];
+        if(!copy_of->surface)continue;
+        ui_hd_scale_saturation((const BYTE *)colours,(BYTE *)pale,4,i?0.91f:0.82f); /* sixteen of them: a picture of four by four */
+        if(!palette_cycle_write(copy_of->surface,copy_of->width/256,pale,0))palette_cycle.live=FALSE;
+    }
 }
 static void initialize_palette_cycle(void) {
     static const BYTE read_entry[]={0x83,0xec,0x08,0x66,0xc7,0x44,0x24,0x00,0x70,0x03};

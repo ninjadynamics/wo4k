@@ -1,6 +1,6 @@
 {
     "format":  1,
-    "output_sha256":  "3c7a217df6bbc6c153a47abca9ace310ed642f7d6301cb56664d993d4c163ad2",
+    "output_sha256":  "c4e004d6d4dea1eafa7f4e5cdcb03bc1a481c6171d4dbe8c854eb2bb2f4a17e2",
     "pc_mds_sha256":  "063523a8cd02a4189b7c87cb3c531513af1b13c6438cd335dcdbe58fe5c3f13a",
     "executables":  [
                         {
@@ -12,6 +12,11 @@
                             "source_sha256":  "f70b5caa39361cd73fbf4f26192f5fe38c9a1c4299bb3388f0334a2ec0b02efd",
                             "source_size":  769024,
                             "patch":  "patches/exe-f70b5caa3936.json"
+                        },
+                        {
+                            "source_sha256":  "3c7a217df6bbc6c153a47abca9ace310ed642f7d6301cb56664d993d4c163ad2",
+                            "source_size":  752128,
+                            "patch":  "patches/exe-3c7a217df6bb.json"
                         }
                     ],
     "audio":  [

@@ -41,6 +41,20 @@ static DWORD refresh_frame;
 static DWORD present_serial; /* every presented frame, menus included */
 static DWORD hd_low_alpha_triangles; /* opaque HD world triangles whose vertex alpha would fail a key test */
 static const BYTE *refresh_last_matrix,*refresh_last_skeleton;
+static BOOL refresh_drawing; /* from the race's clock to the frame's end (frame_motion.c) */
+static const BYTE *motion_skeleton(const BYTE *skeleton);
+static BOOL motion_bird(const BYTE *p,float *x,float *y,float *depth);
+static void palette_cycle_drawn(const char *name);
+static double frame_execute_us,frame_mirror_us; /* what the buffers, and the water's, have taken since that was last asked for */
+static UINT screen_wide,screen_high; /* as it is, and not as the game has it (DDrawCompat) */
+static void ref_reserve(void);
+static void motion_draw_begin(void);
+static void motion_draw_end(void);
+static void motion_hud_begin(void);
+static void motion_hud_end(void);
+static void initialize_frame_motion(void);
+static BOOL motion_frame(void);
+static float motion_back(void);
 static void refresh_ship_delta(int ship,float *delta);
 static BOOL refresh_ship_pose(int ship,float *position,float *nose,float *wing);
 static BYTE *refresh_camera(void);
@@ -54,19 +68,38 @@ static BYTE *refresh_camera(void);
 #define TRACK_GLEAM_TAG 0x574f5447u
 #define SHIP_GLASS_TAG 0x574f5358u
 #define SHIP_HALO_TAG 0x574f5359u
+#define SHIP_BUMP_TAG 0x574f5345u  /* a hull's relief: what stands up in it, lighter, */
+#define SHIP_DENT_TAG 0x574f5346u  /* and a hair towards the light, darker */
 #define ICON_METAL_TAG 0x574f5341u
 #define ICON_GLEAM_TAG 0x574f5342u
 #define ICON_SHINE_TAG 0x574f5343u
 #define SCENE_LIGHT_TAG 0x574f534cu
-#define TRACK_MIRROR_TAG 0x574f5457u
+#define TRACK_MIRROR_TAG 0x574f5457u /* the road's shine, in layers: what it mirrors ... */
+#define TRACK_MIRROR2_TAG 0x574f5458u
+#define TRACK_CLOUD_TAG 0x574f5459u  /* ... where it does */
+#define TRACK_GLOSS_TAG 0x574f545au  /* ... what it is made of */
+#define TRACK_DAMP_TAG 0x574f545bu   /* ... what water darkens */
+#define PUDDLE_TAG 0x574f545du       /* standing water (track_puddles.c): its bed, and what it mirrors of the pictures along the track; */
+#define PUDDLE_FRAME_TAG 0x574f545eu /* of the last frame */
+#define TRACK_RAIL_TAG 0x574f5460u   /* what the rails mirror: rough metal */
+#define RING_TAG 0x574f5461u         /* a drop's rings on the water: the sides that turn from the light, */
+#define RING_LIT_TAG 0x574f5462u     /* and to it */
+#define SCENE_LAMP_TAG 0x574f545fu   /* the lamps in a wall's picture: they are their own light */
+#define SCENE_MIRROR_TAG 0x574f545cu /* what is metal or glass beside it, over its own picture */
+#define RT_OVER_SHADE_TAG 0x574f4f53u /* ... and its picture over them, in the bake's three tones */
+#define RT_OVER_MID_TAG 0x574f4f4du
+#define RT_OVER_SUN_TAG 0x574f4f48u
 /* ship_metal_texture.c: pages by the game's texture handle or slot, 0 where there is none. */
 static DWORD ship_sky_handle,ship_icon_handle,ship_studio_handle;
-static DWORD lm_handle,ref_handle; /* scene_lightmap.c, track_reflect.c */
+static DWORD lm_handle,ref_handle,cloud_handle,puddle_handle,water_handle,rough_handle,ring_handle; /* scene_lightmap.c, track_reflect.c, track_materials.c, track_puddles.c */
+static DWORD mat_gloss_handle(DWORD texture),mat_lamp_handle(DWORD texture);
 static void ship_sky_load(void);
 static void ship_sky_at(float x,float z,float *rgb);
 static DWORD ship_metal_handle(DWORD texture);
 static BOOL ship_metal_ready(UINT slot);
 static DWORD ship_glass_handle(DWORD texture);
+static DWORD ship_relief_handle(DWORD texture);
+static BOOL ship_relief_ready(UINT slot);
 static BOOL ship_glass_ready(UINT slot);
 static BOOL ship_slot_canopy(UINT slot,float u,float v);
 static BOOL ship_page_colour(UINT slot,float u,float v,float *rgb);
@@ -74,7 +107,8 @@ static float ship_exhaust_level(int ship);
 #define PS1_ADD_VERTEX_TAG 0x574f4131u
 /* What each vertex of the buffer being finished is, by its tag, worked out once: the
  * kinds of effect_triangle_kind, then the bake's tones. Other buffers go by the tags. */
-enum { KIND_NONE=0, KIND_TRAIL=2, KIND_SKY=4, KIND_SPRITE=5, KIND_LIGHT=18, KIND_MIRROR=19, KIND_LAST_EFFECT=19, KIND_SHADE=20, KIND_SUN=21, KIND_MID=22, KIND_OTHER=23 };
+enum { KIND_NONE=0, KIND_TRAIL=2, KIND_SKY=4, KIND_SPRITE=5, KIND_LIGHT=18, KIND_MIRROR=19, KIND_MIRROR2=20, KIND_CLOUD=21, KIND_GLOSS=22, KIND_DAMP=23, KIND_PUDDLE=24, KIND_PUDDLE_FRAME=25, KIND_SHEEN=26, KIND_LAMP=27, KIND_BUMP=28, KIND_DENT=29, KIND_RAIL=30, KIND_RING=31, KIND_RING_LIT=32, KIND_LAST_EFFECT=32, KIND_OVER=33, KIND_OVER_SUN=34, KIND_OVER_MID=35, KIND_SHADE=36, KIND_SUN=37, KIND_MID=38, KIND_OTHER=39 };
+#define KIND_BIT(kind) ((kind)==KIND_OTHER?2u:((kind)<32?1u<<(kind):0u)) /* in vertex_kind_mask */
 static BYTE vertex_kind[65536];
 static const void *vertex_kind_of;
 static UINT vertex_kind_count,vertex_kind_mask;
@@ -106,10 +140,19 @@ static void finish_race_ui_effects(void);
 static void ui_hd_finish(void);
 static void ui_hd_presented(void);
 static void hd_world_finish(void);
+static void frame_presented(void);
+/* distance_patch.c: what a frame's batches are, in the order they are drawn, and how to get at them. */
+enum { QUEUE_STAGE_SKY, QUEUE_STAGE_TRACK, QUEUE_STAGE_WATER, QUEUE_STAGE_SOLID, QUEUE_STAGE_UNSEEN, QUEUE_STAGE_ON_TRACK, QUEUE_STAGE_ON_HULLS, QUEUE_STAGE_EFFECTS, QUEUE_STAGES };
+static UINT queue_batch_count(void);
+static void queue_batch_clear(void);
+static void queue_batch_at(UINT i,UINT *stage,DWORD *matrix,UINT *first,UINT *last);
+static void queue_buffer_at(UINT k,DWORD *buffer,DWORD *flags);
+static void queue_beside(int at); /* an entry that stands beside the road */
 static BOOL ui_hd_frame_page(UINT slot);
 static float credits_motion_y;
 static BYTE *render_entries;
 static BOOL initialize_distance(void);
+static BOOL initialize_emit(void);
 static DWORD precise_matrices,scenery_candidates,scenery_visible;
 void wo_render_event(const char *name,DWORD value);
 static BOOL precise_transform(float *out,const BYTE *skeleton,UINT depth);
@@ -160,6 +203,8 @@ static void *hook(UINT rva,const BYTE *expected,UINT n,const void *replacement) 
 #include "backdrop_patch.c"
 #include "rotation_patch.c"
 #include "exhaust_patch.c"
+static void profile_frame(BOOL race);
+static void profile_report(void);
 #include "refresh_patch.c"
 #include "race_ui_patch.c"
 #include "menu_model_motion.c"
@@ -176,8 +221,12 @@ static void *hook(UINT rva,const BYTE *expected,UINT n,const void *replacement) 
 #include "dx_error.c"
 #include "ui_hd.c"
 #include "ship_metal_texture.c"
+#include "track_materials.c"
 #include "scene_lightmap.c"
+#include "light_bake.c"
 #include "track_reflect.c"
+#include "track_puddles.c"
+#include "prop_metal.c"
 #include "credits_patch.c"
 #include "sprite_patch.c"
 #include "hud_layout.c"
@@ -238,7 +287,10 @@ BOOL wo_render_active(void) {return installed;}
 #include "ui_hd_logo.c"
 static void __cdecl quad(float z,const BYTE *p,int blend) {
     if(is_menu_frame(p))draw_menu_frame(z,p,blend);
-    else draw_quad(old_quad,z,p,blend,320,FALSE);
+    else if(motion_bird(p,&particle_motion_x,&particle_motion_y,&z)) { /* solid, and behind what it is behind */
+        BYTE bird[40];copy(bird,p,sizeof(bird));bird[4]=bird[5]=bird[6]=0xc0;
+        draw_quad(old_quad,z,bird,0,320,FALSE);particle_motion_x=particle_motion_y=0;
+    } else draw_quad(old_quad,z,p,blend,320,FALSE);
 }
 static void __cdecl scaled_quad(float z,const BYTE *p,int blend) {
     if(ui_hd_draw_logo(z,p,blend))return;
@@ -265,7 +317,9 @@ static void __cdecl hud(void *ships,int choice,void *config,void *score) {
     BYTE saved_rear_cycle=game[0x8bb90];
     if(refresh_active) {*(DWORD *)(game+0x875a8)=ui_ticks;game[0x8bb90]=(BYTE)(ui_ticks%20);}
     hud_layout_begin(FALSE);
+    motion_hud_begin();
     ++hud_depth;old_hud(ships,choice,config,score);--hud_depth;
+    motion_hud_end();
     hud_layout_finish();
     *(DWORD *)(game+0x875a8)=saved_hud_frame;
     game[0x8bb90]=saved_rear_cycle;
@@ -398,6 +452,7 @@ static BOOL view_cull_scenery; /* the scenery is being queued */
 static void __cdecl render_object(BYTE *object,int mode,BYTE *rgb) {
     update_projection();
     int before=*(int *)(game+0x53f19c);
+    if(object)palette_cycle_drawn((const char *)object);
     old_render_object(object,mode,rgb);
     BOOL is_backdrop = installed && __builtin_return_address(0)==game+0x2bb17;
     if(is_backdrop)capture_backdrop(before);
@@ -501,6 +556,7 @@ void wo_render_initialize(BYTE *image,const WCHAR *root) {
     installed=TRUE;
     update_projection();
     wo_render_event("render_patch_version",44);
+    screen_wide=(UINT)width;screen_high=(UINT)height;ref_reserve();
     wo_render_event("render_display_width",width);wo_render_event("render_display_height",height);
     wo_render_event("render_geometry_width_percent",geometry_width);
     initialize_menu();
@@ -510,7 +566,10 @@ void wo_render_initialize(BYTE *image,const WCHAR *root) {
     initialize_exhaust(settings);
     initialize_rotations(settings);
     initialize_distance();
+    wo_render_event("render_emit",initialize_emit());
+    initialize_puddles();
     initialize_refresh(settings);
+    initialize_frame_motion();
     initialize_movies(root,(UINT)width,(UINT)height);
     initialize_title();
     initialize_train_route();
@@ -522,5 +581,8 @@ void wo_render_initialize(BYTE *image,const WCHAR *root) {
     if(refresh_active)simulation_active=wo_sim_initialize(image);
 }
 
+#include "frame_motion.c"
+#include "profile_sampler.c"
 #include "distance_patch.c"
+#include "emit_patch.c"
 #include "title_overlay.c"

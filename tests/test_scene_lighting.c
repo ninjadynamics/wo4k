@@ -209,12 +209,19 @@ static __attribute__((noinline)) void test_scene_lighting(BYTE *image,const WCHA
             /* Shipped config enables baked RT and Purkinje dynamic saturation (capped <=1.0x). */
             for(UINT s=1;s<SCENE_TRACK_SLOTS;++s) {
                 if(scene_profiles[s].rt_mode==SCENE_RT_OFF || !scene_profiles[s].rt_dynamic_sat)ExitProcess(160);
-                if(s<=8 && scene_profiles[s].rt_track_metal!=1.0f)ExitProcess(391); /* every track's road */
+                if(s<=8 && scene_profiles[s].rt_frosting && scene_profiles[s].rt_track_metal!=1.0f)ExitProcess(391); /* every track's road */
             }
-            /* By slot: Talon's Reach, Sagarmatha (ice), Valparaiso, Phenitia Park, Gare d'Europa (rain), Odessa Keys, Vostok Island, Spilskinanke. */
-            static const float wet[9]={1,1,1,0.9f,0.9f,1.25f,1,1,1};
-            for(UINT s=1;s<=8;++s)if(rt_fabs(scene_profiles[s].rt_track_wet-wet[s])>0.001f || scene_profiles[s].rt_scene_light!=1.0f)ExitProcess(445);
-            if(scene_profiles[2].rt_track_ripple!=0 || scene_profiles[2].rt_track_rough>=scene_profiles[1].rt_track_rough*0.5f || scene_profiles[5].rt_track_ripple<=scene_profiles[6].rt_track_ripple)ExitProcess(446);
+            /* By slot: Talon's Reach, Sagarmatha (ice), Valparaiso (least of all), Phenitia Park, Gare d'Europa (rain), Odessa Keys, Vostok Island, Spilskinanke. */
+            const SceneTrackProfile *shine=scene_profiles;
+            for(UINT s=1;s<=8;++s)if(shine[s].rt_scene_light!=1.0f || shine[s].rt_track_least<=0 || shine[s].rt_track_dry<=0)ExitProcess(445); /* every road keeps some shine */
+            if(shine[5].rt_track_wet<1 || shine[5].rt_track_under!=0 || shine[2].rt_track_ice!=1 || shine[5].rt_track_ice!=0)ExitProcess(446);
+            for(UINT s=1;s<=8;++s) {
+                BOOL damp=s==1 || s==6 || s==8;
+                if(damp && (shine[s].rt_track_wet<0.2f || shine[s].rt_track_wet>0.5f))ExitProcess(445);
+                if((s==3 || s==4 || s==7) && shine[s].rt_track_wet>0.1f)ExitProcess(445);
+                if(s!=3 && shine[s].rt_track_dry<=shine[3].rt_track_dry)ExitProcess(446);
+            }
+            if(shine[2].rt_track_ripple!=0 || shine[2].rt_track_rough>=shine[1].rt_track_rough*0.5f || shine[5].rt_track_ripple<=shine[6].rt_track_ripple)ExitProcess(446);
         }
     }
     /* Verify stray-caster exclusion rules (drones, airships, translucent/water excluded; cliffs/arches kept). */
@@ -408,7 +415,7 @@ static __attribute__((noinline)) void test_scene_lighting(BYTE *image,const WCHA
         for(UINT k=0;k<5;++k){
             BOOL metal=k>=2;LONG px=k==3?500:4500; /* 3: under the roof */
             mp->rt_ship_metal=k==0?0:1;
-            ship_metal_pages[0].handle=k==1?0:88;
+            ship_metal_pages[0].handle=k==1?0:88;ship_relief_pages[0].handle=k==4?99:0;mp->rt_ship_relief=1;
             ((LONG *)(metal_cam+0x14))[0]=-px;((LONG *)(ship_skel+0x14))[0]=px;
             ((LONG *)(ship_skel+0x14))[1]=-100;((LONG *)(ship_skel+0x14))[2]=500;
             for(UINT f=0;f<(k==3?12u:1u);++f){
@@ -427,11 +434,23 @@ static __attribute__((noinline)) void test_scene_lighting(BYTE *image,const WCHA
                hl[0].count!=tris*SHIP_CUTS || render_stage(ship_entries)!=1)ExitProcess(230);
             for(UINT i=0;i<tris*SHIP_PTS;++i)if(hv[i].reserved!=SHIP_METAL_TAG || hv[i].specular || hv[i].color<0xff000000)ExitProcess(231);
             if(k>=3)lum[k-3]=(hv[0].color>>16&255)+(hv[0].color>>8&255)+(hv[0].color&255);
+            UINT relief=0;
             for(int e=1;e<*(int *)(image+0x53f19c);++e){
                 const BYTE *x=ship_entries+e*96;const LitVertex *xv=*(LitVertex *const *)(x+0x48);
+                if(k==4 && (xv[0].reserved==SHIP_DENT_TAG || xv[0].reserved==SHIP_BUMP_TAG)){ /* the darker first, where the hull is, and even where it is flat */
+                    const LitVertex *dv=xv,*bv=*(LitVertex *const *)(x+96+0x48);
+                    if(*(UINT *)(x+0x4c)!=tris*SHIP_PTS || *(UINT *)(x+0x54)!=1 || *(UINT *)(x+0x58) || !ship_metal_owns(xv))ExitProcess(567);
+                    relief+=xv[0].reserved==SHIP_DENT_TAG?1u:10u;
+                    if(xv[0].reserved==SHIP_DENT_TAG)for(UINT i=0;i<tris*SHIP_PTS;++i){
+                        float less=(float)(dv[i].color&255)/255.0f,more=(float)(bv[i].color&255)/255.0f,flat=(1-0.5f*less)*(1+0.5f*more);
+                        if(bv[i].reserved!=SHIP_BUMP_TAG || dv[i].x!=hv[i].x || bv[i].y!=hv[i].y || bv[i].u!=hv[i].u || bv[i].v!=hv[i].v || rt_fabs(flat-1)>0.02f || rt_fabs(dv[i].u-bv[i].u)>RELIEF_STEP*1.001f)ExitProcess(568);
+                    }
+                    continue;
+                }
                 if(*(UINT *)(x+0x54)!=1 || *(UINT *)(x+0x58) || render_stage(x)!=2 || !ship_metal_owns(xv) ||
                    (xv[0].reserved!=SHIP_GLEAM_TAG && xv[0].reserved!=SHIP_MIRROR_TAG && xv[0].reserved!=SHIP_GLASS_TAG && xv[0].reserved!=SHIP_HALO_TAG))ExitProcess(232);
             }
+            if(relief!=(k==4?11u:0u))ExitProcess(569);
         }
         if(lum[1]<=lum[0]+20)ExitProcess(233); /* open sky lights it more than the roof does */
         /* Lightning: the sky flashes as one sheet behind the world, only where the game makes a storm;
@@ -626,6 +645,58 @@ static __attribute__((noinline)) void test_scene_lighting(BYTE *image,const WCHA
             if(seen!=1 || tex!=5 || st[27] || st[29] || st[18]!=2 || st[19]!=2 || st[20]!=2 || st[14]!=1)ExitProcess(238);
             clear_effect_tags((BYTE *)mv,3,FALSE);if(mv[0].reserved)ExitProcess(239);
         }
+        ship_relief_pages[0].handle=0;
+        for(UINT k=0;k<3;++k){ /* its relief, through the rewriter; a page that has none draws nothing */
+            DWORD seen=0,tex=0,st[48];
+            for(UINT i=0;i<48;++i)st[i]=0;
+            st[19]=st[20]=2;st[14]=1;
+            DWORD old=((DWORD *)(image+0xc7910))[0];((DWORD *)(image+0xc7910))[0]=5;ship_relief_pages[0].handle=k==2?0:99;
+            LitVertex mv[3];for(UINT i=0;i<3;++i){mv[i]=(LitVertex){0};mv[i].reserved=k==1?SHIP_BUMP_TAG:SHIP_DENT_TAG;}
+            BYTE in[128];UINT n=scene_test_state(in,18,2);n+=scene_test_state(in+n,1,5);n+=scene_test_triangle(in+n,0,1,2);
+            UINT m=rewrite_effect_material(in,n,metal_out,sizeof(metal_out),0,0,(const BYTE *)mv,3,FALSE);
+            for(UINT at=0;at<m;){
+                UINT c=*(WORD *)(metal_out+at+2);
+                if(metal_out[at]==8)for(UINT i=0;i<c;++i){DWORD s=*(DWORD *)(metal_out+at+4+i*8),val=*(DWORD *)(metal_out+at+8+i*8);if(s==1)tex=val;else if(s<48)st[s]=val;}
+                if(metal_out[at]==3){
+                    ++seen; /* (darker: nothing of its own, what is there less its picture; lighter: as much of what is there) */
+                    if(tex!=99 || st[27]!=1 || st[18]!=6 || st[14]!=0 || st[19]!=(k?9u:1u) || st[20]!=(k?2u:4u))ExitProcess(570);
+                }
+                at+=4+metal_out[at+1]*c;
+            }
+            if(k==2?seen!=0:(seen!=1 || tex!=5 || st[27] || st[18]!=2 || st[19]!=2 || st[20]!=2 || st[14]!=1))ExitProcess(571);
+            if(light_layer(mv[0].reserved))ExitProcess(572); /* a share of what is under it: a flash is in that */
+            clear_effect_tags((BYTE *)mv,3,FALSE);if(mv[0].reserved)ExitProcess(573);
+            ((DWORD *)(image+0xc7910))[0]=old;ship_relief_pages[0].handle=0;
+        }
+        { /* The ways a page runs over a panel, mirrored or not; none where it has no extent. */
+            static ShipMesh wm;
+            wm.pos[0]=rv3(0,0,0);wm.pos[1]=rv3(2,0,0);wm.pos[2]=rv3(0,3,0);
+            wm.uv[0][0]=0;wm.uv[0][1]=0;wm.uv[1][0]=0.5f;wm.uv[1][1]=0;wm.uv[2][0]=0;wm.uv[2][1]=0.5f;
+            ship_mesh_ways(&wm,0);
+            if(rt_fabs(wm.ways[0][0].x-1)>1e-4f || rt_fabs(wm.ways[0][1].y-1)>1e-4f)ExitProcess(574);
+            wm.uv[1][0]=-0.5f;ship_mesh_ways(&wm,0);
+            if(rt_fabs(wm.ways[0][0].x+1)>1e-4f || rt_fabs(wm.ways[0][1].y-1)>1e-4f)ExitProcess(575);
+            wm.uv[1][0]=0;ship_mesh_ways(&wm,0);
+            if(wm.ways[0][0].x || wm.ways[0][1].y)ExitProcess(576);
+        }
+        { /* A thin dark line is cut, a thin light one stands up, as deep in dark paint as in light, and a broad shape is flat. */
+            static float tone[RELIEF_SIZE*RELIEF_SIZE],a[RELIEF_SIZE*RELIEF_SIZE],by[RELIEF_SIZE*RELIEF_SIZE],deep[RELIEF_SIZE*RELIEF_SIZE],tall[RELIEF_SIZE*RELIEF_SIZE];
+            for(UINT y=0;y<RELIEF_SIZE;++y)for(UINT x=0;x<RELIEF_SIZE;++x){
+                float v=x<256?0.8f:0.2f;
+                if(y>=100 && y<102)v*=0.5f;
+                if(y>=200 && y<202)v*=1.8f; /* (a stain is no line) */
+                if(y>=300 && y<360)v*=0.5f;
+                tone[y*RELIEF_SIZE+x]=v;
+            }
+            relief_spread(tone,a,by,1);relief_spread(a,deep,by,-1);relief_spread(tone,a,by,-1);relief_spread(a,tall,by,1);
+            float cut[2]={0,0},up[2]={0,0},plain[2]={0,0},broad[2]={0,0};
+            for(UINT s=0;s<2;++s)for(UINT x=0;x<64;++x){
+                int at=(int)(s?384+x:64+x);
+                cut[s]+=relief_height(tone,tall,deep,at,100)/64;up[s]+=relief_height(tone,tall,deep,at,200)/64;
+                plain[s]+=relief_height(tone,tall,deep,at,50)/64;broad[s]+=relief_height(tone,tall,deep,at,330)/64;
+            }
+            if(cut[0]>plain[0]-0.25f || cut[1]>plain[1]-0.20f || up[0]<plain[0]+0.03f || up[1]<plain[1]+0.03f || rt_fabs(broad[0]-plain[0])>0.05f || rt_fabs(plain[0]-0.5f)>0.05f)ExitProcess(577);
+        }
         /* A canopy's panes are glass, its frame and paint are not. */
         const BYTE pane[4]={255,230,220,255},frame[4]={90,10,5,255},grey[4]={180,180,178,255},red[4]={20,15,150,255},blue[4]={110,50,40,255},orange[4]={20,90,170,255};
         if(ship_canopy_glass(24,pane)<0.95f || ship_canopy_glass(24,frame)>0.05f || ship_canopy_glass(28,grey)<0.95f ||
@@ -707,7 +778,7 @@ static __attribute__((noinline)) void test_scene_lighting(BYTE *image,const WCHA
             float whole=0;
             for(UINT k=0;k<3;++k){
                 mp->rt_track_metal=k?1.0f:0.0f;mp->rt_scene_metal=0;
-                rt_track_level[1]=k==2?2:0;
+                rt_track_level[1]=k==2?1:0;
                 for(UINT i=0;i<RT_GRID_VERTS;++i)rt_track_tags[RT_GRID_VERTS+i]=k==2 && i%RT_GRID>=3?1:0;
                 track_metal_forget();++ui_present_serial;rt_begin_track_frame();
                 for(UINT i=0;i<sizeof(tent);++i)tent[i]=0;
@@ -719,7 +790,7 @@ static __attribute__((noinline)) void test_scene_lighting(BYTE *image,const WCHA
                 }
                 if(!k)continue;
                 const LitVertex *tv=*(LitVertex **)(tent+0x48);const ShadowList *tl=*(ShadowList **)(tent+0x50);UINT tn=*(UINT *)(tent+0x4c);
-                if(tn!=(k==1?81u:288u) || tl[0].count!=128u || *(UINT *)(tent+0x54))ExitProcess(268);
+                if(tn!=(k==1?25u:72u) || tl[0].count!=32u || *(UINT *)(tent+0x54))ExitProcess(268);
                 float area=0;
                 for(UINT i=0;i<tl[0].count;++i){
                     const ShadowTriangle *t3=tl[0].triangles+i;const LitVertex *a=tv+t3->a,*b=tv+t3->b,*c=tv+t3->c;
@@ -742,7 +813,7 @@ static __attribute__((noinline)) void test_scene_lighting(BYTE *image,const WCHA
                     if(*(UINT *)(g+0x4c)!=tn || *(UINT *)(g+0x54)!=1 || render_stage(g)!=2 || render_stage(tent)!=1)ExitProcess(274);
                     for(UINT i=0;i<tn;++i)if(gv[i].reserved!=TRACK_GLEAM_TAG || gv[i].x!=tv[i].x || gv[i].y!=tv[i].y || gv[i].z!=tv[i].z)ExitProcess(275);
                 }
-                if(k==2){UINT tones=0;for(UINT i=0;i<tn;++i)tones|=tv[i].reserved==RT_BAKED_SHADE_TAG?1u:(tv[i].reserved==RT_BAKED_SUN_TAG?2u:4u);if(tones!=7u)ExitProcess(276);}
+                if(k==2){UINT tones=0;for(UINT i=0;i<tn;++i)tones|=tv[i].reserved==RT_BAKED_SHADE_TAG?1u:(tv[i].reserved==RT_BAKED_SUN_TAG?2u:4u);if(tones!=6u)ExitProcess(276);}
             }
             /* The game hands its points over moved by the camera's place: the light is the same, and is there. */
             {
@@ -758,13 +829,13 @@ static __attribute__((noinline)) void test_scene_lighting(BYTE *image,const WCHA
                     *(LitVertex **)(tent+0x48)=moved_src;*(UINT *)(tent+0x4c)=4;*(ShadowList **)(tent+0x50)=tls;*(int *)(image+0x53f19c)=1;
                     rt_subdivide_track_entry(tent,1,1);
                     const LitVertex *mv=*(LitVertex **)(tent+0x48);
-                    if(*(UINT *)(tent+0x4c)!=81u)ExitProcess(288);
-                    for(UINT i=0;i<81;++i){
+                    if(*(UINT *)(tent+0x4c)!=25u)ExitProcess(288);
+                    for(UINT i=0;i<25;++i){
                         if(!round){seen_colour[i]=mv[i].color;if(((mv[i].color^rt_track_colors[RT_GRID_VERTS+12])&0xf8f8f8u))++lit;continue;}
                         for(UINT z=0;z<24;z+=8){int d=(int)(mv[i].color>>z&255)-(int)(seen_colour[i]>>z&255);if(d>2 || d<-2)ExitProcess(289);}
                         if(mv[i].x>tsrc[0].x+4 || mv[i].x<tsrc[0].x-4)ExitProcess(290);
                     }
-                    if(!round && lit<40)ExitProcess(291); /* the metal shows */
+                    if(!round && lit<12)ExitProcess(291); /* the metal shows */
                 }
                 mp->rt_track_shine=keep_sky;
             }

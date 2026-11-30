@@ -46,6 +46,14 @@ JSON recipes in `patches/` describe checksum-guarded executable patches. Setup
 applies them to your own supported game executable; the checked-in recipes
 need no game to build or test.
 
+The patched executable is marked large address aware (one byte of its header):
+the game is a 32-bit program and would otherwise have 2 GB of addresses, which
+DirectDraw's textures use up whatever memory the graphics card has. What an
+earlier release installed is itself a listed source: `exe-3c7a217df6bb.json`
+brings it up to date in place at the next launch. A file `profile.txt` in the
+game folder makes the mod log where the game's thread spends a race
+(`src/runtime/profile_sampler.c`).
+
 `VERSION` labels releases. Push a matching `v<VERSION>` tag after the source
 commit to trigger `.github/workflows/release.yml`. It builds a fresh checkout,
 runs the tests and fuzzers, packages the binaries and attaches the ZIP and

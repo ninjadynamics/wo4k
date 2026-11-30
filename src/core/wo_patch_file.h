@@ -24,6 +24,12 @@ bool wo_patch_apply_file(const char *source, const char *recipe_path, const char
 bool wo_patch_install_executable(const char *source_dir, const char *destination_dir,
                                  const WoJson *manifest, const char *mod_root, WoError *error);
 
+/* Bring an installed executable up to the manifest's: one that is a listed
+ * source (what an earlier release made) is patched in place with its recipe,
+ * and *changed set; any other is left as it is. */
+bool wo_patch_upgrade_executable(const char *path, const WoJson *manifest, const char *mod_root,
+                                 bool *changed, WoError *error);
+
 /* Maintainer helper: write a recipe that turns source into target. */
 bool wo_patch_create(const char *source, const char *target, const char *recipe_path,
                      WoError *error);

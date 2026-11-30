@@ -9,8 +9,10 @@ static ULONG WINAPI light_release(IDirectDrawSurface *s){((LightSurface *)s)->al
 static HRESULT WINAPI light_query(IDirectDrawSurface *s,REFIID i,void **o){*o=&light_texture;return 0;}
 static HRESULT WINAPI light_get_handle(IDirect3DTexture *t,IDirect3DDevice *d,D3DTEXTUREHANDLE *h){*h=7001;return 0;}
 static ULONG WINAPI light_texture_release(IDirect3DTexture *t){return 0;}
+static LightSurface light_small; /* the smaller copies of it, as one */
+static HRESULT WINAPI light_attached(IDirectDrawSurface *s,DDSCAPS *c,IDirectDrawSurface **o){(void)c;light_small=light_surface;light_small.pixels=((LightSurface *)s)->pixels;*o=(IDirectDrawSurface *)&light_small;return 0;}
 static HRESULT WINAPI light_create(IDirectDraw *dd,DDSURFACEDESC *d,IDirectDrawSurface **o,IUnknown *u){
-    static IDirectDrawSurfaceVtbl sv={.QueryInterface=light_query,.Release=light_release,.Lock=light_lock,.Unlock=light_unlock};
+    static IDirectDrawSurfaceVtbl sv={.QueryInterface=light_query,.Release=light_release,.Lock=light_lock,.Unlock=light_unlock,.GetAttachedSurface=light_attached};
     static IDirect3DTextureVtbl tv={.GetHandle=light_get_handle,.Release=light_texture_release};
     if(light_refuses)return E_FAIL;
     ++light_made;

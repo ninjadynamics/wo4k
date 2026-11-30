@@ -12,8 +12,13 @@
 #define LM_VERTS 65535u
 #define LM_TRIS 32768u
 #define LM_MOST 96u          /* texels along a patch, at most */
+#ifdef LB_SAVE /* what is to be kept is worked out better */
+#define LM_RAYS 144u
+#define LM_SUN_RAYS 24u
+#else
 #define LM_RAYS 24u          /* to the sky and the faces around, for a texel */
 #define LM_SUN_RAYS 4u
+#endif
 #define LM_REACH 24000.0f    /* of those rays */
 #define LM_INDOORS (lm_lamp_count ? 0.95f : 1.75f)     /* what a tunnel's own light comes to, next to the sky's */
 #define LM_NEAR 2600.0f      /* closer than this a face darkens what it stands over */
@@ -59,6 +64,7 @@ typedef struct LmLamp { RtVec3 at; float rgb[3], count; } LmLamp;
 static LmLamp lm_lamp[LM_LAMPS];
 static UINT lm_lamp_count;
 
+static void lm_release(void) { ui_hd_release(&lm_page); ui_hd_release(&lm_spare); }
 static void lm_forget(void) {
     lm_valid = FALSE;
     lm_handle = 0;
@@ -293,6 +299,8 @@ static UINT lm_span(float length, float texel) {
     if (w >= 5) w |= 1u; /* from five on every other is traced */
     return w > LM_MOST ? LM_MOST - 1u : w;
 }
+static float lm_lamp_fine = 1.0f;  /* so much the finer are the patches with lamps in their pictures */
+static BYTE *lm_lamp_faces;        /* and these are they */
 static BOOL lm_place(float scale) {
     static WORD order_of[LM_FACES];
     UINT start[LM_MOST + 2];
@@ -312,6 +320,7 @@ static BOOL lm_place(float scale) {
         f->near_by = f->rough / (1.0f + d * d * (1.0f / (6000.0f * 6000.0f)));
         if (f->object == 0xffff) d = 0;
         float texel = (76.0f + 0.016f * d) * scale;
+        if (lm_lamp_faces && lm_lamp_faces[i]) texel /= lm_lamp_fine;
         RtVec3 a = rv3_sub(f->p[1], f->p[0]), b = rv3_sub(f->p[2], f->p[0]);
         float la = light_sqrt(rv3_dot(a, a)), lb = light_sqrt(rv3_dot(b, b));
         if (f->corners == 4) {
@@ -787,11 +796,7 @@ static void lm_build_verts(void) {
 }
 /* After the bake of the track and its scenery: this takes over the scenery's faces.
  * FALSE leaves the scenery with its corners' colours. */
-static BOOL lm_bake(const SceneTrackProfile *p, UINT sets) {
-    lm_forget();
-    if (p->rt_scene_light <= 0 || !*(void **)(game + 0xc8d10) || !lm_pools() || !rt_road_count || !distance_active) return FALSE;
-    lm_profile = p;
-    BOOL night = p->rt_mode == SCENE_RT_NIGHT_LOCAL;
+static BOOL lm_layout(UINT sets) {
     lm_collect(sets);
     if (!lm_face_count) return FALSE;
     if (!lm_meet()) return FALSE;
@@ -807,6 +812,14 @@ static BOOL lm_bake(const SceneTrackProfile *p, UINT sets) {
     for (UINT i = 0; i < lm_scene_faces; ++i) {
         if (!lm_object[lm_faces[i].object].faces++) lm_object[lm_faces[i].object].face = i;
     }
+    return TRUE;
+}
+static BOOL lm_bake(const SceneTrackProfile *p, UINT sets) {
+    lm_forget();
+    if (p->rt_scene_light <= 0 || !*(void **)(game + 0xc8d10) || !lm_pools() || !rt_road_count || !distance_active) return FALSE;
+    lm_profile = p;
+    BOOL night = p->rt_mode == SCENE_RT_NIGHT_LOCAL;
+    if (!lm_layout(sets)) return FALSE;
     lm_collect_road();
     float scale = 1.0f;
     UINT tries = 0;

@@ -1,8 +1,9 @@
 /* The upscaled textures (assets/hd), made on the player's computer.
  *
- * Setup's "Upscale textures" makes, from the pictures as the game has them
- * (wobble/textures/originals, which the deband step keeps whatever its
- * choices: upscaling does not depend on debanding), a picture four times the
+ * Setup's "Upscale textures" makes, from the pictures the deband step keeps
+ * for it (wobble/textures/smoothed: as the game has them, whatever is shown of
+ * their debanded copies, but with ramps for the bands of their few colours,
+ * which the light in the game would else bring out), a picture four times the
  * size of each with the neural upscaler (core/wo_upscale.h), under the same
  * name: the HD artwork step uses a PNG of assets/hd wherever authored
  * artwork has none of that name (or is switched off). Left out are the

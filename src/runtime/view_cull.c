@@ -1,9 +1,10 @@
 /* What the race's camera can see. The whole track is queued, every frame; what lies
  * wholly outside the view cannot show, so it is left out before it is copied, lit,
  * transformed and clipped. Tests are of spheres round things, a little generous. */
-typedef struct ViewCull { float cam[16], x, xr, y, yr; DWORD serial; BOOL valid; } ViewCull; /* camera space: |x| <= z * x */
+typedef struct ViewCull { float cam[16], x, xr, y, yr, water[4]; DWORD serial; BOOL valid, mirrors; } ViewCull; /* camera space: |x| <= z * x */
 static ViewCull view_cull;
 static BOOL view_cull_off; /* for the tests */
+static BOOL water_plane(const float *cam,float *plane); /* track_puddles.c: in camera space */
 static BOOL precise_transform(float *out,const BYTE *skeleton,UINT depth);
 static float light_sqrt(float x);
 static DWORD ui_present_serial;
@@ -19,6 +20,7 @@ static void view_cull_begin(const BYTE *camera) {
     view_cull.y=view[10]/(2*vy)*1.04f;
     view_cull.xr=light_sqrt(1+view_cull.x*view_cull.x);
     view_cull.yr=light_sqrt(1+view_cull.y*view_cull.y);
+    view_cull.mirrors=water_plane(view_cull.cam,view_cull.water);
     view_cull.valid=TRUE;
 }
 /* For what may be drawn before the track is. */
@@ -27,6 +29,13 @@ static void view_cull_now(void) {if(view_cull.serial!=ui_present_serial+1u)view_
 static BOOL view_misses(float x,float y,float z,float r) {
     if(!view_cull.valid)return FALSE;
     r=r*1.02f+0.05f;
+    float ax=x<0?-x:x,ay=y<0?-y:y;
+    if(!(z < -r || ax-view_cull.x*z>r*view_cull.xr || ay-view_cull.y*z>r*view_cull.yr))return FALSE;
+    if(!view_cull.mirrors)return TRUE;
+    /* In the water, which shows what is over the view. */
+    const float *w=view_cull.water;
+    float k=2*(x*w[0]+y*w[1]+z*w[2]+w[3]);
+    x-=k*w[0];y-=k*w[1];z-=k*w[2];
     if(x<0)x=-x;
     if(y<0)y=-y;
     return z < -r || x-view_cull.x*z>r*view_cull.xr || y-view_cull.y*z>r*view_cull.yr;

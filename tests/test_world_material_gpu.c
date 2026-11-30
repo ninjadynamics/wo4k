@@ -15,9 +15,47 @@ static DWORD material_pixel_at(IDirectDrawSurface7 *surface,UINT x) {
     surface->lpVtbl->Unlock(surface,0);return pixel;
 }
 static DWORD material_pixel(IDirectDrawSurface7 *surface){return material_pixel_at(surface,32);}
+/* The water's copy of the frame (track_puddles.c): what was drawn comes back as a picture, and
+ * is drawn with in the same frame's next scene. */
+static void test_puddle_gpu(IDirectDraw7 *dd,IDirect3DDevice7 *device,IDirectDrawSurface7 *target){
+    IDirectDrawSurface7 *texture=0;DDSURFACEDESC2 of={0},desc={0};of.dwSize=desc.dwSize=sizeof(desc);
+    material_check(target->lpVtbl->GetSurfaceDesc(target,&of),585);
+    desc.dwFlags=DDSD_CAPS|DDSD_WIDTH|DDSD_HEIGHT|DDSD_PIXELFORMAT;desc.dwWidth=desc.dwHeight=128;
+    desc.ddsCaps.dwCaps=DDSCAPS_TEXTURE|DDSCAPS_VIDEOMEMORY;desc.ddpfPixelFormat=of.ddpfPixelFormat;
+    material_check(dd->lpVtbl->CreateSurface(dd,&desc,&texture,0),586);
+    device->lpVtbl->SetRenderState(device,D3DRENDERSTATE_ZENABLE,0);device->lpVtbl->SetRenderState(device,D3DRENDERSTATE_CULLMODE,1);
+    device->lpVtbl->SetRenderState(device,D3DRENDERSTATE_ALPHABLENDENABLE,0);
+    for(UINT round=0;round<3;++round){ /* again and again, as a race does */
+        TLVertex q[4]={{32,0,.5f,1,0xff906030,0,0,0},{64,0,.5f,1,0xff906030,0,1,0},{32,64,.5f,1,0xff906030,0,0,1},{64,64,.5f,1,0xff906030,0,1,1}};
+        for(UINT i=0;i<4;++i)q[i].color=round==1?0xff305090u:0xff906030u;
+        device->lpVtbl->SetTexture(device,0,0);
+        device->lpVtbl->SetTextureStageState(device,0,D3DTSS_COLOROP,D3DTOP_SELECTARG1);device->lpVtbl->SetTextureStageState(device,0,D3DTSS_COLORARG1,D3DTA_DIFFUSE);
+        material_check(device->lpVtbl->Clear(device,0,0,D3DCLEAR_TARGET,0x00205020,1,0),587);
+        material_check(device->lpVtbl->BeginScene(device),588);
+        material_check(device->lpVtbl->DrawPrimitive(device,D3DPT_TRIANGLESTRIP,D3DFVF_TLVERTEX,q,4,0),589);
+        material_check(device->lpVtbl->EndScene(device),590);
+        material_check(texture->lpVtbl->Blt(texture,0,target,0,DDBLT_WAIT,0),591);
+        material_check(device->lpVtbl->BeginScene(device),592);
+        /* The left half, from what is on the right: lighter by it. */
+        for(UINT i=0;i<4;++i){q[i].x-=32.0f;q[i].color=0xffffffffu;q[i].u=0.75f;q[i].v=0.5f;}
+        device->lpVtbl->SetTexture(device,0,texture);
+        device->lpVtbl->SetTextureStageState(device,0,D3DTSS_COLOROP,D3DTOP_MODULATE);device->lpVtbl->SetTextureStageState(device,0,D3DTSS_COLORARG1,D3DTA_TEXTURE);device->lpVtbl->SetTextureStageState(device,0,D3DTSS_COLORARG2,D3DTA_DIFFUSE);
+        device->lpVtbl->SetRenderState(device,D3DRENDERSTATE_ALPHABLENDENABLE,1);device->lpVtbl->SetRenderState(device,D3DRENDERSTATE_SRCBLEND,2);device->lpVtbl->SetRenderState(device,D3DRENDERSTATE_DESTBLEND,2);
+        material_check(device->lpVtbl->DrawPrimitive(device,D3DPT_TRIANGLESTRIP,D3DFVF_TLVERTEX,q,4,0),593);
+        material_check(device->lpVtbl->EndScene(device),594);
+        device->lpVtbl->SetRenderState(device,D3DRENDERSTATE_ALPHABLENDENABLE,0);
+        DWORD left=material_pixel_at(target,16),right=material_pixel_at(target,48);
+        if(right!=(round==1?0x305090u:0x906030u))ExitProcess(595);
+        int want[3]={0x20+(round==1?0x30:0x90),0x50+(round==1?0x50:0x60),0x20+(round==1?0x90:0x30)};
+        for(UINT k=0;k<3;++k){int c=(int)(left>>(16-8*k)&255);if(c<want[k]-3 || c>want[k]+3)ExitProcess(596);}
+    }
+    device->lpVtbl->SetTexture(device,0,0);texture->lpVtbl->Release(texture);
+    DWORD record[2]={596,0},written;if(material_report!=INVALID_HANDLE_VALUE)WriteFile(material_report,record,sizeof(record),&written,0);
+}
 #include "test_sprite_blend.c"
 #include "test_ps1_sprites.c"
 #include "test_scene_light_gpu.c"
+#include "test_track_reflect_gpu.c"
 #include "test_hd_regions_gpu.c"
 #include "test_palette_cycle.c"
 static void test_world_material_gpu(void) {
@@ -47,6 +85,7 @@ static void test_world_material_gpu(void) {
     for(UINT y=0;y<2;++y)for(UINT x=0;x<2;++x)*(DWORD *)((BYTE *)lock.lpSurface+y*lock.lPitch+x*4)=0x00906030;
     texture->lpVtbl->Unlock(texture,0);
     D3DVIEWPORT7 viewport={0,0,64,64,0,1};material_check(device->lpVtbl->SetViewport(device,&viewport),181);
+    test_puddle_gpu(dd,device,target);
     device->lpVtbl->SetTexture(device,0,texture);
     device->lpVtbl->SetTextureStageState(device,0,D3DTSS_COLOROP,D3DTOP_MODULATE);
     device->lpVtbl->SetTextureStageState(device,0,D3DTSS_COLORARG1,D3DTA_TEXTURE);
@@ -131,6 +170,7 @@ static void test_world_material_gpu(void) {
     test_sprite_blend_gpu(dd,device,target,&desc);
     test_ps1_blending_gpu(dd,device,target,&desc);
     test_scene_light_gpu(dd,device,target,&desc);
+    test_track_reflect_gpu(dd,device,target,&desc);
     test_hd_world_gpu(dd,device,target,&desc);
     test_palette_cycle_gpu(dd,device,target,&desc);
     DWORD pixels[8]={0x2097,before,opaque,foliage,native_keyed,broken_keyed,fixed_keyed,edge},written;

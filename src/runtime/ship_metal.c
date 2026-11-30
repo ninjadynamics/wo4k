@@ -53,7 +53,7 @@ static LitVertex *ship_metal_alloc(UINT count) {
 #define SHIP_CUTS 13u
 #define SHIP_EDGE_AT 0.22f
 #define SHIP_BORDER 0.14f
-#define SHIP_MESH_MODELS 40u
+#define SHIP_MESH_MODELS 56u
 #define SHIP_MESH_TRIS 200u  /* a ship's; */
 #define ICON_MESH_TRIS 416u  /* a menu icon's */
 #define SHIP_MESH_CANOPY 40u
@@ -65,15 +65,20 @@ typedef struct ShipMesh {
     UINT count;
     DWORD sum, used;
     float round;
-    BOOL usable, fine_fits, icon;
+    BOOL usable, fine_fits, icon, prop;
     UINT tris, canopy_count, sets, glass_slot;
     float reach; /* of its farthest point */
+    RtVec3 mid; float radius; /* a prop's; and what of it is no metal, with the model's own points: */
+    UINT rest;
+    ShadowTriangle rest_tris[ICON_MESH_TRIS];
+    ShadowList rest_lists[32];
     RtVec3 face[ICON_MESH_TRIS];
     BYTE slot[ICON_MESH_TRIS], canopy[ICON_MESH_TRIS];
     WORD canopy_tri[SHIP_MESH_CANOPY];
     RtVec3 pos[SHIP_MESH_POINTS], normal[SHIP_MESH_POINTS];
     float uv[SHIP_MESH_POINTS][2], open[SHIP_MESH_POINTS];
     BYTE paint[SHIP_MESH_POINTS][3]; /* an icon's colours */
+    RtVec3 ways[ICON_MESH_TRIS][2]; /* the ways its page runs over it, along and down; none where it does not */
     ShadowTriangle coarse[ICON_MESH_TRIS], fine[ICON_MESH_TRIS * SHIP_CUTS];
     ShadowTriangle canopy_coarse[SHIP_MESH_CANOPY], canopy_fine[SHIP_MESH_CANOPY * SHIP_CUTS];
     ShadowList lists[2][32], canopy_lists[2][32], glass_lists[2][32];
@@ -233,15 +238,17 @@ static void icon_paint(ShipMesh *m, UINT b, const LitVertex *const *c, BOOL plai
         m->uv[b + k][1] = az >= ax && az >= ay ? p.y : p.z;
     }
 }
+static const RtScnObjRef *ship_prop_ref; /* whose mesh is being cut */
+static BOOL prop_takes(const RtScnObjRef *ref, UINT slot, UINT sets, const LitVertex *const *c, const WORD *v);
 static BOOL ship_mesh_geometry(ShipMesh *m) {
     const ShadowList *lists = m->model;
     float scale = 1;
-    m->tris = m->canopy_count = 0;
+    m->tris = m->canopy_count = m->rest = 0;
     m->usable = FALSE;
     m->fine_fits = TRUE;
     m->sets = *(const WORD *)(game + 0xc8620) + 1u;
     if (!lists || m->sets > 32) return FALSE;
-    if (m->icon) {
+    if (m->icon || m->prop) {
         float far_off = 0.0001f;
         for (UINT v = 0; v < m->count; ++v) { RtVec3 p = ship_lit_pos(m->verts + v); float d = rv3_dot(p, p); if (d > far_off) far_off = d; }
         scale = 1.6f / light_sqrt(far_off);
@@ -251,13 +258,21 @@ static BOOL ship_mesh_geometry(ShipMesh *m) {
         m->canopy_lists[k][s].count = 0; m->canopy_lists[k][s].triangles = 0;
         m->glass_lists[k][s].count = 0; m->glass_lists[k][s].triangles = 0;
     }
+    for (UINT s = 0; s < 32; ++s) { m->rest_lists[s].count = 0; m->rest_lists[s].triangles = 0; }
     for (UINT s = 0; s < m->sets; ++s) {
         const ShadowTriangle *t = lists[s].triangles;
         UINT first = m->tris;
+        m->rest_lists[s].triangles = m->rest_tris + m->rest;
         for (UINT i = 0; t && i < lists[s].count; ++i) {
             if (t[i].a >= m->count || t[i].b >= m->count || t[i].c >= m->count) continue;
-            if (m->tris >= (m->icon ? ICON_MESH_TRIS : SHIP_MESH_TRIS)) return FALSE; /* not a ship: leave it as it is */
             const LitVertex *c[3] = {m->verts + t[i].a, m->verts + t[i].b, m->verts + t[i].c};
+            WORD corners[3] = {t[i].a, t[i].b, t[i].c};
+            if (m->prop && !prop_takes(ship_prop_ref, s, m->sets, c, corners)) {
+                if (m->rest >= ICON_MESH_TRIS) return FALSE;
+                m->rest_tris[m->rest++] = t[i]; ++m->rest_lists[s].count;
+                continue;
+            }
+            if (m->tris >= (m->icon || m->prop ? ICON_MESH_TRIS : SHIP_MESH_TRIS)) return FALSE; /* not a ship: leave it as it is */
             UINT n = m->tris, b = n * SHIP_PTS;
             float cu = 0, cv = 0;
             for (UINT k = 0; k < 3; ++k) {
@@ -265,7 +280,7 @@ static BOOL ship_mesh_geometry(ShipMesh *m) {
                 m->uv[b + k][0] = c[k]->u; m->uv[b + k][1] = c[k]->v;
                 cu += c[k]->u / 3.0f; cv += c[k]->v / 3.0f;
             }
-            if (m->icon) icon_paint(m, b, c, s + 1 == m->sets, scale);
+            if (m->icon || (m->prop && s + 1 == m->sets)) icon_paint(m, b, c, s + 1 == m->sets, scale);
             for (UINT k = 0; k < 3; ++k) {
                 UINT e = (k + 1) % 3, o = (k + 2) % 3;
                 float w[3];
@@ -280,7 +295,7 @@ static BOOL ship_mesh_geometry(ShipMesh *m) {
                 m->pos[b + 4 + k * 2] = rv3_add(m->pos[b + e], rv3_mul(rv3_sub(m->pos[b + k], m->pos[b + e]), SHIP_EDGE_AT));
             }
             m->slot[n] = (BYTE)s;
-            m->canopy[n] = !m->icon && ship_slot_canopy(s, cu, cv) ? 1 : 0;
+            m->canopy[n] = !m->icon && !m->prop && ship_slot_canopy(s, cu, cv) ? 1 : 0;
             ship_split(m->coarse + n, m->fine + n * SHIP_CUTS, b);
             if (m->canopy[n] && m->canopy_count < SHIP_MESH_CANOPY) {
                 UINT g = m->canopy_count++;
@@ -393,6 +408,18 @@ static void ship_mesh_edges(ShipMesh *m, UINT t) {
         m->open[base + 9 + k] = m->open[base + k] * (1.0f - 2.0f * SHIP_BORDER) + (m->open[base + e] + m->open[base + (k + 2) % 3]) * SHIP_BORDER;
     }
 }
+/* Along a panel, the way its picture's u and v grow. */
+static void ship_mesh_ways(ShipMesh *m, UINT t) {
+    UINT b = t * SHIP_PTS;
+    RtVec3 e1 = rv3_sub(m->pos[b + 1], m->pos[b]), e2 = rv3_sub(m->pos[b + 2], m->pos[b]);
+    float u1 = m->uv[b + 1][0] - m->uv[b][0], v1 = m->uv[b + 1][1] - m->uv[b][1], u2 = m->uv[b + 2][0] - m->uv[b][0], v2 = m->uv[b + 2][1] - m->uv[b][1];
+    float det = u1 * v2 - u2 * v1;
+    m->ways[t][0] = m->ways[t][1] = rv3(0, 0, 0);
+    if (rt_fabs(det) < 1e-7f) return;
+    float turn = det < 0 ? -1.0f : 1.0f;
+    m->ways[t][0] = rv3_norm(rv3_mul(rv3_sub(rv3_mul(e1, v2), rv3_mul(e2, v1)), turn));
+    m->ways[t][1] = rv3_norm(rv3_mul(rv3_sub(rv3_mul(e2, u1), rv3_mul(e1, u2)), turn));
+}
 static void ship_mesh_build(ShipMesh *m) {
     if (!ship_mesh_geometry(m)) return;
     for (UINT t = 0; t < m->tris; ++t) ship_node_tris[t] = (WORD)t;
@@ -402,6 +429,7 @@ static void ship_mesh_build(ShipMesh *m) {
     for (UINT t = 0; t < m->tris; ++t) ship_mesh_faces(m, t);
     for (UINT t = 0; t < m->tris; ++t) ship_mesh_corners(m, t);
     for (UINT t = 0; t < m->tris; ++t) ship_mesh_edges(m, t);
+    for (UINT t = 0; t < m->tris; ++t) ship_mesh_ways(m, t);
     float reach = 0;
     for (UINT i = 0; i < m->tris * SHIP_PTS; ++i) { float d = rv3_dot(m->pos[i], m->pos[i]); if (d > reach) reach = d; }
     m->reach = light_sqrt(reach);
@@ -420,7 +448,7 @@ static ShipMesh *ship_mesh_of(const BYTE *object, const LitVertex *verts, UINT c
     ShipMesh *m = 0;
     for (UINT i = 0; i < SHIP_MESH_MODELS; ++i) {
         ShipMesh *e = ship_meshes + i;
-        if (e->model == model && e->verts == verts && e->count == count && e->sum == sum && e->round == round && e->icon == icon) {
+        if (e->model == model && e->verts == verts && e->count == count && e->sum == sum && e->round == round && e->icon == icon && !e->prop) {
             e->used = ui_present_serial;
             return e->usable ? e : 0;
         }
@@ -431,15 +459,50 @@ static ShipMesh *ship_mesh_of(const BYTE *object, const LitVertex *verts, UINT c
         ship_mesh_built = ui_present_serial + 1u;
     }
     m->model = model; m->verts = verts; m->count = count; m->sum = sum; m->round = round; m->used = ui_present_serial;
-    m->icon = icon;
+    m->icon = icon; m->prop = FALSE;
     ship_mesh_build(m);
     return m->usable ? m : 0;
 }
+/* A prop's: one for all that are alike, wherever their points lie. */
+static ShipMesh *ship_mesh_prop(const BYTE *object, const LitVertex *verts, UINT count, const RtScnObjRef *ref, BOOL now) {
+    const ShadowList *model = *(const ShadowList *const *)(object + 0x1c);
+    UINT sets = *(const WORD *)(game + 0xc8620) + 1u;
+    DWORD sum = count;
+    if (!model || sets > 32) return 0;
+    for (UINT v = 0; v < count; ++v) {
+        const DWORD *w = (const DWORD *)(verts + v);
+        sum = (sum ^ w[0] ^ w[1] * 3u ^ w[2] * 7u ^ w[6] * 11u ^ w[7] * 13u) * 16777619u;
+    }
+    for (UINT s = 0; s < sets; ++s) sum = (sum ^ model[s].count) * 16777619u;
+    ShipMesh *m = 0;
+    for (UINT i = 0; i < SHIP_MESH_MODELS; ++i) {
+        ShipMesh *e = ship_meshes + i;
+        if (e->prop && e->count == count && e->sum == sum) { e->used = ui_present_serial; return e->usable ? e : 0; }
+        if (!m || (m->count && (!e->count || ui_present_serial - e->used > ui_present_serial - m->used))) m = e;
+    }
+    if (!now) {
+        if (ship_mesh_built == ui_present_serial + 1u) return 0;
+        ship_mesh_built = ui_present_serial + 1u;
+    }
+    m->model = model; m->verts = verts; m->count = count; m->sum = sum; m->round = 0.6f; m->used = ui_present_serial;
+    m->icon = FALSE; m->prop = TRUE;
+    ship_prop_ref = ref;
+    ship_mesh_build(m);
+    ship_prop_ref = 0;
+    if (!m->usable) return 0;
+    RtVec3 lo = rv3(1e30f, 1e30f, 1e30f), hi = rv3(-1e30f, -1e30f, -1e30f);
+    for (UINT t = 0; t < m->tris * SHIP_PTS; ++t) { lo = rv3_min(lo, m->pos[t]); hi = rv3_max(hi, m->pos[t]); }
+    RtVec3 half = rv3_mul(rv3_sub(hi, lo), 0.5f);
+    m->mid = rv3_mul(rv3_add(lo, hi), 0.5f);
+    m->radius = light_sqrt(rv3_dot(half, half));
+    return m;
+}
+static void ship_mesh_forget_props(void) { for (UINT i = 0; i < SHIP_MESH_MODELS; ++i) if (ship_meshes[i].prop) { ship_meshes[i].prop = FALSE; ship_meshes[i].count = 0; ship_meshes[i].model = 0; ship_meshes[i].usable = FALSE; } }
 static ShipMesh *ship_mesh(const BYTE *object, const LitVertex *verts, UINT count, float round) {
     return ship_mesh_of(object, verts, count, round, FALSE);
 }
 static BOOL ship_mesh_pages(const ShipMesh *m) {
-    for (UINT s = 0; s < m->sets; ++s) if (m->lists[0][s].count && !(m->icon && s + 1 == m->sets ? ship_icon_handle != 0 : ship_metal_ready(s))) return FALSE;
+    for (UINT s = 0; s < m->sets; ++s) if (m->lists[0][s].count && !((m->icon || m->prop) && s + 1 == m->sets ? ship_icon_handle != 0 : ship_metal_ready(s))) return FALSE;
     return TRUE;
 }
 
@@ -450,7 +513,8 @@ static BOOL ship_mesh_pages(const ShipMesh *m) {
 #define SHIP_RAYS 64u
 #define SHIP_SH 9u
 typedef struct ShipProbe { float light[SHIP_RAYS][3], sh[SHIP_SH][4]; UINT at; DWORD serial; BOOL valid; RtVec3 pos; } ShipProbe;
-static ShipProbe ship_probe[17]; /* 15: the menus' ship, 16: their icons */
+#define PROP_SLOTS 24u
+static ShipProbe ship_probe[17 + PROP_SLOTS]; /* 15: the menus' ship, 16: their icons, then what else moves (prop_metal.c) */
 static RtVec3 ship_ray[SHIP_RAYS];
 static float ship_ray_sh[SHIP_RAYS][SHIP_SH];
 static const float ship_band[SHIP_SH] = {1, 0.88f, 0.88f, 0.88f, 0.62f, 0.62f, 0.62f, 0.62f, 0.62f};
@@ -560,9 +624,10 @@ static void ship_scenery_colours(void) {
 #define FIELD_HALF_WIDTH 250.0f
 #define FIELD_HALF_LENGTH 380.0f
 typedef struct ShipField { float light[FIELD_CELLS][4], near_by[FIELD_CELLS][4], now[FIELD_CELLS][4]; UINT at; BOOL valid; RtVec3 pos; } ShipField; /* tints, and the sun; followed in two steps, so it sets off gently */
-static ShipField ship_field[15];
+static ShipField ship_field[15 + PROP_SLOTS];
 static void ship_probes_reset(void) {
     for (UINT i = 0; i < 15; ++i) ship_probe[i].valid = ship_field[i].valid = FALSE;
+    for (UINT i = 0; i < PROP_SLOTS; ++i) ship_probe[17 + i].valid = ship_field[15 + i].valid = FALSE;
     for (UINT f = 0; ship_face_tint && f < SCENE_TRACK_MAX_FACES; ++f) ship_face_tint[f][0] = -1.0f;
 }
 static void ship_radiance(const SceneTrackProfile *p, RtVec3 o, RtVec3 d, float *rgb) {
@@ -621,6 +686,9 @@ typedef struct ShipShade {
     float cell[FIELD_CELLS][4]; /* the light across the hull, and the sun: ship_field_update */
     float sun_weight;   /* how far the sun and its shadows show on the metal */
     RtVec3 sun_dir;
+    float relief;       /* how deep its panels are cut */
+    float lean[2];      /* the light at the point last shaded, along its page */
+    float glances;      /* and how much of what is seen there is thrown back by it, and not its paint */
 } ShipShade;
 static RtVec3 ship_to_world(const ShipShade *s, RtVec3 v) { /* camera space, Y-down, to the world, Y-up */
     const float *t = s->turn;
@@ -749,7 +817,7 @@ static __inline__ __m128 ship_shown_rgb(__m128 l) { /* ship_shown of each */
     return _mm_add_ps(a, _mm_mul_ps(_mm_sub_ps(b, a), _mm_sub_ps(q, _mm_cvtepi32_ps(i))));
 }
 static void ship_shown_ready(void) { if (ship_shown_table[1024] == 0) ship_shown(0); }
-static BOOL ship_shade_point(const ShipShade *s, const ShipMesh *m, UINT v, LitVertex *hull, LitVertex *gleam, LitVertex *mirror, LitVertex *glass) {
+static BOOL ship_shade_point(ShipShade *s, const ShipMesh *m, UINT v, LitVertex *hull, LitVertex *gleam, LitVertex *mirror, LitVertex *glass) {
     const float *x = s->m;
     RtVec3 p = m->pos[v], n = m->normal[v];
     RtVec3 rel = rv3_mul(ship_to_world(s, rv3(p.x * x[0] + p.y * x[4] + p.z * x[8] + x[12],
@@ -777,9 +845,10 @@ static BOOL ship_shade_point(const ShipShade *s, const ShipMesh *m, UINT v, LitV
     float graze = 1.0f - ndv, rim = 1.0f + 0.18f * graze * graze * graze;
     /* Metal shows where it looks: up into the lit roof or sky, across at a darker
      * horizon, down at the track. Smooth in the mirrored direction, so it slides. */
-    float across = R.y * R.y, look = 0.45f + 1.35f * light_smoothstep(-0.05f, 0.90f, R.y) - 0.24f / (1.0f + across * 40.0f);
+    float across = R.y * R.y, look = 0.45f + 1.35f * s->shine * light_smoothstep(-0.05f, 0.90f, R.y) - 0.24f * s->shine / (1.0f + across * 40.0f); /* shinier: what it mirrors stands out more, its paint is as bright */
     if (m->icon) look = 1.12f + 0.75f * light_smoothstep(-0.30f, 0.95f, R.y); /* there is no horizon in a studio */
     l = _mm_mul_ps(_mm_mul_ps(_mm_mul_ps(_mm_mul_ps(_mm_add_ps(_mm_set1_ps(0.05f), _mm_mul_ps(env, _mm_set1_ps(look))), _mm_set1_ps(s->metal)), _mm_set1_ps(0.30f + 0.70f * open)), _mm_set1_ps(rim)), _mm_set1_ps(1.48f)); /* its page is as dark as the paint: the light is not */
+    RtVec3 from_light = rv3(0, 0.30f + 0.70f * _mm_cvtss_f32(_mm_shuffle_ps(env, env, _MM_SHUFFLE(1, 1, 1, 1))), 0); /* most of it is overhead */
     /* Highlights as a rough metal shows them: broad and soft. */
     for (UINT i = 0; i < s->light_count; ++i) {
         const ShipLight *k = s->lights + i;
@@ -809,10 +878,26 @@ static BOOL ship_shade_point(const ShipShade *s, const ShipMesh *m, UINT v, LitV
         if (k->sun) { spec *= sun_here; e = sun_here; }
         __m128 rgb = rgb_load(k->rgb);
         lit = _mm_add_ps(lit, _mm_mul_ps(rgb, _mm_set1_ps(spec)));
+        from_light = rv3_add(from_light, rv3_mul(to, k->rgb[1] * e * (k->sun ? 1.0f : 0.7f)));
         if (glass) { /* a pane's own: small and bright */
             float g2 = 1.0f - nh * nh * (1.0f - 0.0035f);
             float shine = ndl * (0.0035f * 0.318310f / (g2 * g2)) * 0.0030f * e * s->shine;
             pane = _mm_add_ps(pane, _mm_mul_ps(rgb, _mm_set1_ps(shine)));
+        }
+    }
+    if (s->relief > 0) {
+        float thrown[4], paint[4];
+        _mm_storeu_ps(thrown, lit); _mm_storeu_ps(paint, l);
+        float a = thrown[0] + 2.0f * thrown[1] + thrown[2], b = paint[0] + 2.0f * paint[1] + paint[2];
+        s->glances = a / (a + 0.55f * b + 0.02f);
+        /* What leans to the light mirrors more of it: which way that is, on the page. */
+        const RtVec3 *way = m->ways[v / SHIP_PTS];
+        RtVec3 to = rv3_norm(from_light);
+        for (UINT q = 0; q < 2; ++q) {
+            RtVec3 w = way[q];
+            w = ship_to_world(s, rv3(w.x * x[0] + w.y * x[4] + w.z * x[8], w.x * x[1] + w.y * x[5] + w.z * x[9], w.x * x[2] + w.y * x[6] + w.z * x[10]));
+            float l2 = rv3_dot(w, w);
+            s->lean[q] = l2 > 1e-12f ? rv3_dot(w, to) / light_sqrt(l2) : 0;
         }
     }
     /* The sun on the sides that face it, and the shadows across them. */
@@ -844,13 +929,13 @@ static BOOL ship_shade_point(const ShipShade *s, const ShipMesh *m, UINT v, LitV
     }
     if (m->canopy[v / SHIP_PTS]) l = _mm_add_ps(_mm_mul_ps(_mm_set1_ps(0.14f), tint), _mm_mul_ps(l, _mm_set1_ps(0.55f))); /* the cockpit behind its panes; what they mirror is added */
     __m128 base = ship_shown_rgb(rgb_clamp(l)), over = rgb_clamp(_mm_sub_ps(ship_shown_rgb(_mm_add_ps(l, lit)), base));
-    if (m->icon) {
+    BOOL plain = (m->icon || m->prop) && m->slot[v / SHIP_PTS] + 1u == m->sets;
+    if (m->icon || plain) {
         const BYTE *c = m->paint[v];
         __m128 paint = _mm_mul_ps(_mm_setr_ps((float)c[0], (float)c[1], (float)c[2], 0), _mm_set1_ps(1.0f / 255.0f));
         base = _mm_mul_ps(base, paint); over = _mm_mul_ps(over, paint);
     }
     BOOL most = (_mm_movemask_ps(_mm_cmpgt_ps(over, _mm_set1_ps(0.012f))) & 7) != 0;
-    BOOL plain = m->icon && m->slot[v / SHIP_PTS] + 1u == m->sets;
     if (m->icon && glass) { /* an icon's studio */
         RtVec3 half = rv3_add(R, rv3(0, 0, -1.0f));
         float n2 = rv3_dot(half, half), k = s->shine * (0.35f + 0.65f * open) * (plain ? 0.80f : 0.30f);
@@ -963,6 +1048,29 @@ static void ship_halo(const BYTE *entry, const ShipShade *s) {
     float *m = (float *)(render_entries + at_entry * 96);
     for (UINT i = 0; i < 16; ++i) m[i] = i % 5u ? 0.0f : 1.0f; /* its points are the camera's already */
 }
+static BOOL ship_mesh_relief(const ShipMesh *m) { /* is there any for its pages? */
+    for (UINT t = 0; t < m->tris; ++t) if (ship_relief_ready(m->slot[t])) return TRUE;
+    return FALSE;
+}
+/* A hull's relief: its height brightens it, and a hair towards the light darkens it as much.
+ * Where it is flat the two are the same and nothing is left of them; what leans to the
+ * light comes out lighter, and what leans away darker. */
+#define RELIEF_STEP (2.00f / 512.0f) /* of its page */
+static void ship_relief_point(const ShipShade *s, float open, const LitVertex *hull, LitVertex *bump, LitVertex *dent) {
+    float along = s->lean[0], down = s->lean[1], far_over = light_sqrt(along * along + down * down);
+    /* A normal map is seen by what light does on it: where none glances off, the paint is as it is. */
+    float k = light_clamp(s->relief * 1.15f * (0.35f + 0.65f * open) * light_clamp(far_over, 0, 1) * light_smoothstep(0.04f, 0.55f, s->glances), 0, 0.62f); /* (what is more could not be made up for) */
+    if (open <= 0) k = 0;
+    UINT less = (UINT)(k * 255.0f + 0.5f), more = (UINT)(light_clamp(k / (1.0f - 0.5f * k), 0, 1) * 255.0f + 0.5f); /* even at middle height */
+    *bump = *hull;
+    bump->reserved = SHIP_BUMP_TAG;
+    bump->color = 0xff000000u | more * 0x10101u;
+    *dent = *hull;
+    dent->reserved = SHIP_DENT_TAG;
+    dent->color = 0xff000000u | less * 0x10101u;
+    dent->u += along * RELIEF_STEP;
+    dent->v += down * RELIEF_STEP;
+}
 /* Replace the queued hull by its metal, and queue its other layers. */
 static BOOL ship_metal_submit(int before, const ShipMesh *m, ShipShade *s, BOOL fine) {
     BYTE *entry = render_entries + before * 96;
@@ -977,16 +1085,23 @@ static BOOL ship_metal_submit(int before, const ShipMesh *m, ShipShade *s, BOOL 
     if (!m->fine_fits) fine = FALSE;
     ship_shown_ready();
     UINT step = fine ? SHIP_PTS : 3, count = m->tris * step, panes = m->canopy_count * step;
+    BOOL relief = s->relief > 0 && fine && !m->icon && !m->prop && distance_active && ship_mesh_relief(m);
+    if (!relief) s->relief = 0;
     LitVertex *hull = ship_metal_alloc(count * (m->icon ? 3 : 2) + panes * 2);
     if (!hull) return FALSE;
+    LitVertex *bump = relief ? ship_metal_alloc(count * 2) : 0, *dent = bump + count;
+    if (!bump) relief = FALSE;
     LitVertex *gleam = hull + count, *mirror = gleam + count, *glass = mirror + panes;
     BOOL any = FALSE;
     for (UINT t = 0, g = 0; t < m->tris; ++t) {
         LitVertex *own = 0, *pane = 0;
         if (m->icon) pane = mirror + t * step;
         if (g < m->canopy_count && m->canopy_tri[g] == t) { own = mirror + g * step; pane = glass + g++ * step; }
-        for (UINT k = 0; k < step; ++k)
-            any |= ship_shade_point(s, m, t * SHIP_PTS + k, hull + t * step + k, gleam + t * step + k, own ? own + k : 0, pane ? pane + k : 0);
+        for (UINT k = 0; k < step; ++k) {
+            UINT i = t * step + k;
+            any |= ship_shade_point(s, m, t * SHIP_PTS + k, hull + i, gleam + i, own ? own + k : 0, pane ? pane + k : 0);
+            if (relief) ship_relief_point(s, m->canopy[t] ? 0 : m->open[t * SHIP_PTS + k], hull + i, bump + i, dent + i);
+        }
     }
     *(LitVertex **)(entry + 0x48) = hull;
     *(UINT *)(entry + 0x4c) = count;
@@ -994,6 +1109,10 @@ static BOOL ship_metal_submit(int before, const ShipMesh *m, ShipShade *s, BOOL 
     *(UINT *)(entry + 0x58) = 0; /* the game's one colour for it: the light above has it, and the rest */
     if (!distance_active) return TRUE;
     if (any) ship_metal_entry(entry, gleam, count, m->lists[fine ? 1 : 0]);
+    if (relief) { /* the darker first: what is light already is not cut off at white */
+        ship_metal_entry(entry, dent, count, m->lists[1]);
+        ship_metal_entry(entry, bump, count, m->lists[1]);
+    }
     if (ship_sky_handle && m->canopy_count) ship_metal_entry(entry, mirror, panes, m->canopy_lists[fine ? 1 : 0]);
     if (m->canopy_count && ship_glass_ready(m->glass_slot)) ship_metal_entry(entry, glass, panes, m->glass_lists[fine ? 1 : 0]);
     if (m->icon && ship_studio_handle) ship_metal_entry(entry, mirror, count, m->lists[fine ? 1 : 0]);
@@ -1046,6 +1165,7 @@ static BOOL ship_metal_draw(int before, const BYTE *object, int ship, const LitV
     }
     s.metal = p->rt_ship_metal;
     s.shine = p->rt_ship_shine;
+    s.relief = p->rt_ship_relief * (1.0f - light_smoothstep(2200.0f, 4200.0f, d));
     s.exhaust = p->rt_ship_exhaust * ship_exhaust_level(ship);
     s.sun_dir = rt_ctx.sun_dir;
     s.sun_weight = night ? 0 : (p->rt_mode == SCENE_RT_DAY_PRESERVE ? 0.25f : 0.45f);

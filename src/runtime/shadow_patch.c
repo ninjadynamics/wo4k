@@ -110,6 +110,22 @@ static BYTE tag_kind(DWORD tag) {
     case ICON_SHINE_TAG:return 17;
     case SCENE_LIGHT_TAG:return KIND_LIGHT;
     case TRACK_MIRROR_TAG:return KIND_MIRROR;
+    case TRACK_MIRROR2_TAG:return KIND_MIRROR2;
+    case TRACK_CLOUD_TAG:return KIND_CLOUD;
+    case TRACK_GLOSS_TAG:return KIND_GLOSS;
+    case TRACK_DAMP_TAG:return KIND_DAMP;
+    case PUDDLE_TAG:return KIND_PUDDLE;
+    case PUDDLE_FRAME_TAG:return KIND_PUDDLE_FRAME;
+    case TRACK_RAIL_TAG:return KIND_RAIL;
+    case RING_TAG:return KIND_RING;
+    case RING_LIT_TAG:return KIND_RING_LIT;
+    case SCENE_MIRROR_TAG:return KIND_SHEEN;
+    case SCENE_LAMP_TAG:return KIND_LAMP;
+    case SHIP_BUMP_TAG:return KIND_BUMP;
+    case SHIP_DENT_TAG:return KIND_DENT;
+    case RT_OVER_SHADE_TAG:return KIND_OVER;
+    case RT_OVER_SUN_TAG:return KIND_OVER_SUN;
+    case RT_OVER_MID_TAG:return KIND_OVER_MID;
     case RT_BAKED_SHADE_TAG:return KIND_SHADE;
     case RT_BAKED_SUN_TAG:return KIND_SUN;
     case RT_BAKED_MID_TAG:return KIND_MID;
@@ -122,7 +138,7 @@ static void vertex_kinds_begin(const BYTE *vertices,UINT count) {
     if(count>65536)return;
     for(UINT i=0;i<count;++i) {
         DWORD tag=*(const DWORD *)(vertices+i*32+12);
-        if(tag!=last){last=tag;kind=(tag>>16)==0x574fu?tag_kind(tag):(tag?KIND_OTHER:KIND_NONE);mask|=1u<<kind;}
+        if(tag!=last){last=tag;kind=(tag>>16)==0x574fu?tag_kind(tag):(tag?KIND_OTHER:KIND_NONE);mask|=KIND_BIT(kind);}
         vertex_kind[i]=(BYTE)kind;
     }
     if(count && !*(const DWORD *)(vertices+12))mask|=1;
@@ -140,11 +156,20 @@ static UINT effect_triangle_kind(const BYTE *triangle,const BYTE *vertices,UINT 
     if(first>=count)return 0;
     if(!screen && vertices==vertex_kind_of) {
         UINT kind=vertex_kind[first],b=((const WORD *)triangle)[1],c=((const WORD *)triangle)[2];
+        if(kind>=KIND_OVER && kind<=KIND_OVER_MID && b<count && c<count) /* of any of its tones */
+            return vertex_kind[b]>=KIND_OVER && vertex_kind[b]<=KIND_OVER_MID && vertex_kind[c]>=KIND_OVER && vertex_kind[c]<=KIND_OVER_MID?KIND_OVER:0;
         if(!kind || kind>KIND_LAST_EFFECT || b>=count || c>=count || vertex_kind[b]!=kind || vertex_kind[c]!=kind)return 0;
         return kind;
     }
     DWORD wanted=screen?FLARE_VERTEX_TAG:*(const DWORD *)(vertices+first*32+12);
     UINT kind=screen?3:tag_kind(wanted);
+    if(kind>=KIND_OVER && kind<=KIND_OVER_MID) {
+        for(UINT corner=1;corner<3;++corner) {
+            UINT index=((const WORD *)triangle)[corner],other=index<count?tag_kind(*(const DWORD *)(vertices+index*32+12)):0;
+            if(other<KIND_OVER || other>KIND_OVER_MID)return 0;
+        }
+        return KIND_OVER;
+    }
     if(!kind || kind>KIND_LAST_EFFECT)return 0;
     for(UINT corner=0;corner<3;++corner) {
         UINT index=((const WORD *)triangle)[corner];
@@ -158,7 +183,7 @@ static void clear_effect_tags(BYTE *vertices,UINT count,BOOL screen) {
         if(!*tag)continue;
         if(screen){if(*tag==FLARE_VERTEX_TAG)*tag=0;continue;}
         UINT kind=tag_kind(*tag);
-        if(kind && kind<=KIND_LAST_EFFECT)*tag=0;
+        if(kind && kind<KIND_SHADE)*tag=0;
     }
 }
 static const UINT trail_values[6]={1,5,2,4,0,1};
@@ -174,6 +199,17 @@ static const UINT ship_mirror_values[6]={1,9,2,2,0,1};
 static const UINT light_screen_values[6]={1,2,4,2,0,1};
 /* Scenery's light (scene_lightmap.c): the screen, times twice it. */
 static const UINT scene_light_values[6]={1,9,3,2,0,1};
+/* The road's shine (track_reflect.c) is put together where it will be seen: what it
+ * mirrors, the one picture and then the other; that, less where the clouds and its
+ * material have none; and its own picture over it, as light over light. */
+static const UINT mirror_values[6]={0,2,1,2,1,1};
+static const UINT mirror2_values[6]={1,2,2,2,0,1};
+static const UINT mirror_cloud_values[6]={1,1,6,4,0,1}; /* less, by its picture's alpha */
+static const UINT mirror_gloss_values[6]={1,1,4,2,0,1}; /* less, by its picture */
+/* Standing water: what it throws back, and as much less of what is under it as its points say. */
+static const UINT puddle_values[6]={1,2,6,4,0,1};
+static const UINT puddle_frame_values[6]={1,2,6,2,0,1}; /* the mirror image has no alpha of its own (as a screen has none): its points' */
+static const UINT over_values[6]={1,2,4,2,1,1};
 /* Their pages have mipmaps; afterwards the world's own filter. */
 static BOOL ship_filter(BYTE *out,UINT *written,UINT capacity,UINT filter,BOOL hull,BOOL sheen){
     UINT states=hull?2:1;
@@ -222,6 +258,38 @@ static BOOL emit_world_reset(BYTE *output,UINT *written,UINT capacity) {
  * triangles then draw with the game's opaque state. Counted per second. */
 static DWORD effect_rewrite_failures;
 static UINT effect_rewrite_failed(void){++effect_rewrite_failures;return 0;}
+/* A list of the game's is a page's triangles, one entry after another, and an entry's layers
+ * are entries: road mirrored, road, light, and the next section's the same. Drawn as they come
+ * that is a draw, half a dozen states and two pages for every one of them, eighteen hundred
+ * draws for a hundred lists, and it took longer than everything else in a frame. The road and
+ * what is solid may go by layers instead: what lies on a surface is drawn only where that is
+ * the nearest there is, whether the others were drawn before it or after. Within a layer the
+ * triangles keep their order; a list with anything else in it keeps it whole. */
+static BOOL layers_grouped;            /* the batch is of such: distance_patch.c */
+#define LAYER_RANKS 13u
+static const BYTE layer_rank[KIND_OVER+1]={ /* from 1; 0: of no known order */
+    [KIND_NONE]=1,[KIND_MIRROR]=2,[KIND_MIRROR2]=3,[KIND_CLOUD]=4,[KIND_GLOSS]=5,[KIND_OVER]=6,
+    [KIND_LIGHT]=7,[KIND_DAMP]=8,[KIND_DENT]=9,[KIND_BUMP]=10,[KIND_SHEEN]=11,[KIND_LAMP]=12,[KIND_RAIL]=13};
+static BYTE layer_triangles[65536*8],layer_kind[65536];
+/* The list by layers, or 0 when it is so already, or must not be. */
+static const BYTE *group_layers(const BYTE *triangles,UINT n,const BYTE *vertices,UINT count) {
+    UINT at[LAYER_RANKS+1],last=0;BOOL turns=FALSE;
+    if(n<2 || n>65535)return 0;
+    for(UINT i=0;i<=LAYER_RANKS;++i)at[i]=0;
+    for(UINT i=0;i<n;++i) {
+        UINT kind=effect_triangle_kind(triangles+i*8,vertices,count,FALSE),rank=kind<=KIND_OVER?layer_rank[kind]:0;
+        if(!rank)return 0;
+        if(rank<last)turns=TRUE;
+        last=rank;layer_kind[i]=(BYTE)rank;++at[rank];
+    }
+    if(!turns)return 0;
+    for(UINT i=0,from=0;i<=LAYER_RANKS;++i){UINT of=at[i];at[i]=from;from+=of;}
+    for(UINT i=0;i<n;++i) {
+        DWORD *to=(DWORD *)(layer_triangles+at[layer_kind[i]]++*8);
+        to[0]=((const DWORD *)(triangles+i*8))[0];to[1]=((const DWORD *)(triangles+i*8))[1];
+    }
+    return layer_triangles;
+}
 static UINT rewrite_effect_material_ps1(const BYTE *input,UINT length,BYTE *output,UINT capacity,DWORD handle15,DWORD handle16,
                                    const BYTE *vertices,UINT vertex_count,BOOL screen,const WORD *white_indices) {
     UINT original[6]={0,2,2,2,1,1},effective[6]={0,2,2,2,1,1};
@@ -263,13 +331,18 @@ static UINT rewrite_effect_material_ps1(const BYTE *input,UINT length,BYTE *outp
         if(opcode==3) {
             if(size!=8)return effect_rewrite_failed();
             UINT first=0;
+            const BYTE *list=input+offset+4;
+            if(layers_grouped && !screen && !(texture && (texture==handle15 || texture==handle16))) {
+                const BYTE *grouped=group_layers(list,n,vertices,vertex_count);
+                if(grouped){list=grouped;touched=TRUE;}
+            }
             while(first<n) {
-                const BYTE *triangle=input+offset+4+first*8;
+                const BYTE *triangle=list+first*8;
                 UINT kind=effect_triangle_kind(triangle,vertices,vertex_count,screen);
                 if(!kind && texture && (texture==handle15 || texture==handle16))kind=1;
                 UINT last=first+1;
                 while(last<n) {
-                    UINT next=effect_triangle_kind(input+offset+4+last*8,vertices,vertex_count,screen);
+                    UINT next=effect_triangle_kind(list+last*8,vertices,vertex_count,screen);
                     if(!next && texture && (texture==handle15 || texture==handle16))next=1;
                     if(next!=kind)break;
                     ++last;
@@ -282,7 +355,7 @@ static UINT rewrite_effect_material_ps1(const BYTE *input,UINT length,BYTE *outp
                      * Depth writes stay off, including the two white passes. */
                     if(!white_indices || !texture)return effect_rewrite_failed();
                     for(UINT tri=first;tri<last;++tri){
-                        const BYTE *source=input+offset+4+tri*8;
+                        const BYTE *source=list+tri*8;
                         if(!ps1_texture_state(output,&written,capacity,0) ||
                            !emit_material(output,&written,capacity,effective,ps1_invert_values) ||
                            !ps1_triangle(output,&written,capacity,source,white_indices,vertex_count) ||
@@ -318,11 +391,12 @@ static UINT rewrite_effect_material_ps1(const BYTE *input,UINT length,BYTE *outp
                     if(!ship_filter(output,&written,capacity,filter,TRUE,FALSE))return effect_rewrite_failed();
                     touched=TRUE;first=last;continue;
                 }
-                if(kind==KIND_LIGHT || kind==KIND_MIRROR){
-                    UINT run=(last-first)*8;DWORD own=kind==KIND_LIGHT?lm_handle:ref_handle;
+                if(kind>=KIND_LIGHT && kind<=KIND_RING_LIT){
+                    UINT run=(last-first)*8;DWORD own=kind==KIND_LIGHT?lm_handle:(kind==KIND_CLOUD || kind==KIND_DAMP?cloud_handle:(kind>=KIND_RING?ring_handle:(kind==KIND_RAIL?rough_handle:(kind==KIND_PUDDLE?water_handle:(kind==KIND_PUDDLE_FRAME?puddle_handle:(kind==KIND_GLOSS?mat_gloss_handle(texture):(kind==KIND_LAMP?mat_lamp_handle(texture):(kind>=KIND_BUMP?ship_relief_handle(texture):ref_handle))))))));
+                    static const UINT *const layer[15]={scene_light_values,mirror_values,mirror2_values,mirror_cloud_values,mirror_gloss_values,mirror_gloss_values,puddle_values,puddle_frame_values,light_screen_values,light_screen_values,ship_mirror_values,mirror_gloss_values,ship_mirror_values,mirror_gloss_values,light_screen_values};
                     if(own){
-                        if(!ps1_texture_state(output,&written,capacity,own) || !ship_filter(output,&written,capacity,2,FALSE,FALSE) ||
-                           !emit_material(output,&written,capacity,effective,kind==KIND_LIGHT?scene_light_values:light_screen_values) ||
+                        if(!ps1_texture_state(output,&written,capacity,own) || !ship_filter(output,&written,capacity,kind>=KIND_CLOUD && kind!=KIND_SHEEN && kind!=KIND_PUDDLE && kind!=KIND_PUDDLE_FRAME && kind!=KIND_RAIL?6:2,FALSE,FALSE) ||
+                           !emit_material(output,&written,capacity,effective,layer[kind-KIND_LIGHT]) ||
                            written+4+run>capacity)return effect_rewrite_failed();
                         output[written]=3;output[written+1]=8;*(WORD *)(output+written+2)=(WORD)(last-first);
                         copy(output+written+4,triangle,run);written+=4+run;
@@ -331,7 +405,7 @@ static UINT rewrite_effect_material_ps1(const BYTE *input,UINT length,BYTE *outp
                     }
                     touched=TRUE;first=last;continue;
                 }
-                if(kind>=9){
+                if(kind>=9 && kind<=KIND_LAST_EFFECT){
                     /* Without its page a layer draws nothing, rather than a wrong texture. */
                     DWORD own=kind==9?ship_sky_handle:(kind==17?ship_studio_handle:(kind>=15?ship_icon_handle:(kind==13?ship_glass_handle(texture):ship_metal_handle(texture))));
                     if(own){
@@ -351,7 +425,7 @@ static UINT rewrite_effect_material_ps1(const BYTE *input,UINT length,BYTE *outp
                  * Fade RGB with vertex alpha once, then use ONE here instead
                  * of multiplying filtered coverage a second time. */
                 sprite_values[0]=1;sprite_values[1]=2;sprite_values[3]=4;sprite_values[4]=0;sprite_values[5]=1;
-                const UINT *wanted=kind==7?ps1_add_values:(kind==1?shadow_values:(kind==2?trail_values:(kind==3?flare_values:(kind==4?backdrop_values:(kind==5?sprite_values:original)))));
+                const UINT *wanted=kind==7?ps1_add_values:(kind==1?shadow_values:(kind==2?trail_values:(kind==3?flare_values:(kind==4?backdrop_values:(kind==5?sprite_values:(kind==KIND_OVER && ref_handle?over_values:original))))));
                 if(!emit_material(output,&written,capacity,effective,wanted))return effect_rewrite_failed();
                 UINT run_bytes=(last-first)*8;
                 if(written+4+run_bytes>capacity)return effect_rewrite_failed();
@@ -378,7 +452,7 @@ static UINT rewrite_effect_material(const BYTE *input,UINT length,BYTE *output,U
  * that would be a grey sheet, so the same sum is done here, and those take only what
  * darkens: they go out with the rest in a fade, and a flash passes them by. */
 static BOOL light_layer(DWORD tag) {
-    return tag==SHIP_GLEAM_TAG || tag==SHIP_MIRROR_TAG || tag==TRACK_GLEAM_TAG || tag==TRACK_MIRROR_TAG || tag==SHIP_GLASS_TAG || tag==SHIP_HALO_TAG || tag==ICON_GLEAM_TAG || tag==ICON_SHINE_TAG;
+    return tag==SHIP_GLEAM_TAG || tag==SHIP_MIRROR_TAG || tag==TRACK_GLEAM_TAG || tag==TRACK_MIRROR_TAG || tag==TRACK_MIRROR2_TAG || tag==PUDDLE_TAG || tag==PUDDLE_FRAME_TAG || tag==TRACK_RAIL_TAG || tag==RING_LIT_TAG || tag==SCENE_MIRROR_TAG || tag==SCENE_LAMP_TAG || tag==SHIP_GLASS_TAG || tag==SHIP_HALO_TAG || tag==ICON_GLEAM_TAG || tag==ICON_SHINE_TAG;
 }
 static void flash_vertices(BYTE *vertices,UINT count) {
     int flash=*(int *)(game+0x8bba8),add[3]; /* blue, green, red: as they lie */
@@ -387,7 +461,8 @@ static void flash_vertices(BYTE *vertices,UINT count) {
     add[2]=*(SHORT *)(game+0x5192de)+flash;
     for(UINT i=0;i<count;++i) {
         BYTE *c=vertices+i*32+16;
-        if(*(DWORD *)(vertices+i*32+12)==SCENE_LIGHT_TAG)continue; /* a share of what is under it, which has the flash */
+        DWORD of=*(DWORD *)(vertices+i*32+12);
+        if(of==SCENE_LIGHT_TAG || of==TRACK_CLOUD_TAG || of==TRACK_GLOSS_TAG || of==TRACK_DAMP_TAG || of==SHIP_BUMP_TAG || of==SHIP_DENT_TAG || of==RING_TAG)continue; /* a share of what is under it, which has the flash */
         BOOL light=light_layer(*(DWORD *)(vertices+i*32+12));
         int v[3],top=0;
         for(UINT q=0;q<3;++q){v[q]=c[q]+(light && add[q]>0?0:add[q]);if(v[q]>top)top=v[q];}
@@ -418,7 +493,7 @@ static void __cdecl finish_transform(void) {
                     for(UINT i=count;i<augmented;++i)vertex_kind[i]=KIND_NONE;
                     count=augmented;*(UINT *)(game+0x631d50)=count;
                 }
-                if(!(shadow_material_batches++%300))wo_render_event("render_soft_shadow_batches",shadow_material_batches);
+                if(!(shadow_material_batches++%60000))wo_render_event("render_soft_shadow_batches",shadow_material_batches);
             }
             /* Classify the final material states, before effect tags are cleared. */
             scene_lighting_finish();

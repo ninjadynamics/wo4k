@@ -15,6 +15,7 @@
 #include "core/wo_log.h"
 #include "core/wo_music.h"
 #include "core/wo_natives.h"
+#include "core/wo_patch_file.h"
 #include "core/wo_ops.h"
 #include "core/wo_settings.h"
 #include "core/wo_sfx.h"
@@ -74,6 +75,32 @@ static void refresh_scenery_digests(WoJson *receipt, const WoJson *plan, WoHashC
             }
         }
     }
+}
+
+/* An executable an earlier release made is brought up to this one's (it may
+ * use four gigabytes of addresses; it had two), and the receipt follows it, or
+ * it would be taken for damaged. Without a game there is nothing to do. */
+static bool upgrade_executable(const WoMod *mod, WoJson *receipt, const WoJson *patches,
+                               WoHashCache *cache, WoError *error) {
+    char *path = wo_mod_game_path(mod, "Wipeout2097.exe", error);
+    bool changed = false;
+    bool ok = path && (!wo_is_file(path) ||
+                       wo_patch_upgrade_executable(path, patches, mod->root, &changed, error));
+    char digest[WO_SHA256_HEX_SIZE];
+    if (ok && changed && file_digest(cache, mod->game, "Wipeout2097.exe", digest)) {
+        WoJson *files = wo_json_get(receipt, "pc_files");
+        for (size_t i = 0; i < wo_json_length(files); i++) {
+            WoJson *record = wo_json_at(files, i);
+            if (wo_str_eq(wo_json_str(record, "file", ""), "Wipeout2097.exe")) {
+                wo_json_put_str(record, "sha256", digest);
+            }
+        }
+        ok = wo_json_put_str(receipt, "executable_sha256", digest) &&
+             wo_receipt_save(mod, receipt, error);
+        wo_log_event("executable_upgraded", NULL);
+    }
+    wo_free(path);
+    return ok;
 }
 
 static bool listed_digest(const WoJson *list, const char *digest) {
@@ -645,6 +672,7 @@ static bool reconcile_inner(const WoMod *mod, bool force_repair, WoProgress *pro
                      WO_SOURCES_REQUIRED_MESSAGE
                      " Open Setup, select both and choose Install to reinstall the game.");
     }
+    ok = ok && (!receipt || upgrade_executable(mod, receipt, patches, cache, error));
     wo_progress(progress, WO_STAGE_GENERAL, 5, "Checking the configured installation...");
     bool healthy = ok && pc_installation_healthy(mod, receipt, files, patches, plan, cache);
     wo_laps_mark(laps, "check_ms");

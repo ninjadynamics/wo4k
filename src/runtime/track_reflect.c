@@ -1,35 +1,65 @@
-/* What a wet road mirrors. Along the track, at every other joint of its sections, hangs a
- * picture of everything above the road there, traced when the level loads: its scenery as
- * it is lit, its lamps and boards, its sky. A road face lies between two of them and shows
- * both, the one giving way to the other along it, each from where the mirrored ray leaves
- * the road. So the picture slides as the eye moves, the way a real one does, and it is
- * there from the first frame to the last of the road that can be seen: a mirror is
- * strongest far off, where it is looked at along, and nothing about it arrives. */
-#define REF_SIZE 128u        /* a picture */
-#define REF_WIDE 2048u
-#define REF_ACROSS (REF_WIDE / REF_SIZE)
+/* What the road throws back. Along the track, at every other joint of its sections, hangs
+ * a picture of everything round it there, traced when the level loads: its scenery as it
+ * is lit, its lamps and boards, its sky. A face lies between two of them and shows both,
+ * the one giving way to the other along it, each from where the mirrored ray leaves it. So
+ * the picture slides as the eye moves, the way a real one does.
+ *
+ * How much of it shows is not the points' to say, which lie close together near by and far
+ * apart far off: what they say would come into being on the way. It is in textures, as fine
+ * at any distance as the screen: clouds over the world (track_materials.c), which hold the
+ * weather, and the gloss of what each tile is made of. The points only say how it is looked
+ * at, and how far it lies in the weather, which changes slowly along a track. */
+#define REF_ACROSS 16u       /* pictures beside one another on their page */
 #define REF_MOST 256u
 #define REF_RIM 1.16f        /* the horizon lies at 1 in it: a little of what is below it too */
 #define REF_REACH 90000.0f
 #define REF_NEAR_CELLS 16u
-#define REF_HEADROOM 0.66f   /* of full, to leave room for lamps */
+#define REF_HEADROOM 0.70f   /* of full: what is mirrored along the ground is put back to it */
+#define REF_BRIGHT 16.0f     /* as light, the brightest there is: a lamp, before it is drawn out */
+#define REF_RANGE 4.0f       /* and the brightest a picture holds: a faint mirror shows a lamp yet */
+#define REF_RANGE_SHOWN 1.8779f /* REF_RANGE ^ (1 / 2.2) */
+#define REF_LAMP_LIGHT 8.0f /* what lights the level is as bright as it is, not as its picture can be shown: a lamp, */
+#define REF_PANE_LIGHT 2.2f  /* a lit window, */
+#define REF_BOARD_LIGHT 2.0f /* a board, neon */
+#define REF_VEIL 0.42f       /* the rest is held back, or it lies on the road as a veil */
+#define REF_RAYS 4u          /* to a texel: lamps are small */
 #define REF_SKY_WIDE 256u
 #define REF_SKY_TALL 64u
 static RtVec3 ref_at[REF_MOST];
-static UINT ref_count, ref_high;
+static UINT ref_count, ref_high, ref_size = 128, ref_wide = 2048; /* a picture, and their page */
 static float (*ref_near)[REF_NEAR_CELLS * REF_NEAR_CELLS]; /* 1 / how far, eased */
 static BYTE *ref_raw, *ref_pixels;
-static UiHdPage ref_page, ref_spare;
+static UiHdPage ref_page, ref_spare, ref_water, ref_rough; /* (the last two: as standing water shows them, and rough metal) */
 static DWORD ref_spare_serial;
 static void *ref_device;
 static BYTE *ref_sheet[32];   /* the pages, while the pictures are made */
 static float (*ref_sky)[3];   /* round it and up it, as shown */
 static int *ref_lit;          /* each triangle's face in scene_lightmap.c, or -1 */
 static const SceneTrackProfile *ref_profile;
+/* A patch's own light (light_bake.c): how, with 1 for a lamp, and how bright its texels are from. */
+static BYTE (*ref_own)[2];
+typedef struct RefTile { BYTE slot; float uv[4][2]; } RefTile;
+static RefTile *ref_tile;     /* a track face's picture */
+static BYTE ref_holes[SCENE_TRACK_MAX_FACES]; /* 0 not looked at, 1 whole, 2 cut out */
 static BOOL ref_skyless;      /* made before a sky had been drawn: made again once it has */
-static float ref_radial, ref_round;
+static float ref_radial, ref_round, ref_exposure, ref_black, ref_dry; /* (the last: how far the track is a dry one, which shines along the view) */
+#ifndef REF_FINE_WET
+#define REF_FINE_WET 45000.0f
+#define REF_FINE_DRY 26000.0f
+#endif
+static float ref_fine_from; /* farther off where water shows them more */
+static WORD ref_follows[REF_MOST];
+static UINT ref_rough_tall = 512;
+static float ref_drawn[REF_MOST]; /* how far a picture is drawn out: less, the wetter it is there */
 
-static void ref_forget(void) { ref_handle = 0; ref_count = 0; }
+static UINT ref_scene_verts;
+static void ref_release(void) {
+    ui_hd_release(&ref_page); ui_hd_release(&ref_spare);
+    ui_hd_release(&cloud_page); ui_hd_release(&cloud_spare); ui_hd_release(&ref_water); ui_hd_release(&ref_rough);
+}
+static void puddle_forget(void);
+static BOOL puddle_rains(void);
+static void ref_forget(void) { ref_handle = cloud_handle = water_handle = rough_handle = 0; ref_count = ref_scene_verts = 0; puddle_forget(); }
 static BOOL ref_pools(void) {
     if (!ref_face) ref_face = (RefFace *)rt_valloc(SCENE_TRACK_MAX_FACES * sizeof(RefFace));
     if (!ref_near) ref_near = (float (*)[REF_NEAR_CELLS * REF_NEAR_CELLS])rt_valloc(REF_MOST * REF_NEAR_CELLS * REF_NEAR_CELLS * sizeof(float));
@@ -56,7 +86,6 @@ static BOOL ref_hang(void) {
     if (!sections || !count || count > TRACK_SECTIONS || vertices > 16384) return FALSE;
     static WORD next[TRACK_SECTIONS], group[TRACK_SECTIONS], before[TRACK_SECTIONS];
     static BYTE part[TRACK_SECTIONS], parts[REF_MOST];
-    static WORD follows[REF_MOST];
     static RtVec3 centre[TRACK_SECTIONS];
     for (UINT s = 0; s < count; ++s) { before[s] = TRACK_NO_SECTION; group[s] = 0xffff; }
     for (UINT s = 0; s < count; ++s) {
@@ -73,15 +102,15 @@ static BOOL ref_hang(void) {
             if (g == REF_MOST || parts[g] >= 2) {
                 if (ref_count >= REF_MOST) return FALSE;
                 UINT made = ref_count++;
-                if (g != REF_MOST) follows[g] = (WORD)made;
-                g = made; parts[g] = 0; follows[g] = (WORD)g;
+                if (g != REF_MOST) ref_follows[g] = (WORD)made;
+                g = made; parts[g] = 0; ref_follows[g] = (WORD)g;
                 RtVec3 at = before[s] != TRACK_NO_SECTION ? rv3_mul(rv3_add(centre[s], centre[before[s]]), 0.5f) : centre[s];
                 ref_at[g] = rv3_add(at, rv3(0, 300.0f, 0));
             }
             group[s] = (WORD)g; part[s] = parts[g]++;
             s = next[s];
         }
-        follows[g] = group[s] != 0xffff && (group[s] >= first || part[s] == 0) ? group[s] : (WORD)g;
+        ref_follows[g] = group[s] != 0xffff && (group[s] >= first || part[s] == 0) ? group[s] : (WORD)g;
     }
     static WORD owner[16384][2];
     for (UINT v = 0; v < vertices; ++v) owner[v][0] = owner[v][1] = TRACK_NO_SECTION;
@@ -94,21 +123,52 @@ static BOOL ref_hang(void) {
             else if (owner[v][0] != s && owner[v][1] == TRACK_NO_SECTION) owner[v][1] = (WORD)s;
         }
     }
-    for (UINT f = 0; f < faces; ++f) ref_face[f].wet = FALSE;
+    for (UINT f = 0; f < faces; ++f) ref_face[f].shiny = 0;
+    /* Out in the weather, or how far inside: dry well within a tunnel, not at its mouth. */
+    static float open[TRACK_SECTIONS], rain[TRACK_SECTIONS], keep[TRACK_SECTIONS];
+    for (UINT s = 0; s < count; ++s) {
+        UINT seen = 0;
+        RtVec3 at = rv3_add(centre[s], rv3(0, 500.0f, 0));
+        for (UINT k = 0; k < 24; ++k) {
+            float y = 0.25f + 0.72f * rt_halton(k, 2), sn, cs, r = light_sqrt(1.0f - y * y);
+            rt_sincos(6.2831853f * rt_halton(k, 3), &sn, &cs);
+            if (!rt_bvh_occluded(at, rv3(r * cs, y, r * sn), 60.0f, 40000.0f)) ++seen;
+        }
+        open[s] = light_smoothstep(0.06f, 0.42f, (float)seen / 24.0f);
+        /* Where it rains the game knows itself what is covered (RVA 0x231a0): no drop of its falls there. */
+        if (ref_profile->rt_track_rain > 0 && sections[s * 156 + 0x9b]) open[s] = 0;
+        rain[s] = open[s];
+    }
+    for (UINT pass = 0; pass < 8; ++pass) { /* it is carried in, and runs in, from section to section */
+        for (UINT s = 0; s < count; ++s) keep[s] = rain[s];
+        for (UINT s = 0; s < count; ++s) {
+            UINT b = before[s] != TRACK_NO_SECTION ? before[s] : s;
+            float from = keep[next[s]] > keep[b] ? keep[next[s]] : keep[b];
+            if (from * 0.80f > rain[s]) rain[s] = from * 0.80f;
+        }
+    }
+    for (UINT s = 0; s < count; ++s) { float x = light_smoothstep(0.18f, 0.72f, rain[s]); rain[s] = x + (1.0f - x) * ref_profile->rt_track_under; }
     for (UINT s = 0; s < count; ++s) {
         UINT first = *(const WORD *)(sections + s * 156 + 0x8e), n = *(const WORD *)(sections + s * 156 + 0x90), g = group[s];
         for (UINT f = first; f < first + n && f < faces; ++f) {
             const BYTE *face = rt_ctx.faces + f * 20;
             RefFace *r = ref_face + f;
-            r->a = (WORD)g; r->b = follows[g];
-            r->wet = *(const SHORT *)(face + 10) < -1900; /* it looks up */
+            r->a = (WORD)g; r->b = ref_follows[g];
+            r->shiny = 1;
+            r->rail = FALSE; /* (ref_collect_own) */
+            float ax = rt_fabs((float)*(const SHORT *)(face + 8)), ay = rt_fabs((float)*(const SHORT *)(face + 10)), az = rt_fabs((float)*(const SHORT *)(face + 12));
+            r->axis = (BYTE)(ay > 1900.0f ? 1 : (ax > az ? 0 : 2));
             for (UINT k = 0; k < 4; ++k) {
                 UINT v = ((const WORD *)face)[k], other = v < vertices ? (owner[v][0] == s ? owner[v][1] : owner[v][0]) : TRACK_NO_SECTION;
                 float at = (float)part[s] + (other == TRACK_NO_SECTION ? 0.5f : (other == next[s] ? 1.0f : 0.0f));
-                r->w[k] = light_clamp(at / (float)parts[g], 0, 1);
+                r->w[k] = light_clamp(at - (float)(parts[g] - 1u), 0, 1); /* in its last section */
+                r->rain[k] = other == TRACK_NO_SECTION ? rain[s] : 0.5f * (rain[s] + rain[other]);
             }
+            r->second = r->w[0] + r->w[1] + r->w[2] + r->w[3] >= 2.0f;
         }
     }
+    for (UINT g = 0; g < ref_count; ++g) ref_drawn[g] = 0;
+    for (UINT s = 0; s < count; ++s) ref_drawn[group[s]] += (1.0f - 0.72f * rain[s] * light_smoothstep(0, 1, ref_profile->rt_track_wet)) / (float)parts[group[s]];
     return ref_count > 1;
 }
 /* --- The sky, as it is drawn: the faces of its own model --- */
@@ -182,16 +242,63 @@ static void ref_sky_at(RtVec3 d, float *rgb) {
     const float *c00 = ref_sky[yy * REF_SKY_WIDE + x], *c10 = ref_sky[yy * REF_SKY_WIDE + x1], *c01 = ref_sky[(yy + 1u) * REF_SKY_WIDE + x], *c11 = ref_sky[(yy + 1u) * REF_SKY_WIDE + x1];
     for (UINT c = 0; c < 3; ++c) rgb[c] = (c00[c] * (1 - fx) + c10[c] * fx) * (1 - fy) + (c01[c] * (1 - fx) + c11[c] * fx) * fy;
 }
-/* --- What a ray finds, as it is shown --- */
+/* --- What a ray finds, as light --- */
+/* What gives light: of the colour it is shown, and as bright as it is. */
+static void ref_own_light(const float *shown, float light, float *rgb) {
+    float top = 0.004f;
+    for (UINT q = 0; q < 3; ++q) if (shown[q] > top) top = shown[q];
+    for (UINT q = 0; q < 3; ++q) rgb[q] = track_decoded(shown[q] / top) * light;
+}
+static BOOL ref_lights(int patch, const BYTE *bgra, float *light) {
+    if (patch < 0 || !ref_own || !ref_own[patch][0]) return FALSE;
+    BYTE how = ref_own[patch][0], top = bgra[0] > bgra[1] ? bgra[0] : bgra[1];
+    if (bgra[2] > top) top = bgra[2];
+    if (how != 2 && (!bgra[3] || top < ref_own[patch][1])) return FALSE;
+    *light = how == 1 ? REF_LAMP_LIGHT : (how == 2 ? REF_BOARD_LIGHT : REF_PANE_LIGHT);
+    return TRUE;
+}
+/* The road and its walls: their picture, as it is lit there. */
+static void ref_look_track(UINT face, int tri, RtVec3 at, float *rgb) {
+    const RtTri *tr = rt_tris + tri;
+    const WORD *v = (const WORD *)(rt_ctx.faces + face * 20);
+    RtVec3 w = rv3_sub(at, tr->v0);
+    float d11 = rv3_dot(tr->e1, tr->e1), d12 = rv3_dot(tr->e1, tr->e2), d22 = rv3_dot(tr->e2, tr->e2), w1 = rv3_dot(w, tr->e1), w2 = rv3_dot(w, tr->e2);
+    float det = d11 * d22 - d12 * d12, inv = det > 1e-3f ? 1.0f / det : 0;
+    float b1 = light_clamp((d22 * w1 - d12 * w2) * inv, 0, 1), b2 = light_clamp((d11 * w2 - d12 * w1) * inv, 0, 1);
+    RtVec3 off = rv3_sub(tr->e1, rv3_sub(rt_tr_verts[v[1]], rt_tr_verts[v[0]]));
+    BOOL first = rv3_dot(off, off) < 1.0f; /* of its two halves */
+    float s = light_clamp(first ? b1 + b2 : b1, 0, 1), k = light_clamp(first ? b2 : b1 + b2, 0, 1), lit[3], picture[3] = {0.34f, 0.34f, 0.34f}, light;
+    int patch = lm_road && lm_lit ? lm_road[face] : -1;
+    if (patch >= 0) lb_road_sample(lm_faces + patch, s, k, lit);
+    else {
+        DWORD c = rt_track_colors[face * RT_GRID_VERTS + 12];
+        for (UINT q = 0; q < 3; ++q) lit[q] = (float)((c >> (16 - q * 8)) & 255) / 255.0f;
+    }
+    const RefTile *x = ref_tile ? ref_tile + face : 0;
+    const BYTE *c = 0;
+    if (x && x->slot < SHIP_SLOTS && lb_page[x->slot]) {
+        float a[2];
+        for (UINT q = 0; q < 2; ++q) a[q] = (x->uv[0][q] * (1 - s) + x->uv[1][q] * s) * (1 - k) + (x->uv[3][q] * (1 - s) + x->uv[2][q] * s) * k;
+        lb_texel(x->slot, a[0], a[1], &c);
+    }
+    if (c) for (UINT q = 0; q < 3; ++q) picture[q] = (float)c[2 - q] / 255.0f;
+    for (UINT q = 0; q < 3; ++q) lit[q] *= picture[q];
+    if (c && ref_lights(patch, c, &light)) { ref_own_light(lit, light, rgb); return; }
+    for (UINT q = 0; q < 3; ++q) rgb[q] = track_decoded(lit[q] < 1.0f ? lit[q] : 1.0f) * REF_VEIL;
+}
 static void ref_look(RtVec3 o, RtVec3 d, float *rgb, float *near_by) {
     float t; int tri;
-    if (!rt_bvh_closest(o, d, 40.0f, REF_REACH, &t, &tri)) { ref_sky_at(d, rgb); *near_by = 0; return; }
+    if (!rt_bvh_closest(o, d, 40.0f, REF_REACH, &t, &tri)) {
+        ref_sky_at(d, rgb);
+        for (UINT q = 0; q < 3; ++q) { float over = rgb[q] > 1.0f ? rgb[q] : 1.0f; rgb[q] = track_decoded(rgb[q]) * over * over * REF_VEIL; }
+        *near_by = 0;
+        return;
+    }
     *near_by = 1.0f / (t > 200.0f ? t : 200.0f);
     const RtTriSource *s = rt_tri_source + tri;
     RtVec3 at = rv3_add(o, rv3_mul(d, t));
     if (s->face != 0xffffffffu) {
-        DWORD c = rt_track_colors[s->face * RT_GRID_VERTS + 12];
-        for (UINT q = 0; q < 3; ++q) rgb[q] = 0.34f * (float)((c >> (16 - q * 8)) & 255) / 255.0f;
+        ref_look_track(s->face, tri, at, rgb);
         return;
     }
     const RtTri *tr = rt_tris + tri;
@@ -204,9 +311,11 @@ static void ref_look(RtVec3 o, RtVec3 d, float *rgb, float *near_by) {
     float b1 = light_clamp((d22 * w1 - d12 * w2) * inv, 0, 1), b2 = light_clamp((d11 * w2 - d12 * w1) * inv, 0, 1), b0 = light_clamp(1.0f - b1 - b2, 0, 1);
     float picture[3] = {0.8f, 0.8f, 0.8f}, small[3];
     float u = v[0]->u * b0 + v[1]->u * b1 + v[2]->u * b2, x = v[0]->v * b0 + v[1]->v * b1 + v[2]->v * b2;
+    const BYTE *texel = 0;
     if (s->slot < 32 && ref_sheet[s->slot]) {
         const BYTE *c = ref_sheet[s->slot] + ((UINT)(light_clamp(x, 0, 0.9999f) * 256.0f) * 256u + (UINT)(light_clamp(u, 0, 0.9999f) * 256.0f)) * 4u;
         float far_off = light_smoothstep(2500.0f, 9000.0f, t);
+        texel = c;
         for (UINT q = 0; q < 3; ++q) picture[q] = (float)c[2 - q] / 255.0f;
         if (far_off > 0 && ship_page_colour(s->slot, u, x, small)) /* farther than it has detail for */
             for (UINT q = 0; q < 3; ++q) picture[q] += (light_sqrt(small[q]) - picture[q]) * far_off;
@@ -223,65 +332,199 @@ static void ref_look(RtVec3 o, RtVec3 d, float *rgb, float *near_by) {
         lit = lm_lit + ((UINT)f->at + py * f->w + px) * 3u;
         lamp = FALSE;
     }
+    if (s->slot < SHIP_SLOTS && mat_lamp[s->slot].handle && picture[0] + picture[1] + picture[2] > 1.8f && ship_page_source[s->slot].known &&
+        mat_at(track_page_slot(ship_page_source[s->slot].name), ship_page_source[s->slot].page, u, x) == MAT_WALL_LAMPS) { /* one of a wall's own lamps */
+        float paint[3], top = 0.004f;
+        for (UINT q = 0; q < 3; ++q) { paint[q] = (float)(rt_scn_orig_rgb[ref->orig_offset + s->a] >> (16 - q * 8) & 255u) / 255.0f; if (paint[q] > top) top = paint[q]; }
+        for (UINT q = 0; q < 3; ++q) rgb[q] = 6.0f * track_decoded(picture[q]) * track_decoded(paint[q] / top);
+        return;
+    }
     for (UINT q = 0; q < 3; ++q) {
         float c = lit ? lit[q] : ((float)((v[0]->color >> (16 - q * 8)) & 255) * b0 + (float)((v[1]->color >> (16 - q * 8)) & 255) * b1 + (float)((v[2]->color >> (16 - q * 8)) & 255) * b2) / 255.0f;
-        rgb[q] = picture[q] * c * (lamp ? 1.50f : 1.15f);
+        rgb[q] = track_decoded(picture[q] * c) * (lamp ? (ref->is_sign ? 2.6f : 7.0f) : REF_VEIL);
+    }
+    float light;
+    if (texel && lit && ref_lights(lf, texel, &light)) {
+        float shown[3];
+        for (UINT q = 0; q < 3; ++q) shown[q] = (float)texel[2 - q] / 255.0f * lit[q];
+        ref_own_light(shown, light, rgb);
     }
 }
 static void ref_trace_row(UINT i, void *arg) {
     (void)arg;
-    UINT p = i / REF_SIZE, y = i % REF_SIZE;
-    for (UINT x = 0; x < REF_SIZE; ++x) {
-        float a = ((float)x + 0.5f) * (2.0f / (float)REF_SIZE) - 1.0f, b = ((float)y + 0.5f) * (2.0f / (float)REF_SIZE) - 1.0f, rgb[3], near_by;
-        BYTE *out = ref_raw + (i * REF_SIZE + x) * 4u;
+    UINT p = i / ref_size, y = i % ref_size;
+    for (UINT x = 0; x < ref_size; ++x) {
+        float a = ((float)x + 0.5f) * (2.0f / (float)ref_size) - 1.0f, b = ((float)y + 0.5f) * (2.0f / (float)ref_size) - 1.0f, rgb[3], near_by = 0, sum[3] = {0, 0, 0};
+        BYTE *out = ref_raw + (i * ref_size + x) * 4u;
         if (a * a + b * b > 1.06f) { out[0] = out[1] = out[2] = out[3] = 0; continue; }
-        ref_look(ref_at[p], ref_direction(a, b), rgb, &near_by);
-        for (UINT q = 0; q < 3; ++q) out[q] = (BYTE)(light_clamp(rgb[q] * REF_HEADROOM, 0, 1) * 255.0f + 0.5f);
+        for (UINT k = 0; k < REF_RAYS; ++k) { /* a square, turned */
+            static const float at[4][2] = {{-0.125f, -0.375f}, {0.375f, -0.125f}, {0.125f, 0.375f}, {-0.375f, 0.125f}};
+            float n = 0;
+            ref_look(ref_at[p], ref_direction(a + at[k][0] * 2.0f / (float)ref_size, b + at[k][1] * 2.0f / (float)ref_size), rgb, &n);
+            for (UINT q = 0; q < 3; ++q) sum[q] += rgb[q] * (1.0f / (float)REF_RAYS);
+            near_by += n * (1.0f / (float)REF_RAYS);
+        }
+        for (UINT q = 0; q < 3; ++q) out[q] = (BYTE)(light_sqrt(light_clamp(sum[q] * (1.0f / REF_BRIGHT), 0, 1)) * 255.0f + 0.5f);
         out[3] = (BYTE)(light_clamp(near_by * 12000.0f, 0, 1) * 255.0f); /* 255: 12000 or nearer; eased below */
     }
 }
+static float ref_square[256]; /* as light */
+static BYTE ref_encoded[2048]; /* as shown, by its root */
 static void ref_raw_at(UINT p, float a, float b, float *sum, float weight) {
     float r2 = a * a + b * b;
     if (r2 > 0.98f) { float k = light_sqrt(0.98f / r2); a *= k; b *= k; }
-    float x = light_clamp((a + 1.0f) * 0.5f * (float)REF_SIZE - 0.5f, 0, (float)(REF_SIZE - 1u) - 0.01f), y = light_clamp((b + 1.0f) * 0.5f * (float)REF_SIZE - 0.5f, 0, (float)(REF_SIZE - 1u) - 0.01f);
+    float x = light_clamp((a + 1.0f) * 0.5f * (float)ref_size - 0.5f, 0, (float)(ref_size - 1u) - 0.01f), y = light_clamp((b + 1.0f) * 0.5f * (float)ref_size - 0.5f, 0, (float)(ref_size - 1u) - 0.01f);
     UINT ix = (UINT)x, iy = (UINT)y;
     float fx = x - (float)ix, fy = y - (float)iy;
-    const BYTE *c = ref_raw + ((p * REF_SIZE + iy) * REF_SIZE + ix) * 4u;
+    const BYTE *c = ref_raw + ((p * ref_size + iy) * ref_size + ix) * 4u;
     for (UINT q = 0; q < 3; ++q)
-        sum[q] += weight * (((float)c[q] * (1 - fx) + (float)c[4 + q] * fx) * (1 - fy) + ((float)c[REF_SIZE * 4 + q] * (1 - fx) + (float)c[REF_SIZE * 4 + 4 + q] * fx) * fy);
+        sum[q] += weight * ((ref_square[c[q]] * (1 - fx) + ref_square[c[4 + q]] * fx) * (1 - fy) + (ref_square[c[ref_size * 4 + q]] * (1 - fx) + ref_square[c[ref_size * 4 + 4 + q]] * fx) * fy);
+}
+/* As an eye does, each place is seen at its own brightness: a tunnel's few lamps shine in
+ * its road as a city's do in a street. Evened out along the track. */
+static float ref_shown[REF_MOST];
+static void ref_expose(const WORD *follows) {
+    static float own[REF_MOST], keep[REF_MOST];
+    for (UINT p = 0; p < ref_count; ++p) {
+        float sum = 0, all = 0;
+        for (UINT y = 0; y < ref_size; y += 2) for (UINT x = 0; x < ref_size; x += 2) {
+            float a = ((float)x + 0.5f) * (2.0f / (float)ref_size) - 1.0f, b = ((float)y + 0.5f) * (2.0f / (float)ref_size) - 1.0f, r2 = a * a + b * b;
+            if (r2 > 0.72f) continue; /* above the horizon */
+            const BYTE *c = ref_raw + ((p * ref_size + y) * ref_size + x) * 4u;
+            float l = 0.30f * ref_square[c[0]] + 0.59f * ref_square[c[1]] + 0.11f * ref_square[c[2]];
+            sum += l < 0.12f ? l : 0.12f; all += 1.0f; /* its lamps are not what it is exposed for */
+        }
+        own[p] = sum / all;
+    }
+    for (UINT pass = 0; pass < 6; ++pass) {
+        for (UINT p = 0; p < ref_count; ++p) keep[p] = own[p];
+        for (UINT p = 0; p < ref_count; ++p) { own[p] += 0.25f * keep[p] + 0.25f * keep[follows[p]] - 0.5f * keep[p]; own[follows[p]] += 0.25f * (keep[p] - keep[follows[p]]); }
+    }
+    for (UINT p = 0; p < ref_count; ++p) ref_shown[p] = ref_exposure * light_clamp(0.030f / (own[p] > 1e-4f ? own[p] : 1e-4f), 0.8f, 1.35f);
 }
 /* Rough water: drawn out up and down, a little to the sides. */
 static void ref_soften_row(UINT i, void *arg) {
     (void)arg;
-    UINT p = i / REF_SIZE, y = i % REF_SIZE, left = (p % REF_ACROSS) * REF_SIZE, top = (p / REF_ACROSS) * REF_SIZE;
-    for (UINT x = 0; x < REF_SIZE; ++x) {
-        float a = ((float)x + 0.5f) * (2.0f / (float)REF_SIZE) - 1.0f, b = ((float)y + 0.5f) * (2.0f / (float)REF_SIZE) - 1.0f, sum[3] = {0, 0, 0}, all = 0;
+    UINT p = i / ref_size, y = i % ref_size, left = (p % REF_ACROSS) * ref_size, top = (p / REF_ACROSS) * ref_size;
+    /* No more samples than it has texels to find. */
+    int taps = (int)(ref_radial * ref_drawn[p] * 0.5f * (float)ref_size + 0.99f), across = ref_round * ref_drawn[p] * 0.5f * (float)ref_size > 0.6f;
+    if (ref_round * ref_drawn[p] * 0.5f * (float)ref_size > 1.2f) across = 2;
+    taps = taps < 1 ? 1 : (taps > 5 ? 5 : taps);
+    for (UINT x = 0; x < ref_size; ++x) {
+        float a = ((float)x + 0.5f) * (2.0f / (float)ref_size) - 1.0f, b = ((float)y + 0.5f) * (2.0f / (float)ref_size) - 1.0f, sum[3] = {0, 0, 0}, all = 0;
         float r = light_sqrt(a * a + b * b);
-        BYTE *out = ref_pixels + ((top + y) * REF_WIDE + left + x) * 4u;
+        BYTE *out = ref_pixels + ((top + y) * ref_wide + left + x) * 4u;
         float da = r > 1e-3f ? a / r : 1.0f, db = r > 1e-3f ? b / r : 0.0f;
-        for (int k = -5; k <= 5; ++k) for (int j = -1; j <= 1; ++j) {
-            float w = (1.0f - 0.028f * (float)(k * k)) * (j ? 0.5f : 1.0f), along = (float)k * 0.2f * ref_radial, side = (float)j * ref_round;
+        for (int k = -taps; k <= taps; ++k) for (int j = -across; j <= across; ++j) {
+            float far_out = (float)k / (float)taps, w = (1.0f - 0.7f * far_out * far_out) * (j ? 0.5f : 1.0f), along = far_out * ref_radial * ref_drawn[p], side = (float)j * (across > 1 ? 0.5f : 1.0f) * ref_round * ref_drawn[p];
             ref_raw_at(p, a + da * along - db * side, b + db * along + da * side, sum, w);
             all += w;
         }
         /* The picture's own edge is never drawn past the next one's. */
-        for (UINT q = 0; q < 3; ++q) out[2u - q] = (BYTE)(light_clamp(sum[q] / all, 0, 255.0f) + 0.5f);
+        float top = 1e-6f, shown[3];
+        for (UINT q = 0; q < 3; ++q) { shown[q] = ref_shown[p] * sum[q] / all; if (shown[q] > top) top = shown[q]; }
+        /* What is dark is not thrown back by what is dry; past full it keeps its colour. */
+        float part = top * (1.0f / REF_RANGE), less = (top / (top + ref_black)) * (part > 0.5f ? (0.5f + 0.5f * (1.0f - 1.0f / (1.0f + (part - 0.5f) * 2.0f))) / part : 1.0f) * (1.0f / REF_RANGE);
+        for (UINT q = 0; q < 3; ++q) out[2u - q] = ref_encoded[(UINT)(light_sqrt(light_clamp(shown[q] * less, 0, 1)) * 2047.0f + 0.5f)];
         out[3] = 255;
     }
+}
+/* Standing water shows them as they are seen: nothing is held back, and only so much drawn
+ * out as a picture of this size needs. */
+static void ref_water_row(UINT i, void *arg) {
+    (void)arg;
+    UINT p = i / ref_size, y = i % ref_size, left = (p % REF_ACROSS) * ref_size, top = (p / REF_ACROSS) * ref_size;
+    for (UINT x = 0; x < ref_size; ++x) {
+        float a = ((float)x + 0.5f) * (2.0f / (float)ref_size) - 1.0f, b = ((float)y + 0.5f) * (2.0f / (float)ref_size) - 1.0f, sum[3] = {0, 0, 0}, most = 1e-6f;
+        float r = light_sqrt(a * a + b * b), step = 1.2f / (float)ref_size;
+        BYTE *out = ref_pixels + ((top + y) * ref_wide + left + x) * 4u;
+        float da = r > 1e-3f ? a / r : 1.0f, db = r > 1e-3f ? b / r : 0.0f;
+        for (int k = -1; k <= 1; ++k) ref_raw_at(p, a + da * step * (float)k, b + db * step * (float)k, sum, k ? 0.25f : 0.50f);
+        for (UINT q = 0; q < 3; ++q) if (sum[q] > most) most = sum[q];
+        float full = most < REF_VEIL ? most * (1.0f / REF_VEIL) : 1.0f + 0.5f * (most - REF_VEIL); /* past full it keeps its colour, and goes white at last */
+        for (UINT q = 0; q < 3; ++q) {
+            float c = sum[q] / most * full;
+            out[2u - q] = ref_encoded[(UINT)(light_sqrt(light_clamp(c + 0.06f * (full > 2.0f ? full - 2.0f : 0), 0, 1)) * 2047.0f + 0.5f)];
+        }
+        out[3] = 255;
+    }
+}
+/* Rough metal shows each of them as one blurred light: small, and of a wide lobe. A lamp is
+ * as bright in it as it is large. */
+#define REF_ROUGH_SIZE 32u
+#define REF_ROUGH_RANGE 1.2f
+#define REF_ROUGH_SHOWN 1.0864f /* REF_ROUGH_RANGE ^ (1 / 2.2) */
+static float (*ref_lobe)[REF_ROUGH_SIZE * REF_ROUGH_SIZE][3];
+static float ref_mean[REF_MOST][3]; /* what there is round a picture, all in all */
+static void ref_rough_small(UINT p, void *arg) {
+    (void)arg;
+    UINT each = ref_size / REF_ROUGH_SIZE;
+    for (UINT i = 0; i < REF_ROUGH_SIZE * REF_ROUGH_SIZE; ++i) {
+        float *out = ref_lobe[p][i], sum[3] = {0, 0, 0}, a = ((float)(i % REF_ROUGH_SIZE) + 0.5f) * (2.0f / REF_ROUGH_SIZE) - 1.0f, b = ((float)(i / REF_ROUGH_SIZE) + 0.5f) * (2.0f / REF_ROUGH_SIZE) - 1.0f;
+        if (a * a + b * b > 0.94f) { out[0] = -1.0f; continue; } /* past what it holds */
+        for (UINT y = 0; y < each; ++y) for (UINT x = 0; x < each; ++x) {
+            const BYTE *c = ref_raw + ((p * ref_size + (i / REF_ROUGH_SIZE) * each + y) * ref_size + (i % REF_ROUGH_SIZE) * each + x) * 4u;
+            float l[3] = {ref_square[c[0]], ref_square[c[1]], ref_square[c[2]]}, most = l[0] > l[1] ? l[0] : l[1];
+            if (l[2] > most) most = l[2];
+            float full = most < REF_VEIL ? 1.0f / REF_VEIL : 1.0f;
+            for (UINT q = 0; q < 3; ++q) sum[q] += l[q] * full;
+        }
+        for (UINT q = 0; q < 3; ++q) out[q] = sum[q] / (float)(each * each);
+    }
+}
+static void ref_rough_row(UINT p, void *arg) {
+    BYTE *pixels = (BYTE *)arg;
+    float all_round[4] = {0, 0, 0, 1e-6f};
+    for (UINT i = 0; i < REF_ROUGH_SIZE * REF_ROUGH_SIZE; ++i) { const float *c = ref_lobe[p][i]; if (c[0] < 0) continue; for (UINT q = 0; q < 3; ++q) all_round[q] += c[q]; all_round[3] += 1.0f; }
+    for (UINT q = 0; q < 3; ++q) ref_mean[p][q] = all_round[q] / all_round[3];
+    static const float w[7] = {0.06f, 0.24f, 0.65f, 1.0f, 0.65f, 0.24f, 0.06f};
+    for (int y = 0; y < (int)REF_ROUGH_SIZE; ++y) for (int x = 0; x < (int)REF_ROUGH_SIZE; ++x) {
+        float sum[3] = {0, 0, 0}, all = 1e-6f;
+        for (int j = -3; j <= 3; ++j) for (int i = -3; i <= 3; ++i) {
+            int sx = x + i, sy = y + j;
+            if (sx < 0 || sy < 0 || sx >= (int)REF_ROUGH_SIZE || sy >= (int)REF_ROUGH_SIZE) continue;
+            const float *c = ref_lobe[p][(UINT)sy * REF_ROUGH_SIZE + (UINT)sx];
+            if (c[0] < 0) continue;
+            float k = w[i + 3] * w[j + 3];
+            for (UINT q = 0; q < 3; ++q) sum[q] += c[q] * k;
+            all += k;
+        }
+        BYTE *out = pixels + (((p / REF_ACROSS) * REF_ROUGH_SIZE + (UINT)y) * REF_ACROSS * REF_ROUGH_SIZE + (p % REF_ACROSS) * REF_ROUGH_SIZE + (UINT)x) * 4u;
+        float top = 1.0f;
+        for (UINT q = 0; q < 3; ++q) if (sum[q] / all * (1.0f / REF_ROUGH_RANGE) > top) top = sum[q] / all * (1.0f / REF_ROUGH_RANGE);
+        for (UINT q = 0; q < 3; ++q) out[2u - q] = (BYTE)(light_pow(light_clamp(sum[q] / all * (1.0f / REF_ROUGH_RANGE) / top, 0, 1), 1.0f / 2.2f) * 255.0f + 0.5f);
+        out[3] = 255;
+    }
+}
+static void ref_rough_make(UINT high) {
+    ui_hd_release(&ref_rough);
+    if (ref_size < REF_ROUGH_SIZE) return;
+    UINT wide = REF_ACROSS * REF_ROUGH_SIZE, tall = high / (ref_size / REF_ROUGH_SIZE);
+    while (tall < 128) tall *= 2; /* (then its pictures lie higher up: ref_rough_tall) */
+    BYTE *pixels = (BYTE *)rt_valloc(wide * tall * 4u);
+    ref_lobe = (float (*)[REF_ROUGH_SIZE * REF_ROUGH_SIZE][3])rt_valloc(ref_count * sizeof(*ref_lobe));
+    if (pixels && ref_lobe) {
+        work_run(ref_rough_small, 0, ref_count, 4);
+        work_run(ref_rough_row, pixels, ref_count, 4);
+        if (ui_hd_upload(pixels, wide, tall, &ref_rough)) { rough_handle = ref_rough.handle; ref_rough_tall = tall; }
+    }
+    if (ref_lobe) VirtualFree(ref_lobe, 0, MEM_RELEASE);
+    if (pixels) VirtualFree(pixels, 0, MEM_RELEASE);
+    ref_lobe = 0;
 }
 /* How far things are, roughly: where a mirrored ray from beside the picture's own place
  * finds what the picture shows. */
 static void ref_near_probe(UINT p, void *arg) {
     (void)arg;
     float *out = ref_near[p], keep[REF_NEAR_CELLS * REF_NEAR_CELLS];
-    UINT each = REF_SIZE / REF_NEAR_CELLS;
+    UINT each = ref_size / REF_NEAR_CELLS;
     for (UINT i = 0; i < REF_NEAR_CELLS * REF_NEAR_CELLS; ++i) {
         float sum = 0;
         for (UINT y = 0; y < each; ++y) for (UINT x = 0; x < each; ++x)
-            sum += (float)ref_raw[((p * REF_SIZE + (i / REF_NEAR_CELLS) * each + y) * REF_SIZE + (i % REF_NEAR_CELLS) * each + x) * 4u + 3u];
+            sum += (float)ref_raw[((p * ref_size + (i / REF_NEAR_CELLS) * each + y) * ref_size + (i % REF_NEAR_CELLS) * each + x) * 4u + 3u];
         out[i] = sum / (float)(each * each) / (255.0f * 12000.0f);
     }
-    for (UINT pass = 0; pass < 2; ++pass) {
+    for (UINT pass = 0; pass < 4; ++pass) {
         for (UINT i = 0; i < REF_NEAR_CELLS * REF_NEAR_CELLS; ++i) keep[i] = out[i];
         for (int y = 0; y < (int)REF_NEAR_CELLS; ++y) for (int x = 0; x < (int)REF_NEAR_CELLS; ++x) {
             float sum = 0, all = 0;
@@ -294,20 +537,220 @@ static void ref_near_probe(UINT p, void *arg) {
         }
     }
 }
+/* The lamps a rail sees, from the middle of a face of it, and the sun. */
+#define RAIL_LIGHTS 6144u
+typedef struct RailLight { RtVec3 dir[3]; float rgb[3][3]; } RailLight;
+static RailLight *rail_light;
+static UINT rail_lights;
+static struct { int x, y, z; WORD light; BYTE known; } rail_place[1024]; /* what is near one another sees the same */
+static WORD rail_light_at(RtVec3 at, RtVec3 n) { /* 1 + its number, or 0 */
+    if (!rail_light) rail_light = (RailLight *)rt_valloc(RAIL_LIGHTS * sizeof(RailLight));
+    if (!rail_light || rail_lights >= RAIL_LIGHTS || !lb_valid) return 0;
+    int x = (int)((at.x + 4e6f) * (1.0f / 1100.0f)), y = (int)((at.y + 4e6f) * (1.0f / 1100.0f)), z = (int)((at.z + 4e6f) * (1.0f / 1100.0f));
+    UINT slot = rt_hash(rt_hash((UINT)x * 73856093u + (UINT)y * 19349663u) + (UINT)z) & 1023u;
+    if (rail_place[slot].known && rail_place[slot].x == x && rail_place[slot].y == y && rail_place[slot].z == z) return rail_place[slot].light;
+    rail_place[slot].known = TRUE; rail_place[slot].x = x; rail_place[slot].y = y; rail_place[slot].z = z; rail_place[slot].light = 0;
+    RailLight *l = rail_light + rail_lights;
+    RtVec3 dir[4];
+    float rgb[4][3];
+    rt_zero(l, sizeof(*l));
+    RtVec3 from = rv3_add(at, rv3_mul(n, 60.0f));
+    UINT have = lb_near_lamps(from, 3, dir, rgb);
+    const SceneTrackProfile *p = ref_profile;
+    if (p->rt_mode == SCENE_RT_DAY_FULL) {
+        RtVec3 sun = rv3_norm(rv3(p->sun_dir[0], p->sun_dir[1], p->sun_dir[2]));
+        if (!rt_bvh_occluded(from, sun, 60.0f, 60000.0f)) {
+            if (have == 3) have = 2;
+            dir[have] = sun;
+            rgb[have][0] = 1.10f; rgb[have][1] = 1.04f; rgb[have][2] = 0.94f;
+            ++have;
+        }
+    }
+    for (UINT k = 0; k < have && k < 3; ++k) { l->dir[k] = dir[k]; for (UINT q = 0; q < 3; ++q) l->rgb[k][q] = rgb[k][q]; }
+    if (have) rail_place[slot].light = (WORD)(++rail_lights);
+    return rail_place[slot].light;
+}
+/* What they are on it, as shown: a wide glint that goes by as the eye does. */
+static void rail_glint(UINT number, RtVec3 n, RtVec3 look, float fade, float *out) {
+    out[0] = out[1] = out[2] = 0;
+    if (!number || !rail_light || number > rail_lights) return;
+    const RailLight *l = rail_light + number - 1u;
+    float sum[3] = {0, 0, 0};
+    for (UINT k = 0; k < 3; ++k) {
+        if (l->rgb[k][0] + l->rgb[k][1] + l->rgb[k][2] <= 0) break;
+        float nl = rv3_dot(n, l->dir[k]);
+        if (nl <= 0) continue;
+        RtVec3 h = track_unit(rv3_sub(l->dir[k], look));
+        float nh = rv3_dot(n, h), d = nh > 0 ? nh * nh * (0.0576f - 1.0f) + 1.0f : 1.0f; /* GGX, 0.24 */
+        float s = 0.0576f / (d * d) * 0.26f * light_sqrt(nl) * fade;
+        for (UINT q = 0; q < 3; ++q) sum[q] += l->rgb[k][q] * s;
+    }
+    rgb_store(out, ship_shown_rgb(rgb_clamp(rgb_load(sum))));
+}
+/* --- The scenery that is metal or glass --- its faces as scene_lightmap.c has them, each
+ * with the picture nearest to it, screened over its own. */
+#define REF_SCENE_VERTS 24576u
+#ifndef REF_SCENE_FAR
+#define REF_SCENE_FAR 120000.0f
+#endif
+typedef struct RefScene { RtVec3 at, n; float rgb[3], straight; WORD pic, rough, light; } RefScene; /* rough: 1 what rough metal shows, 2 what its lamps are on it */ /* straight: the share of it seen from straight ahead */
+static RefScene *ref_scene;
+static LitVertex *ref_scene_v;
+static ShadowTriangle *ref_scene_t;
+static ShadowList *ref_scene_l; /* RT_MAX_SCN_OBJS * 32 */
+static struct { UINT first, count, lamps, shown; DWORD serial; } ref_object[RT_MAX_SCN_OBJS];
+#define REF_LAMP 0xffffu /* in place of a picture */
+static void ref_scene_collect(const SceneTrackProfile *p) {
+    UINT tris = 0;
+    ref_scene_verts = 0;
+    if (!lm_lit) return; /* (scene_lightmap.c has no faces) */
+    if (!ref_scene) ref_scene = (RefScene *)rt_valloc(REF_SCENE_VERTS * sizeof(RefScene));
+    if (!ref_scene_v) ref_scene_v = (LitVertex *)rt_valloc(REF_SCENE_VERTS * sizeof(LitVertex));
+    if (!ref_scene_t) ref_scene_t = (ShadowTriangle *)rt_valloc(REF_SCENE_VERTS * sizeof(ShadowTriangle));
+    if (!ref_scene_l) ref_scene_l = (ShadowList *)rt_valloc(RT_MAX_SCN_OBJS * 32u * sizeof(ShadowList));
+    if (!ref_scene || !ref_scene_v || !ref_scene_t || !ref_scene_l) return;
+    mat_load();
+    for (UINT i = 0; i < rt_scn_obj_count * 32u; ++i) { ref_scene_l[i].count = 0; ref_scene_l[i].triangles = 0; }
+    for (UINT o = 0; o < rt_scn_obj_count; ++o) {
+        const RtScnObjRef *ref = rt_scn_objs + o;
+        const ShadowList *own = *(const ShadowList *const *)(ref->obj + 0x1c);
+        ref_object[o].first = ref_scene_verts; ref_object[o].count = ref_object[o].lamps = ref_object[o].shown = 0; ref_object[o].serial = 0;
+        /* A rail has two layers, one after the other, page by page. */
+        for (UINT from = lm_object[o].face, end = from + lm_object[o].faces, to; from < end; from = to) {
+        for (to = from + 1u; to < end && lm_faces[to].slot == lm_faces[from].slot; ++to) {}
+        for (UINT layer = 0; layer < 3; ++layer) for (UINT i = from; i < to; ++i) {
+            const LmFace *f = lm_faces + i;
+            float u = 0, v = 0, small[3];
+            UINT sheet = f->slot < SHIP_SLOTS && ship_page_source[f->slot].known ? track_page_slot(ship_page_source[f->slot].name) : 0;
+            if (!sheet || ref_scene_verts + f->corners > REF_SCENE_VERTS || ref_object[o].count + f->corners > 5000 || ref_scene_l[o * 32u + f->slot].count > 1700) continue;
+            for (UINT k = 0; k < f->corners; ++k) { u += ref->verts[f->v[k]].u / (float)f->corners; v += ref->verts[f->v[k]].v / (float)f->corners; }
+            UINT what = mat_at(sheet, ship_page_source[f->slot].page, u, v);
+            BOOL lamps = what == MAT_WALL_LAMPS && !lb_valid; /* (light_bake.c has them in the light) */
+            if (layer && (what != MAT_RAIL || !rough_handle || p->rt_track_rails <= 0)) continue;
+            if (!own || (!lamps && (!mat_mirrors(what) || p->rt_scene_gloss <= 0 || !ref_handle))) continue;
+            if (lamps && !layer) ++ref_object[o].lamps;
+            RtVec3 mid = rv3(0, 0, 0);
+            for (UINT k = 0; k < f->corners; ++k) mid = rv3_add(mid, rv3_mul(f->p[k], 1.0f / (float)f->corners));
+            UINT pic = 0;
+            float best = 1e30f;
+            for (UINT q = 0; q < ref_count; ++q) { RtVec3 d = rv3_sub(ref_at[q], mid); float d2 = rv3_dot(d, d); if (d2 < best) { best = d2; pic = q; } }
+            WORD light = layer == 2 ? rail_light_at(mid, f->n) : 0;
+            if (layer == 2 && !light) continue;
+            ShadowList *l = ref_scene_l + o * 32u + f->slot;
+            if (tris + 2u > REF_SCENE_VERTS) continue;
+            WORD a = (WORD)ref_object[o].count, flags = own[f->slot].triangles ? own[f->slot].triangles[0].flags : 0;
+            if (!l->count) l->triangles = ref_scene_t + tris;
+            for (UINT k = 0; k < f->corners; ++k) {
+                const LitVertex *c = ref->verts + f->v[k];
+                RefScene *s = ref_scene + ref_scene_verts + k;
+                LitVertex *d = ref_scene_v + ref_scene_verts + k;
+                RtVec3 n = rt_scn_norms[ref->orig_offset + f->v[k]];
+                float rgb[3] = {0.5f, 0.5f, 0.5f};
+                /* Its own tone there: a dark one mirrors little. */
+                if (ship_page_colour(f->slot, c->u + (u - c->u) * 0.3f, c->v + (v - c->v) * 0.3f, small)) for (UINT q = 0; q < 3; ++q) rgb[q] = light_pow(small[q], 1.0f / 2.2f);
+                mat_gloss_of(what, rgb[0], rgb[1], rgb[2], s->rgb);
+                s->at = f->p[k];
+                s->n = rv3_dot(n, f->n) > 0.75f ? n : f->n; /* round where it is smooth */
+                s->pic = (WORD)pic; s->rough = (WORD)layer; s->light = light;
+                s->straight = what == MAT_RAIL ? 0.50f : what == 1 || what == 2 ? 0.34f : 0.07f; /* metal; paint and glass mirror along them */
+                *d = *c;
+                d->reserved = lamps ? SCENE_LAMP_TAG : (layer == 2 ? SHIP_HALO_TAG : (layer ? TRACK_RAIL_TAG : SCENE_MIRROR_TAG));
+                d->specular = 0;
+                if (lamps) { /* as the wall was painted there, and full on: what lights the wall is nothing to them */
+                    DWORD paint = rt_scn_orig_rgb[ref->orig_offset + f->v[k]], top = 1;
+                    for (UINT q = 0; q < 24; q += 8) if ((paint >> q & 255u) > top) top = paint >> q & 255u;
+                    s->pic = REF_LAMP;
+                    d->color = 0xff000000u | (paint >> 16 & 255u) * 255u / top << 16 | (paint >> 8 & 255u) * 255u / top << 8 | (paint & 255u) * 255u / top;
+                }
+            }
+            ref_scene_t[tris++] = (ShadowTriangle){(WORD)(a + 0), (WORD)(a + 1), (WORD)(a + 2), flags};
+            ++l->count;
+            if (f->corners == 4) { ref_scene_t[tris++] = (ShadowTriangle){(WORD)(a + 1), (WORD)(a + 3), (WORD)(a + 2), flags}; ++l->count; }
+            ref_scene_verts += f->corners;
+            ref_object[o].count += f->corners;
+        }
+        }
+    }
+    wo_render_event("scene_mirror_points", ref_scene_verts);
+}
+/* What the pictures are made in: two blocks of sixteen megabytes and more. A process of two
+ * gigabytes that has been through a level has no such room in one piece; the addresses are
+ * kept for it from the start, and are given memory only while they are used. */
+#define REF_ROOM (18u << 20)
+static BYTE *ref_room;
+static void ref_reserve(void) { if (!ref_room) ref_room = (BYTE *)VirtualAlloc(0, 2u * REF_ROOM, MEM_RESERVE, PAGE_READWRITE); }
+static BYTE *ref_block(UINT which, UINT bytes) {
+    if (ref_room && bytes <= REF_ROOM) return (BYTE *)VirtualAlloc(ref_room + which * REF_ROOM, bytes, MEM_COMMIT, PAGE_READWRITE);
+    return (BYTE *)rt_valloc(bytes);
+}
+static void ref_unblock(BYTE *block) {
+    if (!block) return;
+    if (ref_room && block >= ref_room && block < ref_room + 2u * REF_ROOM) VirtualFree(block, REF_ROOM, MEM_DECOMMIT);
+    else VirtualFree(block, 0, MEM_RELEASE);
+}
+static BOOL ref_make(UINT size) {
+    ref_size = size;
+    ref_wide = size * REF_ACROSS;
+    UINT rows = (ref_count + REF_ACROSS - 1u) / REF_ACROSS * size, high = 128;
+    while (high < rows) high *= 2;
+    ref_high = high;
+    ref_raw = ref_block(0, ref_count * size * size * 4u);
+    ref_pixels = ref_block(1, ref_wide * high * 4u);
+    if (!ref_raw || !ref_pixels) wo_render_event("track_mirror_no_room", ref_count);
+    if (ref_raw && ref_pixels) {
+        work_run(ref_trace_row, 0, ref_count * size, 4);
+        ref_expose(ref_follows);
+        work_run(ref_soften_row, 0, ref_count * size, 8);
+        work_run(ref_near_probe, 0, ref_count, 4);
+        if (ui_hd_upload(ref_pixels, ref_wide, high, &ref_page)) { ref_handle = ref_page.handle; ref_device = *(void **)(game + 0xc8d10); }
+        if (ref_handle) ref_rough_make(high);
+        ui_hd_release(&ref_water);
+        if (ref_handle && puddle_rains()) {
+            work_run(ref_water_row, 0, ref_count * size, 8);
+            if (ui_hd_upload(ref_pixels, ref_wide, high, &ref_water)) water_handle = ref_water.handle;
+        }
+    }
+    ref_unblock(ref_raw); ref_unblock(ref_pixels);
+    ref_raw = ref_pixels = 0;
+    return ref_handle != 0;
+}
+/* Which patches are lamps, boards or lit windows, and what picture each face of the track has. */
+static void ref_collect_own(void) {
+    rail_lights = 0;
+    for (UINT i = 0; i < 1024; ++i) rail_place[i].known = FALSE;
+    if (!ref_own) ref_own = (BYTE (*)[2])rt_valloc(LM_FACES * 2u);
+    if (!ref_tile) ref_tile = (RefTile *)rt_valloc(SCENE_TRACK_MAX_FACES * sizeof(RefTile));
+    for (UINT i = 0; ref_own && i < lm_face_count; ++i) {
+        UINT slot;
+        float uv[4][2];
+        const LbSource *s = lb_valid ? lb_face_source(lm_faces + i, &slot, uv) : 0;
+        ref_own[i][0] = !s || s->how == 2 || s->how == 4 ? 0 : (s->how == 0 ? 1 : (s->how == 1 ? 2 : 3));
+        ref_own[i][1] = s ? s->lo : 0;
+    }
+    for (UINT f = 0; ref_tile && f < rt_ctx.face_count && f < SCENE_TRACK_MAX_FACES; ++f) {
+        UINT slot = SHIP_SLOTS;
+        ref_tile[f].slot = lb_valid && lb_tile(rt_ctx.faces + f * 20, &slot, ref_tile[f].uv) ? (BYTE)slot : 255;
+        /* A rail is what is listed as one: the metal beside the road. A curb is not. */
+        ref_face[f].rail = FALSE;
+        if (ref_tile[f].slot < SHIP_SLOTS && !((rt_ctx.faces + f * 20)[15] & 1) && ship_page_source[slot].known) {
+            float u = 0, v = 0;
+            for (UINT k = 0; k < 4; ++k) { u += 0.25f * ref_tile[f].uv[k][0]; v += 0.25f * ref_tile[f].uv[k][1]; }
+            ref_face[f].rail = mat_at(track_page_slot(ship_page_source[slot].name), ship_page_source[slot].page, u, v) == MAT_RAIL;
+        }
+    }
+}
 /* After the scenery is lit (scene_lightmap.c), while what it came to is still at hand. */
 static void ref_bake(const SceneTrackProfile *p) {
     ref_forget();
-    if (p->rt_track_wet <= 0 || p->rt_track_metal <= 0 || !distance_active || !*(void **)(game + 0xc8d10) || !ref_pools()) return;
+    if ((p->rt_track_wet <= 0 && p->rt_track_dry <= 0) || p->rt_track_metal <= 0 || !distance_active || !*(void **)(game + 0xc8d10) || !ref_pools()) return;
     ref_profile = p;
     ref_skyless = !backdrop_count;
+    ref_fine_from = p->rt_track_wet > 0.1f ? REF_FINE_WET : REF_FINE_DRY;
+    for (UINT f = 0; f < SCENE_TRACK_MAX_FACES; ++f) ref_holes[f] = 0;
+    cloud_bake(p);
     if (!ref_hang()) { ref_count = 0; return; }
-    UINT rows = (ref_count + REF_ACROSS - 1u) / REF_ACROSS * REF_SIZE, high = 128;
-    while (high < rows) high *= 2;
-    ref_high = high;
-    ref_raw = (BYTE *)rt_valloc(ref_count * REF_SIZE * REF_SIZE * 4u);
-    ref_pixels = (BYTE *)rt_valloc(REF_WIDE * high * 4u);
     ref_lit = (int *)rt_valloc(RT_MAX_TRIS * sizeof(int));
-    if (ref_raw && ref_pixels && ref_lit) {
+    if (ref_lit) {
         BOOL need[32];
         for (UINT s = 0; s < 32; ++s) need[s] = backdrop_lists && s <= *(const WORD *)(game + 0xc8620) && backdrop_lists[s].count;
         for (UINT t = 0; t < rt_tri_count; ++t) {
@@ -331,30 +774,33 @@ static void ref_bake(const SceneTrackProfile *p) {
                 ship_page_colour(s, 0, 0, rgb);
             }
         }
-        ref_radial = 0.02f + 0.20f * p->rt_track_rough; ref_round = 0.004f + 0.016f * p->rt_track_rough;
+        for (UINT i = 0; i < 256; ++i) ref_square[i] = (float)(i * i) * (REF_BRIGHT / 65025.0f);
+        for (UINT i = 0; i < 2048; ++i) ref_encoded[i] = (BYTE)(light_pow((float)i / 2047.0f, 2.0f / 2.2f) * REF_HEADROOM * 255.0f + 0.5f);
+        ref_exposure = p->rt_track_expose;
+        ref_dry = light_clamp(1.0f - 2.0f * ref_wetness(p->rt_track_wet), 0, 1) * light_clamp((p->rt_track_dry - 0.6f) * 2.5f, 0, 1);
+        ref_black = 0.014f + (0.10f - 0.04f * ref_dry) * (1.0f - ref_wetness(p->rt_track_wet));
+        ref_collect_own();
+        ref_radial = 0.02f + 0.20f * p->rt_track_rough; ref_round = 0.004f + 0.016f * p->rt_track_rough + 0.028f * ref_dry; /* (dry, it is wider as well) */
         work_run(ref_sky_row, 0, REF_SKY_TALL, 1);
-        work_run(ref_trace_row, 0, ref_count * REF_SIZE, 4);
-        work_run(ref_soften_row, 0, ref_count * REF_SIZE, 8);
-        work_run(ref_near_probe, 0, ref_count, 4);
-        for (UINT s = 0; s < 32; ++s) if (ref_sheet[s]) { VirtualFree(ref_sheet[s], 0, MEM_RELEASE); ref_sheet[s] = 0; }
         ui_hd_release(&ref_spare);
         ref_spare = ref_page; ref_spare_serial = ui_present_serial;
         rt_zero(&ref_page, sizeof(ref_page));
-        if (ui_hd_upload(ref_pixels, REF_WIDE, high, &ref_page)) { ref_handle = ref_page.handle; ref_device = *(void **)(game + 0xc8d10); }
+        if (!ref_make(128) && ref_count) ref_make(64); /* (at twice the first they are 64 MB, and the pages of some tracks have no room left) */
+        ref_scene_collect(p);
+        for (UINT s = 0; s < 32; ++s) if (ref_sheet[s]) { VirtualFree(ref_sheet[s], 0, MEM_RELEASE); ref_sheet[s] = 0; }
+        VirtualFree(ref_lit, 0, MEM_RELEASE);
     }
-    if (ref_raw) VirtualFree(ref_raw, 0, MEM_RELEASE);
-    if (ref_pixels) VirtualFree(ref_pixels, 0, MEM_RELEASE);
-    if (ref_lit) VirtualFree(ref_lit, 0, MEM_RELEASE);
-    ref_raw = ref_pixels = 0; ref_lit = 0;
+    ref_lit = 0;
     wo_render_event("track_mirror_pictures", ref_handle ? ref_count : 0);
 }
 /* --- In a frame --- */
 static float ref_wave[3];
 static BOOL ref_frame(void) { /* once a section */
-    if (!ref_handle || !ref_profile || ref_profile->rt_track_wet <= 0) return FALSE;
+    if (!ref_handle || !ref_profile) return FALSE;
     if (*(void **)(game + 0xc8d10) != ref_device) { ref_forget(); rt_baked_valid = FALSE; return FALSE; }
     if (ref_skyless && backdrop_count) { rt_baked_valid = FALSE; return FALSE; }
     if (ref_spare.surface && ui_present_serial - ref_spare_serial > 4u) ui_hd_release(&ref_spare);
+    if (ui_present_serial - cloud_spare_serial > 4u && cloud_spare.surface) ui_hd_release(&cloud_spare);
     float t = (float)ship_trail_clock;
     ref_wave[0] = rt_fmod1(t * 0.37f); ref_wave[1] = rt_fmod1(t * 0.53f); ref_wave[2] = rt_fmod1(t * 0.91f);
     return TRUE;
@@ -384,34 +830,211 @@ static __inline__ void ref_uv(UINT p, RtVec3 at, RtVec3 r, float *u, float *v) {
         r = track_unit(q);
         ref_place(r, &a, &b);
     }
-    float edge = 1.0f - 2.0f / (float)REF_SIZE, r2 = a * a + b * b;
+    float edge = 1.0f - 2.0f / (float)ref_size, r2 = a * a + b * b;
     if (r2 > edge * edge) { float k = edge * track_rsqrt(r2); a *= k; b *= k; }
-    *u = ((float)(p % REF_ACROSS) + (a + 1.0f) * 0.5f) * ((float)REF_SIZE / (float)REF_WIDE);
-    *v = ((float)(p / REF_ACROSS) + (b + 1.0f) * 0.5f) * (float)REF_SIZE / (float)ref_high;
+    *u = ((float)(p % REF_ACROSS) + (a + 1.0f) * 0.5f) * ((float)ref_size / (float)ref_wide);
+    *v = ((float)(p / REF_ACROSS) + (b + 1.0f) * 0.5f) * (float)ref_size / (float)ref_high;
 }
-/* One point of the road, in both its pictures: `at` in the world, its place as the game
- * has it, `w` the second's share. */
-static void ref_point(LitVertex *one, LitVertex *two, const LitVertex *place, RtVec3 at, RtVec3 n, const RefFace *f, float w, float damp, BOOL moves) {
+/* What of the water stays where it is as steep as that (the normal's height): all of it on the
+ * level, and none, for it runs off, from 16 degrees on. */
+static float ref_mirrored(float share);
+static float ref_stays(float up) {
+    if (up < 0.95f) return 0;
+    return 1.0f - light_smoothstep(0.035f, 0.28f, light_sqrt(up < 1.0f ? 2.0f * (1.0f - up) : 0));
+}
+/* A rail: painted metal beside the road, rough. Nothing of the rain stays on it. */
+#define REF_RAIL_FROM 16000.0f
+#define REF_RAIL_FAR 34000.0f
+/* A place on the smaller page, where a picture is kept a texel further from the next. */
+static void ref_rough_uv(UINT p, RtVec3 at, RtVec3 r, float *u, float *v) {
+    ref_uv(p, at, r, u, v);
+    float cu = ((float)(p % REF_ACROSS) + 0.5f) / (float)REF_ACROSS, cv = ((float)(p / REF_ACROSS) + 0.5f) * (float)ref_size / (float)ref_high, half_u = 0.5f / (float)REF_ACROSS, half_v = 0.5f * (float)ref_size / (float)ref_high;
+    float a = (*u - cu) / half_u, b = (*v - cv) / half_v, r2 = a * a + b * b, k = r2 > 0.90f * 0.90f ? 0.90f * track_rsqrt(r2) : 1.0f;
+    *u = cu + a * k * half_u; *v = (cv + b * k * half_v) * (float)ref_high / (float)ref_size * (float)REF_ROUGH_SIZE / (float)ref_rough_tall;
+}
+/* How much of it rough metal shows, as it multiplies its picture: nearly all, and all along it. */
+static float ref_rail_share(float graze, float dist) {
+    float k = ref_profile->rt_track_rails * (0.42f + 0.50f * graze * graze * graze) * (1.0f - light_smoothstep(REF_RAIL_FROM, REF_RAIL_FAR, dist));
+    return light_clamp(ref_mirrored(light_clamp(k, 0, 1)) * (REF_ROUGH_SHOWN / REF_RANGE_SHOWN) * 255.0f * track_metal_share, 0, 255.0f);
+}
+static void ref_rail(RefPoint *o, RtVec3 at, RtVec3 n, const RefFace *f) {
     RtVec3 away = rv3_sub(at, track_eye);
-    float d2 = rv3_dot(away, away);
-    RtVec3 look = rv3_mul(away, track_rsqrt(d2 > 1.0f ? d2 : 1.0f));
-    if (moves && ref_profile->rt_track_ripple > 0) n = ref_rippled(at, n, ref_profile->rt_track_ripple);
+    float d2 = rv3_dot(away, away), near_by = track_rsqrt(d2 > 1.0f ? d2 : 1.0f);
+    RtVec3 look = rv3_mul(away, near_by);
+    float facing = -rv3_dot(look, n);
+    if (facing < 0.03f) { n = track_unit(rv3_add(n, rv3_mul(look, -(0.03f - facing)))); facing = 0.03f; }
+    rt_zero(o, sizeof(*o));
+    /* One picture to a face: between two its points would lie all over the page. */
+    ref_rough_uv((UINT)(f->second ? f->b : f->a), at, rv3_add(look, rv3_mul(n, 2.0f * facing)), o->u, o->v);
+    o->c[0] = ref_rail_share(1.0f - facing, d2 * near_by);
+    o->dull = 1.0f;
+}
+/* One point's share in its face's layers. `w`: how far it is the second picture's; `rain`:
+ * how far out in the weather; both: does its face show both pictures? */
+#ifndef REF_ONE_NEAR
+#define REF_ONE_NEAR 20000.0f  /* from here to there a face comes to one picture, */
+#define REF_ONE_FAR 30000.0f
+#endif
+#define REF_FINE 12000.0f      /* and in this, from ref_fine_from, the clouds and its material to what they are on the whole */
+#define REF_DRY_SHARE 0.92f
+static float ref_textured(float dry) { return dry > 0.42f ? (dry - 0.42f) * (1.0f / 0.58f) : 0; } /* dry enough for its material to be seen in its shine */
+/* Looked at along, what a dry road is made of and how dark it is painted matters less and
+ * less: asphalt seen from low down throws a lamp back as a pale, soft streak, and from above
+ * next to nothing. So it is on a track that is dry (rt_track_dry 1; below 0.6 none of it). */
+#define DRY_OPEN 0.92f  /* of what its material keeps back */
+#define DRY_CLEAR 0.75f /* and of what the clouds do */
+static float ref_open(float facing, float up, float own) { return ref_dry <= 0 ? 0 : ref_dry * light_smoothstep(0.50f, 0.92f, 1.0f - facing) * light_smoothstep(0.45f, 0.85f, up) * ref_textured(own); } /* (the road; not its walls, nor what is over it) */
+/* The share of light that is thrown back, by how much along it is looked at: next to nothing
+ * of it from above, nearly all along it. Standing water and ice are smooth; what is damp, and
+ * still more what is dry, is rough, and throws back little even along it. */
+static float ref_share(float graze, float track_wet, float wet, float dry) {
+    float g2 = graze * graze, g5 = g2 * g2 * graze, rains = light_smoothstep(0.40f, 1.0f, track_wet);
+    float damp = 0.016f + 0.38f * g5, stands = light_clamp(0.030f + 1.10f * g5, 0, 0.72f), water = damp + (stands - damp) * rains;
+    float own = dry * (0.035f + 0.22f * g5);
+    own += (dry * (0.010f + 0.24f * g2 * g2) - own) * ref_dry;
+    return own + (water - own) * wet;
+}
+/* As it multiplies a picture that holds REF_RANGE and is shown as the screen is. */
+static float ref_mirrored(float share) {
+    static float table[258]; /* to a share of 1 */
+    if (table[256] == 0) for (UINT i = 0; i < 258; ++i) {
+        float x = (float)i * (REF_RANGE / 256.0f);
+        table[i] = x < 1.0f ? light_pow(x, 1.0f / 2.2f) : light_sqrt(x);
+    }
+    if (share < 1.0f / 256.0f) { float x = light_clamp(share, 0, 1) * 256.0f; return table[1] * light_sqrt(x); } /* steep there */
+    float at = light_clamp(share, 0, 1) * 256.0f;
+    UINT i = (UINT)at;
+    return table[i] + (table[i + 1u] - table[i]) * (at - (float)i);
+}
+static void ref_point(RefPoint *o, RtVec3 at, RtVec3 n, const RefFace *f, float w, float rain, float level, BOOL both, BOOL moves) {
+    if (f->rail) { ref_rail(o, at, n, f); return; }
+    RtVec3 away = rv3_sub(at, track_eye);
+    float d2 = rv3_dot(away, away), near_by = track_rsqrt(d2 > 1.0f ? d2 : 1.0f), dist = 1.0f / near_by;
+    RtVec3 look = rv3_mul(away, near_by);
+    const SceneTrackProfile *p = ref_profile;
+    /* On a slope water runs off; ice stays. */
+    float frozen = p->rt_track_ice, stays = level + (1.0f - level) * frozen, wet = ref_wetness(p->rt_track_wet * rain) * stays;
+    if (moves && p->rt_track_ripple > 0 && wet > 0 && dist < 8000.0f) n = ref_rippled(at, n, p->rt_track_ripple * wet * (1.0f - light_smoothstep(3500.0f, 8000.0f, dist)));
     n = track_unit(n);
     float facing = -rv3_dot(look, n);
     if (facing < 0.015f) { n = track_unit(rv3_add(n, rv3_mul(look, -(0.015f - facing)))); facing = 0.015f; }
     RtVec3 r = rv3_add(look, rv3_mul(n, 2.0f * facing));
-    float graze = 1.0f - facing, g2 = graze * graze, sheen = 0.17f + 1.40f * g2 * graze; /* little from above, or it lies on the road like milk */
-    /* Wet, and wetter in its hollows, which are mirrors. */
-    float pool = light_smoothstep(0.75f, 1.55f, damp);
-    float k = ref_profile->rt_track_wet * sheen * (0.46f + 0.54f * pool) * (1.0f / REF_HEADROOM) * track_metal_share;
+    float k = ref_share(1.0f - facing, p->rt_track_wet, wet, p->rt_track_dry);
+    float fine = 1.0f - light_smoothstep(ref_fine_from, ref_fine_from + REF_FINE, dist), own = 1.0f - REF_DRY_SHARE * wet, open = ref_open(facing, n.y, own), dull = own * (1.0f - DRY_OPEN * open), shown = dull * ref_textured(own) * fine, clouds = 1.0f - DRY_CLEAR * open;
+    k = ref_mirrored(k) * (1.0f - (1.0f - fine) * clouds * cloud_keeps) * (1.0f - (dull - shown) * (1.0f - f->gloss)) * track_metal_share * (255.0f / REF_HEADROOM);
+    float second = f->second ? 1.0f - w : w;
+    second *= 1.0f - light_smoothstep(REF_ONE_NEAR, REF_ONE_FAR, dist);
     for (UINT i = 0; i < 2; ++i) {
-        LitVertex *v = i ? two : one;
-        float mine = light_clamp(k * (i ? w : 1.0f - w), 0, 1);
-        DWORD c = (DWORD)(mine * 255.0f + 0.5f);
-        v->x = place->x; v->y = place->y; v->z = place->z;
-        v->reserved = TRACK_MIRROR_TAG;
-        v->specular = 0;
-        v->color = 0xff000000u | c << 16 | c << 8 | c;
-        if (c) ref_uv(i ? f->b : f->a, at, r, &v->u, &v->v); else { v->u = v->v = 0; }
+        o->c[i] = light_clamp(k * (i ? second : 1.0f - second), 0, 255.0f);
+        if (!i || both) ref_uv((UINT)(i != f->second ? f->b : f->a), at, r, o->u + i, o->v + i); else o->u[1] = o->v[1] = 0;
     }
+    o->tint = frozen * wet;
+    /* The clouds lie over the world, on a wall along it. */
+    o->cu = (f->axis == 0 ? at.z : at.x) * (1.0f / CLOUD_SPAN);
+    o->cv = (f->axis == 1 ? at.z : at.y * 2.0f) * (1.0f / CLOUD_SPAN);
+    o->mask = fine * clouds; o->dull = shown;
+    float damp = p->rt_track_wet > 0 ? light_clamp(rain * stays, 0, 1) : 0;
+    o->damp = damp * fine; o->rest = damp * (1.0f - fine) * cloud_darkens;
+}
+/* Which layers a face has, as track_plan says. One with holes in it may not shine: what is
+ * behind it shows there; nor one that turns its back. */
+static BYTE ref_layers(UINT face, UINT slot, const LitVertex *quad) {
+    RefFace *r = ref_face + face;
+    if (!r->shiny) return 0;
+    if (!ref_holes[face]) {
+        float lo[2] = {1, 1}, hi[2] = {0, 0};
+        for (UINT k = 0; k < 4; ++k) {
+            if (quad[k].u < lo[0]) lo[0] = quad[k].u;
+            if (quad[k].u > hi[0]) hi[0] = quad[k].u;
+            if (quad[k].v < lo[1]) lo[1] = quad[k].v;
+            if (quad[k].v > hi[1]) hi[1] = quad[k].v;
+        }
+        ref_holes[face] = ship_page_holes(slot, lo[0], lo[1], hi[0], hi[1]) ? 2 : 1;
+        r->gloss = mat_mean_gloss(slot, lo, hi);
+        for (UINT k = 0; k < 4; ++k) r->level[k] = ref_stays(track_normal[face][k].y);
+    }
+    if (ref_holes[face] != 1) return 0;
+    const BYTE *t = rt_baked_track_ptr + face * 20;
+    RtVec3 n = track_face_normal(t);
+    const float wet_track = ref_profile->rt_track_wet;
+    float nearest = 1e30f;
+    BOOL seen = FALSE, dry = FALSE, rained = FALSE;
+    for (UINT k = 0; k < 4; ++k) {
+        RtVec3 d = rv3_sub(track_eye, rt_tr_verts[((const WORD *)t)[k]]);
+        float d2 = rv3_dot(d, d);
+        if (rv3_dot(d, n) > 0) seen = TRUE;
+        if (d2 < nearest) nearest = d2;
+        float stays = r->level[k] + (1.0f - r->level[k]) * ref_profile->rt_track_ice;
+        if (1.0f - REF_DRY_SHARE * ref_wetness(wet_track * r->rain[k]) * stays > 0.425f) dry = TRUE;
+        if (r->rain[k] * stays > 0.01f) rained = TRUE;
+    }
+    if (!seen) return 0;
+    float reach = light_sqrt(nearest);
+    if (r->rail) return rough_handle && ref_profile->rt_track_rails > 0 && reach < REF_RAIL_FAR ? 64 : 0;
+    BYTE has = 1;
+    if (reach < REF_ONE_FAR && (r->w[0] > 0 || r->w[1] > 0 || r->w[2] > 0 || r->w[3] > 0) && (r->w[0] < 1 || r->w[1] < 1 || r->w[2] < 1 || r->w[3] < 1)) has |= 2;
+    if (reach < ref_fine_from + REF_FINE) {
+        has |= 4;
+        if (dry) has |= 8;
+        if (rained && wet_track > 0) has |= 16;
+    }
+    return has;
+}
+static void ref_scene_draw(UINT o, int before) {
+    if (!ref_scene_verts || o >= rt_scn_obj_count || !ref_object[o].count || !track_metal_begin()) return;
+    BOOL mirrors = track_metal_ready && ref_frame();
+    if (!ref_scene_verts) return; /* (made anew: ref_frame) */
+    RtVec3 gone = rv3_sub(track_object_at[o], track_eye);
+    int at = *(int *)(game + 0x53f19c);
+    if (at < 1 || at + 1 > 4096) return;
+    if (light_sqrt(rv3_dot(gone, gone)) - track_object_size[o] > REF_SCENE_FAR || !track_metal_seen(track_object_at[o], track_object_size[o], REF_SCENE_FAR)) mirrors = FALSE;
+    if (!mirrors && !ref_object[o].lamps) return;
+    UINT shown = 0;
+    /* The far ones in turn. */
+    float gone_by = light_sqrt(rv3_dot(gone, gone)) - track_object_size[o];
+    UINT period = gone_by < 9000.0f ? 1u : (gone_by < 22000.0f ? 3u : 8u);
+    if (mirrors && period > 1 && ref_object[o].serial && ui_present_serial + 1u - ref_object[o].serial <= period && (ui_present_serial + o) % period) {
+        shown = ref_object[o].shown;
+        goto queue;
+    }
+    float all = ref_profile->rt_scene_gloss * track_metal_share * (255.0f / REF_HEADROOM) * REF_RANGE_SHOWN;
+    for (UINT i = ref_object[o].first; i < ref_object[o].first + ref_object[o].count; ++i) {
+        const RefScene *s = ref_scene + i;
+        LitVertex *v = ref_scene_v + i;
+        if (s->pic == REF_LAMP) { ++shown; continue; }
+        if (!mirrors) { v->color = 0xff000000u; continue; }
+        RtVec3 away = rv3_sub(s->at, track_eye);
+        float d2 = rv3_dot(away, away), near_by = track_rsqrt(d2 > 1.0f ? d2 : 1.0f);
+        RtVec3 look = rv3_mul(away, near_by);
+        float facing = -rv3_dot(look, s->n), far_off = light_smoothstep(0.55f * REF_SCENE_FAR, REF_SCENE_FAR, d2 * near_by);
+        if (facing < 0) facing = 0;
+        if (s->rough == 2) {
+            float lit[3];
+            rail_glint(s->light, s->n, look, ref_profile->rt_track_rails * track_metal_share * (1.0f - light_smoothstep(REF_RAIL_FROM, REF_RAIL_FAR, d2 * near_by)), lit);
+            v->color = track_colour(lit);
+            if (v->color & 0xf0f0f0u) ++shown;
+            continue;
+        }
+        if (s->rough) {
+            DWORD g = (DWORD)ref_rail_share(1.0f - facing, d2 * near_by) & 255u;
+            ref_rough_uv(s->pic, s->at, rv3_add(look, rv3_mul(s->n, 2.0f * facing)), &v->u, &v->v);
+            v->color = 0xff000000u | g << 16 | g << 8 | g;
+            if (g > 7u) ++shown;
+            continue;
+        }
+        float graze = 1.0f - facing, k = all * (1.0f - far_off) * (s->straight + (1.0f - s->straight) * graze * graze * graze) * light_smoothstep(0, 0.06f, facing);
+        ref_uv(s->pic, s->at, rv3_add(look, rv3_mul(s->n, 2.0f * facing)), &v->u, &v->v);
+        v->color = 0xff000000u | (DWORD)light_clamp(s->rgb[0] * k, 0, 255.0f) << 16 | (DWORD)light_clamp(s->rgb[1] * k, 0, 255.0f) << 8 | (DWORD)light_clamp(s->rgb[2] * k, 0, 255.0f);
+        if ((v->color & 0xf8f8f8u)) ++shown; /* (no more than nothing is not drawn) */
+    }
+    ref_object[o].shown = shown; ref_object[o].serial = mirrors ? ui_present_serial + 1u : 0;
+queue:
+    if (!shown) return;
+    BYTE *extra = render_entries + at * 96;
+    copy(extra, render_entries + before * 96, 96);
+    *(UINT *)(extra + 0x40) = 0;
+    *(const LitVertex **)(extra + 0x48) = ref_scene_v + ref_object[o].first;
+    *(UINT *)(extra + 0x4c) = ref_object[o].count;
+    *(const ShadowList **)(extra + 0x50) = ref_scene_l + o * 32u;
+    *(int *)(game + 0x53f19c) = at + 1;
 }

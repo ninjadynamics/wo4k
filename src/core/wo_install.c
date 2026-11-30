@@ -543,16 +543,18 @@ void wo_install_debanded(const WoMod *mod, const char *game_root, const WoJson *
     char *selection = wo_mod_path(mod, "manifests/deband-selection.json", &error);
     char *output = selection ? wo_mod_path(mod, "assets/sd", &error) : NULL;
     char *originals = output ? wo_path_join(game_root, WO_ORIGINALS_DIR, &error) : NULL;
-    bool ok = originals != NULL;
+    char *smoothed = originals ? wo_path_join(game_root, WO_SMOOTHED_DIR, &error) : NULL;
+    bool ok = smoothed != NULL;
     if (ok) {
         WoDebandOptions options = {game_root, output,     selection, plan,
-                                   native_receipt, false, cache,     originals};
+                                   native_receipt, false, cache,     originals, smoothed};
         WoDebandResult result;
         ok = wo_deband_install(&options, &result, &error);
     }
     if (!ok) {
         wo_log_text("textures_not_debanded", error.message);
     }
+    wo_free(smoothed);
     wo_free(originals);
     wo_free(output);
     wo_free(selection);
@@ -561,7 +563,7 @@ void wo_install_debanded(const WoMod *mod, const char *game_root, const WoJson *
 bool wo_install_upscaled(const WoMod *mod, const char *game_root, bool wanted,
                          const WoJson *catalog, WoHashCache *cache, WoProgress *progress,
                          WoError *error) {
-    char *source = wo_path_join(game_root, WO_ORIGINALS_DIR, error);
+    char *source = wo_path_join(game_root, WO_SMOOTHED_DIR, error);
     char *output = source ? wo_mod_path(mod, "assets/hd", error) : NULL;
     char *authored = output ? wo_mod_path(mod, "assets/auth", error) : NULL;
     bool ok = authored != NULL;

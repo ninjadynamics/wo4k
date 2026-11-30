@@ -266,7 +266,7 @@ static void test_layer(void) {
     WoNativeOptions natives = {game, plan, NULL, NULL, NULL, false, false, NULL, false};
     WoJson *receipt = NULL;
     CHECK_OK(wo_natives_install(&natives, &receipt, &error), &error);
-    WoDebandOptions options = {game, output, selection, plan, receipt, false, NULL, NULL};
+    WoDebandOptions options = {game, output, selection, plan, receipt, false, NULL, NULL, NULL};
     WoDebandResult result;
 
     /* Without the choices nothing is made. */
@@ -336,6 +336,42 @@ static void test_layer(void) {
     write_choices(selection, "v1");
     CHECK_OK(wo_deband_install(&options, &result, &error), &error);
     CHECK(result.built && wo_is_file(mine) && wo_is_file(mine_original));
+    /* With a smoothed folder: the same pictures for the upscaler. One chosen
+     * as "original" is as it is; the rest have ramps, and no grain. */
+    char *smoothed = wo_path_join(root, "game/textures/smoothed", &error);
+    char *mine_smoothed = wo_path_join(smoothed, "common-mine-cmp-0.png", &error);
+    char *road_smoothed = wo_path_join(smoothed, "track01-road-1-32.png", &error);
+    options.smoothed_dir = smoothed;
+    write_choices(selection, "original");
+    CHECK_OK(wo_deband_install(&options, &result, &error), &error);
+    CHECK(result.built && result.pictures == 1 && wo_is_file(mine_smoothed) && !wo_exists(mine));
+    WoBuf one = {0};
+    WoBuf other = {0};
+    CHECK_OK(wo_read_file(mine_original, 1 << 20, &one, &error), &error);
+    CHECK_OK(wo_read_file(mine_smoothed, 1 << 20, &other, &error), &error);
+    CHECK(one.len == other.len && !memcmp(one.data, other.data, one.len));
+    wo_buf_free(&one);
+    wo_buf_free(&other);
+    WoImage road_image;
+    CHECK_OK(wo_png_read(road_original, WO_PIXELS_RGBA, &image, &error), &error);
+    CHECK_OK(wo_png_read(road_smoothed, WO_PIXELS_RGBA, &road_image, &error), &error);
+    DebandOptions strict;
+    deband_defaults(&strict);
+    uint8_t *wanted = deband_band_ramps(image.pixels, 32, 32, strict.band, strict.reach, 1.0f);
+    CHECK(wanted && road_image.width == 32 && road_image.height == 32 &&
+          !memcmp(wanted, road_image.pixels, 32 * 32 * 4));
+    free(wanted);
+    wo_image_free(&road_image);
+    wo_image_free(&image);
+    CHECK_OK(wo_deband_install(&options, &result, &error), &error);
+    CHECK(!result.built);
+    write_choices(selection, "v1");
+    options.smoothed_dir = NULL;
+    CHECK_OK(wo_deband_install(&options, &result, &error), &error);
+    CHECK(result.built);
+    wo_free(road_smoothed);
+    wo_free(mine_smoothed);
+    wo_free(smoothed);
     options.originals_dir = NULL;
     wo_free(road_original);
     wo_free(mine_original);

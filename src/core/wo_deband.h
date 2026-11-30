@@ -29,8 +29,13 @@
  *
  * With an originals folder, every picture the choices name is also written
  * there as the sheet has it, whatever its choice, "original" included: what
- * the upscaler starts from (wo_upscaled.h), so that upscaling does not
- * depend on debanding. Those are not placed on the sheets.
+ * the maintainer's tools start from. With a smoothed folder, every one of
+ * them is written there too, as the upscaler wants it (wo_upscaled.h): its
+ * bands made ramps, and nothing else. That is the strict kind of ramp, which
+ * only redraws the steps of a staircase and leaves light and dark details
+ * alone, without the filter's and the dither's grain, which upscaled would
+ * be a weave. A picture chosen as "original" is there as it is, and so is a
+ * road's tile. Neither folder's pictures are placed on the sheets.
  *
  * The step runs again only when something it was made from has changed:
  * the choices, the filter, or the sheets. PNGs deleted in between stay
@@ -51,6 +56,7 @@ typedef struct WoDebandOptions {
     bool force;                   /* build even when nothing has changed */
     WoHashCache *cache;           /* optional */
     const char *originals_dir;    /* optional: every named picture's own texels (see above) */
+    const char *smoothed_dir;     /* optional: the same with ramps for bands (see above) */
 } WoDebandOptions;
 
 typedef struct WoDebandResult {

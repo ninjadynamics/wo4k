@@ -142,6 +142,7 @@ static void test_scene_light(BYTE *image);
 static void test_track_reflect(BYTE *image);
 #include "test_scene_lighting.c"
 #include "test_scene_light.c"
+#include "test_light_bake.c"
 #include "test_track_reflect.c"
 #include "test_keyboard_focus.c"
 #include "test_native_transform_finish.c"
@@ -155,6 +156,10 @@ static void test_track_reflect(BYTE *image);
 #include "test_hd_retire.c"
 #include "test_dx_error.c"
 #include "test_screenshot.c"
+#include "test_frame_motion.c"
+#include "test_profile_sampler.c"
+#include "test_video_memory.c"
+#include "test_emit.c"
 void wo_render_event(const char *name,DWORD value){
     const char *wanted="render_race_ui_clock";while(*name && *name==*wanted){++name;++wanted;}if(!*name && !*wanted)race_ui_event=value;
 }
@@ -313,6 +318,11 @@ void __stdcall test_entry(void){
     test_exhaust_trail_interpolation(image);
     test_train_route(image);
     test_palette_cycle(image);
+    test_frame_motion(image);
+    test_profile_sampler();
+    test_video_memory();
+    test_emit(image);
+    test_layers();
     test_board_adverts(image);
     test_ps1_native_emitters(image);
     /* Follow the actual patched race CALL target; emulate each native win.

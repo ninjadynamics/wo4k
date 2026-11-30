@@ -699,6 +699,7 @@ typedef struct Work {
     float *noise;
     WoStrList written; /* file names, each once */
     WoStrList originals; /* the same, of the originals folder */
+    WoStrList smoothed;  /* and of the smoothed folder */
     WoHdRegionIndex index;
 } Work;
 
@@ -819,15 +820,45 @@ static bool write_original(Work *work, const char *name, uint32_t width, uint32_
     return ok;
 }
 
-/* One frame, at the strength chosen for it. */
-static bool deband_frame(Work *work, const Region *region, const Choice *choice, Track *track,
-                         int64_t frame, WoError *error) {
+/* Ramps for bands, alone and of the strict kind. */
+static uint8_t *ramped(const uint8_t *rgba, uint32_t width, uint32_t height, WoError *error) {
+    DebandOptions settings;
+    deband_defaults(&settings);
+    uint8_t *out = deband_band_ramps(rgba, (int)width, (int)height, settings.band, settings.reach,
+                                     1.0f);
+    if (!out) {
+        wo_fail(error, WO_ERR_INTERNAL, "Out of memory.");
+    }
+    return out; /* for free(), not wo_free() */
+}
+
+/* The picture `name`, ready to be upscaled, into the smoothed folder, once. */
+static bool smoothed_wanted(const Work *work, const char *name) {
+    return work->options->smoothed_dir && !wo_strlist_contains_i(&work->smoothed, name);
+}
+
+static bool write_smoothed(Work *work, const char *name, uint32_t width, uint32_t height,
+                           uint8_t *rgba, WoError *error) {
+    char *path = wo_path_child(work->options->smoothed_dir, name, error);
+    WoImage image = {width, height, rgba};
+    bool ok = path && wo_png_write(path, &image, WO_PIXELS_RGBA, error) &&
+              wo_strlist_push(&work->smoothed, name, error);
+    wo_free(path);
+    return ok;
+}
+
+/* One frame's texels, at the strength chosen for it; or with ramps alone. */
+static uint8_t *smooth_frame(Work *work, const Region *region, const Choice *choice, Track *track,
+                             int64_t frame, bool ramps, WoError *error) {
     size_t texels = (size_t)region->width * region->height;
     uint8_t *rgba = wo_alloc_array(texels, 4, error);
     if (!rgba) {
-        return false;
+        return NULL;
     }
     to_rgba(region->pixels, texels, rgba);
+    if (ramps && choice->level == LEVEL_ORIGINAL) {
+        return rgba;
+    }
     bool joined = false;
     for (int side = 0; track && side < WO_DEBAND_SIDES; side++) {
         joined = joined || track->joins[(size_t)frame * WO_DEBAND_SIDES + (size_t)side].set;
@@ -835,10 +866,12 @@ static bool deband_frame(Work *work, const Region *region, const Choice *choice,
     bool ok = true;
     if (joined) {
         uint8_t *canvas = with_margins(track, (size_t)frame, rgba, error);
-        uint8_t *smooth = canvas ? filtered(work, canvas, region->width + 2 * MARGIN,
-                                            region->height + 2 * MARGIN, choice->level,
-                                            choice->file, error)
-                                 : NULL;
+        uint8_t *smooth = !canvas ? NULL
+                          : ramps ? ramped(canvas, region->width + 2 * MARGIN,
+                                           region->height + 2 * MARGIN, error)
+                                  : filtered(work, canvas, region->width + 2 * MARGIN,
+                                             region->height + 2 * MARGIN, choice->level,
+                                             choice->file, error);
         ok = smooth != NULL;
         for (uint32_t y = 0; ok && y < region->height; y++) {
             memcpy(rgba + (size_t)y * region->width * 4,
@@ -848,15 +881,38 @@ static bool deband_frame(Work *work, const Region *region, const Choice *choice,
         free(smooth);
         wo_free(canvas);
     } else {
-        uint8_t *smooth = filtered(work, rgba, region->width, region->height, choice->level,
-                                   choice->file, error);
+        uint8_t *smooth = ramps ? ramped(rgba, region->width, region->height, error)
+                                : filtered(work, rgba, region->width, region->height,
+                                           choice->level, choice->file, error);
         ok = smooth != NULL;
         if (ok) {
             memcpy(rgba, smooth, texels * 4);
         }
         free(smooth);
     }
-    ok = ok && write_picture(work, choice->file, region->width, region->height, rgba, error);
+    if (!ok) {
+        wo_free(rgba);
+        rgba = NULL;
+    }
+    return rgba;
+}
+
+static bool deband_frame(Work *work, const Region *region, const Choice *choice, Track *track,
+                         int64_t frame, WoError *error) {
+    uint8_t *rgba = smooth_frame(work, region, choice, track, frame, false, error);
+    bool ok = rgba && write_picture(work, choice->file, region->width, region->height, rgba, error);
+    wo_free(rgba);
+    return ok;
+}
+
+static bool ramp_frame(Work *work, const Region *region, const Choice *choice, Track *track,
+                       int64_t frame, WoError *error) {
+    if (!smoothed_wanted(work, choice->file)) {
+        return true;
+    }
+    uint8_t *rgba = smooth_frame(work, region, choice, track, frame, true, error);
+    bool ok =
+        rgba && write_smoothed(work, choice->file, region->width, region->height, rgba, error);
     wo_free(rgba);
     return ok;
 }
@@ -882,6 +938,33 @@ static bool was_written(const Work *work, const char *name) {
         }
     }
     return false;
+}
+
+/* A road's ramps: the whole picture's, but for the tiles kept as they are. */
+static bool ramp_road(Work *work, const Region *region, const char *name, uint32_t side,
+                      const Level *levels, WoError *error) {
+    if (!smoothed_wanted(work, name)) {
+        return true;
+    }
+    size_t texels = (size_t)region->width * region->height;
+    uint8_t *rgba = wo_alloc_array(texels, 4, error);
+    uint8_t *smooth = NULL;
+    if (rgba) {
+        to_rgba(region->pixels, texels, rgba);
+        smooth = ramped(rgba, region->width, region->height, error);
+    }
+    for (size_t i = 0; smooth && i < region->tile_count; i++) {
+        size_t left = i % side * ROAD_TILE;
+        size_t top = i / side * ROAD_TILE;
+        for (size_t y = 0; levels[i] != LEVEL_ORIGINAL && y < ROAD_TILE; y++) {
+            size_t at = ((top + y) * region->width + left) * 4;
+            memcpy(rgba + at, smooth + at, ROAD_TILE * 4);
+        }
+    }
+    bool ok = smooth && write_smoothed(work, name, region->width, region->height, rgba, error);
+    free(smooth);
+    wo_free(rgba);
+    return ok;
 }
 
 /* A road: the whole picture debanded once for each strength its tiles were
@@ -921,7 +1004,8 @@ static bool deband_road(Work *work, const Region *region, char *name, size_t nam
         name[0] = 0;
         return true;
     }
-    if (!write_original(work, road, region->width, region->height, region->pixels, error)) {
+    if (!write_original(work, road, region->width, region->height, region->pixels, error) ||
+        !ramp_road(work, region, road, side, levels, error)) {
         return false;
     }
     if (!wanted[LEVEL_V1] && !wanted[LEVEL_V2]) {
@@ -981,8 +1065,7 @@ static bool deband_slogan(Work *work, const Track *track, const char *archive, W
                         track->slogan.pixels, error)) {
         return false;
     }
-    if (!choice || choice->level == LEVEL_ORIGINAL || !valid_name(choice->file) ||
-        was_written(work, choice->file)) {
+    if (!choice || !valid_name(choice->file)) {
         return true;
     }
     Region picture;
@@ -990,6 +1073,12 @@ static bool deband_slogan(Work *work, const Track *track, const char *archive, W
     picture.width = track->slogan.width;
     picture.height = track->slogan.height;
     picture.pixels = track->slogan.pixels;
+    if (!ramp_frame(work, &picture, choice, NULL, 1, error)) {
+        return false;
+    }
+    if (choice->level == LEVEL_ORIGINAL || was_written(work, choice->file)) {
+        return true;
+    }
     return deband_frame(work, &picture, choice, NULL, 1, error);
 }
 
@@ -1054,8 +1143,9 @@ static bool region_picture(Work *work, const Region *region, char *name, size_t 
     }
     const Choice *choice = choices_find(&work->choices, archive, frame);
     if (choice && valid_name(choice->file) &&
-        !write_original(work, choice->file, region->width, region->height, region->pixels,
-                        error)) {
+        (!write_original(work, choice->file, region->width, region->height, region->pixels,
+                         error) ||
+         !ramp_frame(work, region, choice, track, frame, error))) {
         return false;
     }
     if (!choice || choice->level == LEVEL_ORIGINAL || !valid_name(choice->file) ||
@@ -1077,8 +1167,9 @@ static bool make_stamp(const WoDebandOptions *options, char stamp[WO_SHA256_HEX_
         return false;
     }
     WoBuf text = {0};
-    char *head = wo_format(error, "deband %d%s\n%s\n%lld\n", DEBAND_REVISION,
-                           options->originals_dir ? " originals" : "", selection,
+    char *head = wo_format(error, "deband %d%s%s\n%s\n%lld\n", DEBAND_REVISION,
+                           options->originals_dir ? " originals" : "",
+                           options->smoothed_dir ? " smoothed" : "", selection,
                            (long long)wo_json_int(options->native_receipt, "revision", -1));
     bool ok = head && wo_buf_append_str(&text, head, error);
     wo_free(head);
@@ -1108,7 +1199,8 @@ static bool build(Work *work, WoDebandResult *result, WoError *error) {
         !wo_natives_regions(options->game_root, options->plan, note_region, &work->regions,
                             error) ||
         !mark_whole(&work->regions, error) || !wo_mkdirs(options->output_dir, error) ||
-        (options->originals_dir && !wo_mkdirs(options->originals_dir, error))) {
+        (options->originals_dir && !wo_mkdirs(options->originals_dir, error)) ||
+        (options->smoothed_dir && !wo_mkdirs(options->smoothed_dir, error))) {
         return false;
     }
     for (size_t i = 0; i < work->regions.count; i++) {
@@ -1132,6 +1224,33 @@ static bool build(Work *work, WoDebandResult *result, WoError *error) {
     return true;
 }
 
+/* Pictures of the last build in `folder` that this one no longer makes. */
+static void remove_stale(const WoJson *before, const char *folder, const WoStrList *made) {
+    for (size_t i = 0; folder && i < wo_json_length(before); i++) {
+        const char *name = wo_json_as_str(wo_json_at(before, i), "");
+        bool kept = !valid_name(name) || wo_strlist_contains_i(made, name);
+        char *path = kept ? NULL : wo_path_child(folder, name, NULL);
+        if (path && wo_is_file(path)) {
+            wo_delete_file(path, NULL);
+        }
+        wo_free(path);
+    }
+}
+
+static bool put_names(WoJson *receipt, const char *key, const WoStrList *names) {
+    WoJson *list = wo_json_new_array();
+    bool ok = list != NULL;
+    for (size_t i = 0; ok && i < names->count; i++) {
+        ok = wo_json_push_str(list, names->items[i]);
+    }
+    if (ok) {
+        ok = wo_json_put(receipt, key, list);
+        list = NULL;
+    }
+    wo_json_free(list);
+    return ok;
+}
+
 bool wo_deband_install(const WoDebandOptions *options, WoDebandResult *result, WoError *error) {
     memset(result, 0, sizeof(*result));
     if (!options->selection || !wo_is_file(options->selection)) {
@@ -1149,6 +1268,7 @@ bool wo_deband_install(const WoDebandOptions *options, WoDebandResult *result, W
     }
     if (ok && !options->force && wo_is_file(index_path) &&
         (!options->originals_dir || wo_is_dir(options->originals_dir)) &&
+        (!options->smoothed_dir || wo_is_dir(options->smoothed_dir)) &&
         wo_str_eq(wo_json_str(previous, "stamp", ""), stamp)) {
         wo_json_free(previous);
         wo_free(index_path);
@@ -1176,16 +1296,8 @@ bool wo_deband_install(const WoDebandOptions *options, WoDebandResult *result, W
             }
             wo_free(path);
         }
-        const WoJson *old_originals = wo_json_get(previous, "originals");
-        for (size_t i = 0; options->originals_dir && i < wo_json_length(old_originals); i++) {
-            const char *name = wo_json_as_str(wo_json_at(old_originals, i), "");
-            bool kept = !valid_name(name) || wo_strlist_contains_i(&work.originals, name);
-            char *path = kept ? NULL : wo_path_child(options->originals_dir, name, NULL);
-            if (path && wo_is_file(path)) {
-                wo_delete_file(path, NULL);
-            }
-            wo_free(path);
-        }
+        remove_stale(wo_json_get(previous, "originals"), options->originals_dir, &work.originals);
+        remove_stale(wo_json_get(previous, "smoothed"), options->smoothed_dir, &work.smoothed);
         WoJson *receipt = wo_json_new_object();
         WoJson *files = wo_json_new_array();
         ok = receipt && files && wo_json_put_int(receipt, "format", 1) &&
@@ -1199,15 +1311,8 @@ bool wo_deband_install(const WoDebandOptions *options, WoDebandResult *result, W
             ok = wo_json_put(receipt, "files", files);
             files = NULL;
         }
-        WoJson *originals = ok ? wo_json_new_array() : NULL;
-        for (size_t i = 0; originals && ok && i < work.originals.count; i++) {
-            ok = wo_json_push_str(originals, work.originals.items[i]);
-        }
-        if (ok && originals) {
-            ok = wo_json_put(receipt, "originals", originals);
-            originals = NULL;
-        }
-        wo_json_free(originals);
+        ok = ok && put_names(receipt, "originals", &work.originals) &&
+             put_names(receipt, "smoothed", &work.smoothed);
         if (!ok) {
             wo_fail(error, WO_ERR_INTERNAL, "Out of memory.");
         }
@@ -1227,6 +1332,7 @@ bool wo_deband_install(const WoDebandOptions *options, WoDebandResult *result, W
     wo_hd_regions_free(&work.index);
     wo_strlist_free(&work.written);
     wo_strlist_free(&work.originals);
+    wo_strlist_free(&work.smoothed);
     wo_free(work.noise);
     regions_free(&work.regions);
     tracks_free(&work.tracks);

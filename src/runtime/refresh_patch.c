@@ -10,6 +10,7 @@ static int (__cdecl *old_refresh_present)(void);
 static LARGE_INTEGER menu_profile_last,menu_profile_window;
 static DWORD menu_profile_frames,menu_profile_max_us,menu_profile_late;
 static DWORD stall_present_max_us,stall_frame_max_us,stall_frame_count,stall_present_count;
+static double profile_work_us,profile_present_us;
 static LARGE_INTEGER profile_frame_end;
 static BOOL profile_frame_valid;
 /* Race pacing, once a second: the typical interval between presentations
@@ -227,21 +228,25 @@ static DWORD refresh_elapsed_us(LARGE_INTEGER begin,LARGE_INTEGER end) {
 }
 static int __cdecl refresh_present(void) {
     if(!refresh_active)return old_refresh_present();
+    motion_draw_end();
     ++present_serial;
     hide_game_cursor();
     prepare_intro_movie();
     startup_present();
     LARGE_INTEGER begin,end;QueryPerformanceCounter(&begin);
     BOOL race=refresh_race && *(DWORD *)(game+0x8c98c);
+    profile_frame(race);
     if(!race)profile_frame_valid=FALSE;
     else if(profile_frame_valid) {
         DWORD us=refresh_elapsed_us(profile_frame_end,begin);
         if(us>stall_frame_max_us)stall_frame_max_us=us;
+        profile_work_us+=us;
         if(us>=50000)++stall_frame_count;
     }
     title_overlay_present();
     if(race && !*(UINT *)(game+0x8f8dc))++pacing_empty;
     int result=old_refresh_present();QueryPerformanceCounter(&end);
+    frame_presented();
     ui_hd_presented();
     screenshot_poll();
     double ui_seconds=ui_last_time.QuadPart?(double)(end.QuadPart-ui_last_time.QuadPart)/refresh_frequency.QuadPart:0;
@@ -269,6 +274,7 @@ static int __cdecl refresh_present(void) {
     if(race) {
         DWORD us=refresh_elapsed_us(begin,end);
         if(us>stall_present_max_us)stall_present_max_us=us;
+        profile_present_us+=us;
         if(us>=50000)++stall_present_count;
         if(pacing_last_valid) {
             DWORD interval=refresh_elapsed_us(pacing_last,end),bucket=interval/PACING_BUCKET_US;
@@ -466,11 +472,13 @@ static void interpolate_render_matrix(float *matrix,const BYTE *skeleton) {
     interpolate_render_matrix_core(matrix,skeleton,TRUE);
 }
 static const BYTE *__cdecl refresh_skeleton(BYTE *skeleton) {
-    const BYTE *matrix=old_refresh_skeleton(skeleton);
+    const BYTE *matrix=old_refresh_skeleton(skeleton),*own=motion_skeleton(skeleton);
+    if(own) {refresh_last_matrix=refresh_last_skeleton=0;return own;}
     refresh_last_matrix=matrix;refresh_last_skeleton=skeleton;
     return matrix;
 }
 static void __cdecl __attribute__((noinline)) refresh_input(void) {
+    motion_draw_end();
     if(refresh_active && refresh_race && __builtin_return_address(0)==game+0x2abae) {
         ++refresh_epoch;++refresh_ticks_measured;
         /* Every original simulation iteration receives exactly one30Hz step,
@@ -498,6 +506,7 @@ static void __cdecl __attribute__((noinline)) refresh_reset(void) {
     QueryPerformanceCounter(&refresh_last_time);refresh_measure_time=refresh_last_time;
     *(DWORD *)(game+0x89c7c)=2;
 }
+static void refresh_forget_time(void) { if(refresh_active)QueryPerformanceCounter(&refresh_last_time); }
 static int __cdecl __attribute__((noinline)) refresh_clock(int unused) {
     if(!refresh_active || !refresh_race || __builtin_return_address(0)!=game+0x2b870)return old_refresh_clock(unused);
     if(simulation_active) {
@@ -520,6 +529,7 @@ static int __cdecl __attribute__((noinline)) refresh_clock(int unused) {
     UINT steps=schedule_next_refresh(delta);
     *(DWORD *)(game+0x89c7c)=steps*2;
     ++refresh_frame;++refresh_frames_measured;
+    motion_draw_begin();
     double elapsed=(double)(now.QuadPart-refresh_measure_time.QuadPart)/(double)refresh_frequency.QuadPart;
     if(elapsed>=1) {
         refresh_measured_fps=(UINT)(refresh_frames_measured/elapsed+0.5);
@@ -532,6 +542,13 @@ static int __cdecl __attribute__((noinline)) refresh_clock(int unused) {
         wo_render_event("motion_history_resets",motion_history_resets);
         motion_frames=motion_raw_changes=motion_draw_changes=motion_history_gaps=motion_history_resets=0;
         wo_render_event("profile_present_max_us",stall_present_max_us);
+        if(refresh_frames_measured) { /* on the whole: the game and the mod up to a frame's end, then what it hands the card (its buffers, and the water's), and the rest, which is the card and the screen */
+            wo_render_event("profile_work_mean_us",(DWORD)(profile_work_us/refresh_frames_measured));
+            wo_render_event("profile_execute_mean_us",(DWORD)(frame_execute_us/refresh_frames_measured));
+            wo_render_event("profile_mirror_mean_us",(DWORD)(frame_mirror_us/refresh_frames_measured));
+            wo_render_event("profile_present_mean_us",(DWORD)(profile_present_us/refresh_frames_measured));
+        }
+        profile_work_us=profile_present_us=0;frame_execute_us=frame_mirror_us=0;
         wo_render_event("profile_work_max_us",stall_frame_max_us);
         wo_render_event("profile_present_over_50ms",stall_present_count);
         wo_render_event("profile_work_over_50ms",stall_frame_count);
@@ -543,6 +560,7 @@ static int __cdecl __attribute__((noinline)) refresh_clock(int unused) {
             wo_render_event("pacing_median_us",pacing_median_us);
             wo_render_event("pacing_late_frames",late);
         }
+        profile_report();
         wo_render_event("pacing_empty_frames",pacing_empty);
         wo_render_event("effect_rewrite_failures",effect_rewrite_failures);effect_rewrite_failures=0;
         wo_render_event("hd_low_alpha_triangles",hd_low_alpha_triangles);hd_low_alpha_triangles=0;

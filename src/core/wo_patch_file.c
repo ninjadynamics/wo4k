@@ -118,6 +118,26 @@ bool wo_patch_install_executable(const char *source_dir, const char *destination
     return ok;
 }
 
+bool wo_patch_upgrade_executable(const char *path, const WoJson *manifest, const char *mod_root,
+                                 bool *changed, WoError *error) {
+    *changed = false;
+    char hash[WO_SHA256_HEX_SIZE];
+    if (!wo_sha256_file(path, hash, error)) {
+        return false;
+    }
+    if (wo_digest_eq(wo_json_str(manifest, "output_sha256", ""), hash)) {
+        return true;
+    }
+    const char *patch = patch_for(manifest, hash);
+    if (!patch) {
+        return true;
+    }
+    char *recipe = wo_path_child(mod_root, patch, error);
+    *changed = recipe && wo_patch_apply_file(path, recipe, path, error);
+    wo_free(recipe);
+    return *changed;
+}
+
 bool wo_patch_create(const char *source, const char *target, const char *recipe_path,
                      WoError *error) {
     WoBuf a = {0};

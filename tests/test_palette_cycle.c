@@ -75,13 +75,13 @@ static UINT cycle_fixture_archive(BYTE *out,const char *fall,UINT picture){
     return n;
 }
 typedef struct CycleSurface {IDirectDrawSurfaceVtbl *vtable;UINT id;} CycleSurface;
-static BYTE cycle_locked[2][8*64*4];
-static RECT cycle_lock_rect[2];
-static UINT cycle_locks,cycle_unlocks,cycle_lock_order[4];
+static BYTE cycle_locked[4][8*64*4];
+static RECT cycle_lock_rect[4];
+static UINT cycle_locks,cycle_unlocks,cycle_lock_order[8];
 static HRESULT cycle_lock_result;
 static HRESULT WINAPI fixture_cycle_lock(IDirectDrawSurface *surface,RECT *rect,DDSURFACEDESC *desc,DWORD flags,HANDLE event){
     (void)event;UINT id=((CycleSurface *)surface)->id;
-    if(cycle_locks<4)cycle_lock_order[cycle_locks]=id;
+    if(cycle_locks<8)cycle_lock_order[cycle_locks]=id;
     ++cycle_locks;
     if(!rect || !(flags&DDLOCK_WRITEONLY) || desc->dwSize!=sizeof(*desc))ExitProcess(285);
     if(cycle_lock_result<0)return cycle_lock_result;
@@ -219,6 +219,20 @@ static void __attribute__((noinline)) test_palette_cycle(BYTE *image){
     if(seen[0] || seen[2]!=0xffff0000 || seen[6]!=0xff0000ff || seen[8]!=0xff737373 || seen[10]!=0xff7b7b7b || seen[12]!=0xff202020 ||
        seen[3*64+9]!=0xff737373 || solid[0]!=0xff000000 || solid[8]!=0xff737373 || solid[64+2]!=0xffff0000)ExitProcess(287);
     palette_cycle_present();if(cycle_locks!=2)ExitProcess(287);
+    /* Scenery in the shade is drawn with paler copies of the page: the fall turns in those too. */
+    static CycleSurface shade={&vtable,2},sun={&vtable,3};
+    UiHdPage saved_shade=ui_hd_shade_pages[5],saved_sun=ui_hd_sun_pages[5];
+    ui_hd_shade_pages[5]=(UiHdPage){.surface=(IDirectDrawSurface *)&shade,.width=512};
+    ui_hd_sun_pages[5]=(UiHdPage){.surface=(IDirectDrawSurface *)&sun,.width=512};
+    palette_cycle_turn();palette_cycle_present();
+    if(cycle_locks!=6 || cycle_unlocks!=6 || cycle_lock_order[4]!=2 || cycle_lock_order[5]!=3 || !palette_cycle.live)ExitProcess(480);
+    for(UINT i=2;i<4;++i){
+        const DWORD *pale=(const DWORD *)cycle_locked[i];
+        if(cycle_lock_rect[i].left!=128 || cycle_lock_rect[i].bottom!=260 || pale[0] || pale[2]==0xffff0000 || (pale[2]>>24)!=255 || (pale[2]>>16&255)<200 || (pale[2]&255)<4 || (pale[2]&255)>80 || pale[8]>>24!=255)ExitProcess(481);
+        if((pale[8]&0xffffff)==(seen[8]&0xffffff) && (pale[10]&0xffffff)!=(seen[10]&0xffffff))ExitProcess(482);
+    }
+    ui_hd_shade_pages[5]=saved_shade;ui_hd_sun_pages[5]=saved_sun;
+    cycle_locks=2;
     /* A page that cannot be written ends it, and so does a sheet loading over the page. */
     cycle_lock_result=E_FAIL;palette_cycle_turn();palette_cycle_present();
     if(cycle_locks!=3 || palette_cycle.live)ExitProcess(288);

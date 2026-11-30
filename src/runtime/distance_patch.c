@@ -11,6 +11,13 @@ static TrackFn old_new_track,old_all_track;
 static FrameFn old_render_queue,old_release_matrices;
 static BYTE *distance_queue,*distance_primitives;
 static BYTE *distance_ordered;
+static BYTE distance_stage[DISTANCE_QUEUE_CAPACITY],distance_side[DISTANCE_QUEUE_CAPACITY]; /* what each entry of the queue is; those beside the road */
+static int distance_track[2]; /* the track's: from, to */
+/* The frame's batches, as they will be executed: what they are, the matrices they are drawn
+ * by, and their buffers (track_puddles.c draws them again, mirrored). */
+typedef struct QueueBatch { BYTE stage; DWORD view,projection; UINT first,last; } QueueBatch;
+static QueueBatch queue_batch[96];
+static UINT queue_batches;
 static DWORD *distance_execute,*distance_states;
 static DWORD retained_matrices[DISTANCE_QUEUE_CAPACITY*3];
 static UINT retained_count;
@@ -18,6 +25,16 @@ static BOOL have_matrices;
 static DWORD distance_batches,distance_sections;
 static DWORD track_sections_last,track_faces_last,track_vertices_last,track_incomplete_last;
 
+static UINT queue_batch_count(void) {return queue_batches<=sizeof(queue_batch)/sizeof(queue_batch[0])?queue_batches:0;}
+static void queue_batch_clear(void) {queue_batches=0;}
+static void queue_batch_at(UINT i,UINT *stage,DWORD *matrix,UINT *first,UINT *last) {
+    const QueueBatch *b=queue_batch+i;
+    *stage=b->stage;matrix[0]=b->view;matrix[1]=b->projection;*first=b->first;*last=b->last;
+}
+static void queue_buffer_at(UINT k,DWORD *buffer,DWORD *flags) {
+    *buffer=k<DISTANCE_EXECUTE_CAPACITY?distance_execute[k]:0;*flags=k<DISTANCE_EXECUTE_CAPACITY?distance_states[k]:0;
+}
+static void queue_beside(int at) {if(at>=0 && at<DISTANCE_QUEUE_CAPACITY)distance_side[at]=1;}
 static BOOL valid_refs(const OperandRef *refs,UINT n) {
     for(UINT i=0;i<n;++i)if(*(UINT *)(game+refs[i].rva)!=refs[i].expected)return FALSE;
     return TRUE;
@@ -41,6 +58,8 @@ static void restore_refs(const OperandRef *refs,UINT n) {
 static void draw_complete_track(BYTE *camera) {
     scene_light_prepare_frame();
     rt_begin_track_frame();
+    for(UINT i=0;i<DISTANCE_QUEUE_CAPACITY;++i)distance_side[i]=0;
+    distance_track[0]=distance_track[1]=*(int *)(game+0x53f19c);
     BYTE *track=*(BYTE **)(game+0x65f794);
     typedef BYTE *(__cdecl *DrawFn)(BYTE *,BYTE *,SHORT);
     DrawFn draw=(DrawFn)(game+0x1d2a0);
@@ -73,6 +92,8 @@ static void draw_complete_track(BYTE *camera) {
         } else ++track_incomplete_last;
         ++distance_sections;
     }
+    puddle_rain();
+    distance_track[1]=*(int *)(game+0x53f19c);
 }
 static void __cdecl new_track(BYTE *camera) {
     scene_level_loading=FALSE;
@@ -124,18 +145,37 @@ static UINT render_stage(const BYTE *entry) {
     if(shadows_active && vertices==shadow_vertices)return 2;
     return 1;
 }
+/* In the order they are drawn. The water lies on the track, under what stands over it. */
+static UINT queue_stage(UINT i,const BYTE *entry) {
+    UINT stage=render_stage(entry);
+    BOOL track=(int)i>=distance_track[0] && (int)i<distance_track[1];
+    const BYTE *vertices=*(const BYTE *const *)(entry+0x48);
+    if(stage==0)return QUEUE_STAGE_SKY;
+    if(stage==3)return QUEUE_STAGE_EFFECTS;
+    if(stage==2) {
+        DWORD tag=vertices?*(const DWORD *)(vertices+12):0;
+        if(tag==PUDDLE_TAG || tag==PUDDLE_FRAME_TAG || tag==RING_TAG)return QUEUE_STAGE_WATER;
+        return track || vertices==(const BYTE *)shadow_vertices?QUEUE_STAGE_ON_TRACK:QUEUE_STAGE_ON_HULLS;
+    }
+    if(track && !distance_side[i])return QUEUE_STAGE_TRACK;
+    return water_shows(entry)?QUEUE_STAGE_SOLID:QUEUE_STAGE_UNSEEN;
+}
 static void order_render_effects(UINT total) {
+    static BYTE kind[DISTANCE_QUEUE_CAPACITY];
     UINT output=0;
-    for(UINT stage=0;stage<4;++stage)for(UINT i=0;i<total;++i)
-        if(render_stage(distance_queue+i*96)==stage) {
-            copy(distance_ordered+output*96,distance_queue+i*96,96);++output;
+    for(UINT i=0;i<total;++i)kind[i]=(BYTE)queue_stage(i,distance_queue+i*96);
+    for(UINT stage=0;stage<QUEUE_STAGES;++stage)for(UINT i=0;i<total;++i)
+        if(kind[i]==stage) {
+            copy(distance_ordered+output*96,distance_queue+i*96,96);distance_stage[output]=(BYTE)stage;++output;
         }
     copy(distance_queue,distance_ordered,total*96);
+    distance_track[0]=distance_track[1]=0;
 }
 static void __cdecl render_queue(void) {
     if(!distance_active) {old_render_queue();return;}
     UINT total=*(UINT *)(game+0x53f19c),start=0;
-    if((exhaust_active || sprites_active) && total<=DISTANCE_QUEUE_CAPACITY)order_render_effects(total);
+    BOOL ordered=(exhaust_active || sprites_active) && total<=DISTANCE_QUEUE_CAPACITY;
+    if(ordered)order_render_effects(total);
     DWORD fade_before=*(DWORD *)(game+0x8b2d0);
     if(!total) {
         retain_current_matrices();old_render_queue();have_matrices=TRUE;return;
@@ -147,7 +187,7 @@ static void __cdecl render_queue(void) {
             /* Opaque geometry must finish before shadow and additive-effect
              * batches. Disabling effect depth writes alone cannot provide
              * correct compositing when later opaque batches overdraw them. */
-            if((exhaust_active || sprites_active) && end>start && render_stage(distance_queue+end*96)!=render_stage(distance_queue+start*96))break;
+            if(ordered && end>start && distance_stage[end]!=distance_stage[start])break;
             UINT add_vertices,add_triangles[32];BOOL fits=TRUE;
             if(!entry_budget(distance_queue+end*96,&add_vertices,add_triangles))break;
             if(vertices+add_vertices>6500)fits=FALSE;
@@ -173,7 +213,15 @@ static void __cdecl render_queue(void) {
         /* Native high-brightness fades skip alternate FRAMES. Every batch
          * must see the same prior-frame flag, rather than alternate batches. */
         *(DWORD *)(game+0x8b2d0)=fade_before;
+        UINT buffers=*(UINT *)(game+0x8f8dc);
+        layers_grouped=ordered && (distance_stage[start]==QUEUE_STAGE_TRACK || distance_stage[start]==QUEUE_STAGE_SOLID || distance_stage[start]==QUEUE_STAGE_UNSEEN);
         retain_current_matrices();old_render_queue();have_matrices=TRUE;
+        layers_grouped=FALSE;
+        if(ordered && queue_batches<sizeof(queue_batch)/sizeof(queue_batch[0])) {
+            QueueBatch *b=queue_batch+queue_batches++;
+            b->stage=distance_stage[start];b->view=*(DWORD *)(game+0x53f1d4);b->projection=*(DWORD *)(game+0x53f1b0);
+            b->first=buffers;b->last=*(UINT *)(game+0x8f8dc);
+        } else queue_batches=0xffff; /* too many to know */
         ++distance_batches;start=end;
     }
     *(UINT *)(game+0x53f19c)=total;

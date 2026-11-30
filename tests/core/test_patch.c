@@ -4,6 +4,7 @@
 #include "core/wo_hash.h"
 #include "core/wo_patch.h"
 #include "core/wo_patch_file.h"
+#include "core/wo_sources.h"
 #include "wo_test.h"
 
 static const char *ZERO_HASH = "0000000000000000000000000000000000000000000000000000000000000000";
@@ -221,6 +222,20 @@ static void test_files(void) {
     CHECK_OK(wo_patch_install_executable(game, out_dir, manifest, mod, &error), &error);
     CHECK_OK(wo_sha256_file(target, b, &error), &error);
     CHECK(wo_digest_eq(a, b));
+    /* An installed executable that an earlier release made is upgraded in
+     * place, once; the current one and a stranger are left as they are. */
+    bool changed = true;
+    CHECK_OK(wo_patch_upgrade_executable(target, manifest, mod, &changed, &error), &error);
+    CHECK(!changed);
+    CHECK_OK(wo_write_file(target, "MZ original bytes", 17, &error), &error);
+    CHECK_OK(wo_patch_upgrade_executable(target, manifest, mod, &changed, &error), &error);
+    CHECK(changed);
+    CHECK_OK(wo_sha256_file(target, b, &error), &error);
+    CHECK(wo_digest_eq(a, b));
+    CHECK_OK(wo_patch_upgrade_executable(other, manifest, mod, &changed, &error), &error);
+    CHECK(!changed);
+    CHECK_OK(wo_sha256_file(other, b, &error), &error);
+    CHECK(!wo_digest_eq(a, b));
     /* A recipe path that leaves the mod folder is refused. */
     wo_json_put_str(entry, "patch", "../outside.json");
     wo_json_put_str(manifest, "output_sha256", ZERO_HASH);
@@ -260,6 +275,8 @@ static void test_shipped_recipes(void) {
         CHECK(wo_digest_eq(recipe.target_sha256, wo_json_str(manifest, "output_sha256", "")));
         wo_patch_free(&recipe);
     }
+    /* What earlier releases installed is one of the sources: it is upgraded. */
+    CHECK(wo_supported_executable(manifest, "3c7a217df6bbc6c153a47abca9ace310ed642f7d6301cb56664d993d4c163ad2"));
     wo_json_free(manifest);
 }
 

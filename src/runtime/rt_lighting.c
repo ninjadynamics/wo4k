@@ -71,6 +71,7 @@ typedef struct RtScnObjRef {
     BOOL is_sign;
     BOOL is_translucent;
     BOOL has_super;
+    BOOL prop; /* it is sure to move: prop_metal.c */
     BYTE baked_skel[30]; /* 18-byte rot + 12-byte pos for O(1) static vs moving check */
     float baked_m[16];
 } RtScnObjRef;
@@ -257,7 +258,7 @@ static BOOL rt_is_sign_name(const char *name) {
            rt_ci_has(name, "screen") || rt_ci_has(name, "lostad");
 }
 static BOOL rt_is_baked_tag(DWORD tag) {
-    return tag == RT_BAKED_SHADE_TAG || tag == RT_BAKED_MID_TAG || tag == RT_BAKED_SUN_TAG;
+    return tag == RT_BAKED_SHADE_TAG || tag == RT_BAKED_MID_TAG || tag == RT_BAKED_SUN_TAG || tag == RT_OVER_SHADE_TAG || tag == RT_OVER_MID_TAG || tag == RT_OVER_SUN_TAG;
 }
 static void rt_clear_baked_tags(BYTE *vertices, UINT count) {
     for (UINT i = 0; i < count; ++i) {
@@ -1122,12 +1123,32 @@ static void ref_forget(void);
 static const ShadowList *backdrop_lists; /* backdrop_patch.c: the sky's own faces */
 static UINT backdrop_count;
 static BOOL lm_bake(const SceneTrackProfile *p, UINT sets);
+static BOOL lb_wanted(const SceneTrackProfile *p, UINT slot);
+static BOOL lb_valid; /* light_bake.c: the level has its light */
+static UINT lb_near_lamps(RtVec3 probe, UINT max_nl, RtVec3 *nl_dir, float (*nl_rgb)[3]);
+static BOOL lb_bake(const SceneTrackProfile *p, UINT slot, UINT sets);
 static void ref_bake(const SceneTrackProfile *p);
+static void refresh_forget_time(void);
+static void lm_release(void);
+static void ref_release(void);
+/* The game is a process of two gigabytes: how much of them a level leaves, to its log. */
+static void level_space(void) {
+    MEMORYSTATUSEX m;
+    rt_zero(&m, sizeof(m));
+    m.dwLength = sizeof(m);
+    if (GlobalMemoryStatusEx(&m)) wo_render_event("address_space_free_mb", (DWORD)(m.ullAvailVirtual >> 20));
+}
+static void ship_mesh_forget_props(void);
+static void prop_preload(void);
 static void lm_draw(UINT o, int before);
+static BOOL prop_named(const char *name);
+static void ref_scene_draw(UINT o, int before);
 static void rt_forget_level(void) {
     track_metal_forget();
     lm_forget();
     ref_forget();
+    lm_release();
+    ref_release(); /* what the last level had: the next one's pages need the room */
     backdrop_lists = 0; backdrop_count = 0;
     rt_baked_valid = FALSE;
     rt_baked_track_ptr = 0;
@@ -1256,6 +1277,7 @@ static void rt_prepare_track(UINT slot) {
         const BYTE *obj = ref->obj;
         char oname[20]; copy((BYTE *)oname, obj, 16); oname[16] = 0;
         BOOL non_caster = ref->is_translucent || rt_is_non_caster(oname);
+        ref->prop = prop_named(oname);
         const BYTE *skel = *(const BYTE *const *)(obj + 0x30);
         float m[16];
         if (!rt_skeleton_matrix(m, skel, 0)) {
@@ -1362,9 +1384,10 @@ static void rt_prepare_track(UINT slot) {
     rt_ctx.sun_dir = rv3_norm(rv3(p->sun_dir[0], p->sun_dir[1], p->sun_dir[2]));
     rt_onb(rt_ctx.sun_dir, &rt_ctx.sun_t, &rt_ctx.sun_b);
 
-    rt_run_pass(0, rt_tri_count);
     UINT bounces = p->rt_bounces;
     if (bounces > 4) bounces = 4;
+    if (!lb_wanted(p, slot) || !lb_bake(p, slot, sets)) { /* (light_bake.c, where its lights are listed) */
+    rt_run_pass(0, rt_tri_count);
     for (UINT b = 0; b < bounces; ++b) {
         rt_run_pass(1, rt_tri_count);
         for (UINT t = 0; t < rt_tri_count * 3; ++t) {
@@ -1377,6 +1400,9 @@ static void rt_prepare_track(UINT slot) {
     rt_run_pass(2, (UINT)fcnt);
     rt_run_pass(3, rt_scn_obj_count);
     if (!lm_bake(p, sets)) ref_bake(p);
+    }
+    ship_mesh_forget_props();
+    prop_preload();
     ship_scenery_colours();
 
     /* Keep base TRACK.TRF face RGBs synced to center sample (for any non-subdivided fallback) */
@@ -1402,6 +1428,8 @@ static void rt_prepare_track(UINT slot) {
     scene_track_applied_gen = scene_yaml_gen;
 
     DWORD elapsed = GetTickCount() - t_start;
+    refresh_forget_time(); /* none of it is the race's: its first camera would hurry to make up for it */
+    level_space();
     wo_render_event("render_rt_bake_ms", elapsed);
     wo_render_event("render_rt_triangles", rt_tri_count);
     wo_render_event("render_rt_bounces", bounces + 1);
@@ -1468,7 +1496,9 @@ static void rt_write_1x1_inplace(LitVertex *src_v, UINT face_start, UINT face_co
 }
 
 static BOOL track_metal_section(BYTE *entry, UINT face_start, UINT face_count);
-static void track_far_layers(const BYTE *entry, UINT face_start, UINT face_count, RtVec3 moved, const LitVertex *src, const LitVertex *v, const WORD *voff, const BYTE *bucket, const WORD *flags);
+static void track_far_layers(BYTE *entry, UINT face_start, UINT face_count, RtVec3 moved, const LitVertex *src, LitVertex *v, const WORD *voff, const BYTE *bucket, const WORD *flags);
+static BOOL track_far_shines(void);
+static BOOL track_far_lit(void);
 static void track_metal_scenery(UINT o, int before);
 static void rt_subdivide_track_entry(BYTE *entry, UINT face_start, UINT face_count) {
     if (rt_baked_valid) ship_track_tints(entry, face_start, face_count);
@@ -1490,10 +1520,10 @@ static void rt_subdivide_track_entry(BYTE *entry, UINT face_start, UINT face_cou
         if (rt_track_level[face_start + q] != 0) { any_sub = TRUE; break; }
     }
 
-    /* Fast path: every face in this section is 1x1 -> write baked 4-corner colors in-place. */
-    if (!any_sub || rt_frame_sec_used >= RT_FRAME_MAX_SECTIONS || face_count > 256) {
+    /* Fast path: every face in this section is 1x1 -> write baked 4-corner colors in-place,
+     * the game's own points, where nothing is to lie under them. */
+    if ((!any_sub && !track_far_shines() && !track_far_lit()) || rt_frame_sec_used >= RT_FRAME_MAX_SECTIONS || face_count > 256) {
         rt_write_1x1_inplace(src_v, face_start, face_count);
-        track_far_layers(entry, face_start, face_count, moved, src_v, 0, 0, 0, 0);
         return;
     }
 
@@ -1533,7 +1563,6 @@ static void rt_subdivide_track_entry(BYTE *entry, UINT face_start, UINT face_cou
     if (!need_v || rt_frame_vert_used + need_v > RT_FRAME_MAX_VERTS ||
         rt_frame_tri_used + need_t > RT_FRAME_MAX_TRIS) {
         rt_write_1x1_inplace(src_v, face_start, face_count);
-        track_far_layers(entry, face_start, face_count, moved, src_v, 0, 0, 0, 0);
         return;
     }
 
@@ -1752,6 +1781,39 @@ static const RtVec3 rt_ship_hemi_dirs[6] = {
     { 0.480f, 0.520f,  0.707f}
 };
 
+static UINT rt_near_lamps(RtVec3 probe, UINT max_nl, RtVec3 *nl_dir, float (*nl_rgb)[3]) {
+    UINT nl_count = 0;
+    if (lb_valid) return lb_near_lamps(probe, max_nl, nl_dir, nl_rgb);
+    float best_a[6] = {0, 0, 0, 0, 0, 0};
+    for (UINT li = 0; li < rt_light_count; ++li) {
+        const RtLocalLight *L = rt_lights + li;
+        RtVec3 toL = rv3_sub(L->pos, probe);
+        float d2 = rv3_dot(toL, toL);
+        if (d2 > L->range * L->range || d2 < 100.0f) continue;
+        float dist = light_sqrt(d2);
+        float fall = 1.0f - dist / L->range;
+        float atten = L->power * fall * fall / (1.0f + d2 * 4.5e-8f);
+        if (atten < 0.025f) continue;
+        UINT slot_k = nl_count;
+        if (nl_count == max_nl) {
+            UINT min_k = 0;
+            for (UINT k = 1; k < max_nl; ++k) if (best_a[k] < best_a[min_k]) min_k = k;
+            if (atten <= best_a[min_k]) continue;
+            slot_k = min_k;
+        }
+        RtVec3 ldir = rv3_mul(toL, 1.0f / dist);
+        if (rt_bvh_occluded(probe, ldir, 70.0f, dist > 260.0f ? dist - 260.0f : dist)) continue;
+        if (slot_k == nl_count) ++nl_count;
+        best_a[slot_k] = atten;
+        nl_dir[slot_k] = ldir;
+        nl_rgb[slot_k][0] = L->r * atten;
+        nl_rgb[slot_k][1] = L->g * atten;
+        nl_rgb[slot_k][2] = L->b * atten;
+    }
+    return nl_count;
+}
+static int prop_metal_draw(int before, const BYTE *object, const RtScnObjRef *ref, const BYTE *skel, const LitVertex *verts, UINT count);
+
 static void rt_light_ship_entry(const BYTE *object, int before) {
     if (!rt_baked_valid || !rt_ship_verts || !object || before < 0) return;
     if (!scene_light_racing() || !*(DWORD *)(game + 0x8c98c)) return;
@@ -1776,24 +1838,30 @@ static void rt_light_ship_entry(const BYTE *object, int before) {
     int scn_i = rt_scn_find(object);
     if (scn_i >= 0) {
         scn_ref = rt_scn_objs + scn_i;
-        if (scn_ref->is_sign || scn_ref->is_translucent || !skel) return;
-        if (!scn_ref->has_super &&
-            equal(scn_ref->baked_skel, skel, 18) &&
-            equal(scn_ref->baked_skel + 18, skel + 0x14, 12)) {
-            track_metal_scenery((UINT)scn_i, before);
-            lm_draw((UINT)scn_i, before);
-            return; /* Unmoved static scenery: keep its 4-bounce static bake! */
+        if (scn_ref->is_translucent || !skel || (scn_ref->is_sign && !scn_ref->prop)) return;
+        BOOL still = !scn_ref->has_super && equal(scn_ref->baked_skel, skel, 18) && equal(scn_ref->baked_skel + 18, skel + 0x14, 12), child = FALSE;
+        if (!still) {
+            if (!rt_skeleton_matrix(obj_m, skel, 0)) return;
+            have_obj_m = TRUE;
+            if (scn_ref->has_super) {
+                float diff = rt_fabs(obj_m[12] - scn_ref->baked_m[12]) +
+                             rt_fabs(obj_m[13] - scn_ref->baked_m[13]) +
+                             rt_fabs(obj_m[14] - scn_ref->baked_m[14]) +
+                             rt_fabs(obj_m[0]  - scn_ref->baked_m[0])  +
+                             rt_fabs(obj_m[5]  - scn_ref->baked_m[5])  +
+                             rt_fabs(obj_m[10] - scn_ref->baked_m[10]);
+                child = diff < 1e-4f; /* unmoved child-skeleton scenery */
+            }
         }
-        if (!rt_skeleton_matrix(obj_m, skel, 0)) return;
-        have_obj_m = TRUE;
-        if (scn_ref->has_super) {
-            float diff = rt_fabs(obj_m[12] - scn_ref->baked_m[12]) +
-                         rt_fabs(obj_m[13] - scn_ref->baked_m[13]) +
-                         rt_fabs(obj_m[14] - scn_ref->baked_m[14]) +
-                         rt_fabs(obj_m[0]  - scn_ref->baked_m[0])  +
-                         rt_fabs(obj_m[5]  - scn_ref->baked_m[5])  +
-                         rt_fabs(obj_m[10] - scn_ref->baked_m[10]);
-            if (diff < 1e-4f) { lm_draw((UINT)scn_i, before); return; } /* Unmoved child-skeleton scenery */
+        /* What moves, or is there to, is metal as the ships are; a sign's boards stay their own light. */
+        int metal = scn_ref->prop || (!still && !child) ? prop_metal_draw(before, object, scn_ref, skel, src_v, vc) : 0;
+        if (metal == 1 || scn_ref->is_sign) return;
+        if (still || child) { /* unmoved static scenery: keep its 4-bounce static bake! */
+            if (metal) return;
+            if (still) track_metal_scenery((UINT)scn_i, before);
+            lm_draw((UINT)scn_i, before);
+            if (still) ref_scene_draw((UINT)scn_i, before);
+            return;
         }
     }
 
@@ -1825,6 +1893,7 @@ static void rt_light_ship_entry(const BYTE *object, int before) {
             if (rt_is_self_lit_fx(oname)) return;
             if (!skel || !rt_skeleton_matrix(obj_m, skel, 0)) return;
             have_obj_m = TRUE;
+            if (!rt_ci_has(oname, "sphere") && prop_metal_draw(before, object, 0, skel, src_v, vc) == 1) return; /* (but a ball of lightning) */
         }
     }
 
@@ -1885,36 +1954,7 @@ static void rt_light_ship_entry(const BYTE *object, int before) {
     /* 1. On night tracks, gather up to 6 nearest visible local area lights with live BVH occlusion */
     RtVec3 nl_dir[6];
     float nl_rgb[6][3];
-    UINT nl_count = 0;
-    if (p->rt_mode == SCENE_RT_NIGHT_LOCAL) {
-        UINT max_nl = (matched_ship >= 0 || local_rad >= 180.0f) ? 6u : 3u;
-        float best_a[6] = {0, 0, 0, 0, 0, 0};
-        for (UINT li = 0; li < rt_light_count; ++li) {
-            const RtLocalLight *L = rt_lights + li;
-            RtVec3 toL = rv3_sub(L->pos, probe);
-            float d2 = rv3_dot(toL, toL);
-            if (d2 > L->range * L->range || d2 < 100.0f) continue;
-            float dist = light_sqrt(d2);
-            float fall = 1.0f - dist / L->range;
-            float atten = L->power * fall * fall / (1.0f + d2 * 4.5e-8f);
-            if (atten < 0.025f) continue;
-            UINT slot_k = nl_count;
-            if (nl_count == max_nl) {
-                UINT min_k = 0;
-                for (UINT k = 1; k < max_nl; ++k) if (best_a[k] < best_a[min_k]) min_k = k;
-                if (atten <= best_a[min_k]) continue;
-                slot_k = min_k;
-            }
-            RtVec3 ldir = rv3_mul(toL, 1.0f / dist);
-            if (rt_bvh_occluded(probe, ldir, 70.0f, dist > 260.0f ? dist - 260.0f : dist)) continue;
-            if (slot_k == nl_count) ++nl_count;
-            best_a[slot_k] = atten;
-            nl_dir[slot_k] = ldir;
-            nl_rgb[slot_k][0] = L->r * atten;
-            nl_rgb[slot_k][1] = L->g * atten;
-            nl_rgb[slot_k][2] = L->b * atten;
-        }
-    }
+    UINT nl_count = p->rt_mode == SCENE_RT_NIGHT_LOCAL ? rt_near_lamps(probe, (matched_ship >= 0 || local_rad >= 180.0f) ? 6u : 3u, nl_dir, nl_rgb) : 0;
 
     /* Race ships are metal (ship_metal.c), where their pages and mesh are ready. */
     if (matched_ship >= 0 && ship_metal_draw(before, object, matched_ship, src_v, vc, p, probe, nl_dir, nl_rgb, nl_count)) return;

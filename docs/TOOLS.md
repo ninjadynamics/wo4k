@@ -187,12 +187,14 @@ last texel column and row of the picture are not shown.
 Setup's **Upscale textures** makes this set on the player's computer
 (`src/core/wo_upscaled.c`, at 4x, when Play next starts). The tool is the
 same code for maintainers: `tools\neural-upscale.cmd` (or `wo4k-build upscale
-wobble\textures\originals assets\hd 4 assets\auth`) makes a whole set of
-upscaled textures in `assets/hd/` from the textures as the game has them, at
-2x or 4x: about 550 pictures in under half a minute. Those are in
-`wobble/textures/originals/`, which the deband step fills with every picture
-its choices name, whatever the choice: upscaling does not depend on
-debanding. It leaves out the pictures `assets/auth/`
+wobble\textures\smoothed assets\hd 4 assets\auth`) makes a whole set of
+upscaled textures in `assets/hd/`, at 2x or 4x: about 550 pictures in under
+half a minute. It starts from `wobble/textures/smoothed/`, which the deband
+step fills with every picture its choices name: as the game has it, with
+ramps for the bands of its few colours (only the steps of a staircase; light
+and dark details are left alone, and no grain is added), or as it is where
+the choice is "original". The light in the game brightens the textures, and
+would bring the bands out. It leaves out the pictures `assets/auth/`
 has and Valparaiso's waterfall. `assets/hd/upscaled.json` records what was
 made from which picture, so only changed pictures are made again, and
 unticking the option removes them. Play uses `assets/hd/` only while the

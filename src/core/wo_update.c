@@ -9,6 +9,7 @@
 #include "core/wo_log.h"
 #include "core/wo_net.h"
 #include "core/wo_release.h"
+#include "core/wo_sources.h"
 #include "core/wo_zip.h"
 
 #define METADATA_MAX_BYTES (4u << 20)
@@ -522,7 +523,7 @@ static bool apply_package(const WoMod *mod, const char *zip_path, const char *se
             char digest[WO_SHA256_HEX_SIZE];
             ok = manifest_path && wo_read_json(manifest_path, METADATA_MAX_BYTES, &manifest, error) &&
                  wo_sha256_file(exe, digest, error);
-            if (ok && !wo_digest_eq(digest, wo_json_str(manifest, "output_sha256", ""))) {
+            if (ok && !wo_supported_executable(manifest, digest)) { /* (an earlier release's is upgraded) */
                 *keep_session = true;
                 ok = wo_fail(error, WO_ERR_UNSUPPORTED,
                              "This release requires Install / repair with your original game "

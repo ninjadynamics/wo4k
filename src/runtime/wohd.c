@@ -77,6 +77,7 @@ void wo_render_event(const char *name,DWORD value) {logevent(name,value);}
 #include "crash_diagnostics.c"
 #include "portable_paths.c"
 #include "startup_launch.c"
+#include "video_memory.c"
 static MCIERROR send(const WCHAR *s,WCHAR *answer,UINT size) {
     LARGE_INTEGER begin,end,frequency;
     QueryPerformanceCounter(&begin);
@@ -110,6 +111,8 @@ static void prepare_game_folder(void) {
     /* The debugger may place a breakpoint on the first WinMain byte. */
     if(image[0x5b8b1]!=0xec || image[0x5b8b2]!=0x48 || image[0x5b8b3]!=0x53) return;
     SetCurrentDirectoryW(root);
+    WCHAR ddraw[MAX_PATH];copyw(ddraw,root);copyw(ddraw+lenw(ddraw),L"ddraw.dll");
+    logevent("video_memory_lifted",video_memory_lift((BYTE *)GetModuleHandleW(ddraw)));
     logevent("startup_code_kept_executable",wo_startup_keep_code_executable(image));
     logevent("startup_arena_grown",wo_startup_grow_arena(image));
     wo_paths_initialize(image);

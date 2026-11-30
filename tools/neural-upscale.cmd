@@ -1,6 +1,6 @@
 @echo off
-rem Make a set of upscaled textures for assets\hd from the textures as the
-rem game has them (wobble\textures\originals, which Setup and Play keep),
+rem Make a set of upscaled textures for assets\hd from the textures Setup and
+rem Play keep for it (wobble\textures\smoothed: the game's, with ramps for bands),
 rem with WO4K's own neural upscaler (src\core\wo_upscale.h); each upscaled
 rem picture is then debanded. What Setup's "Upscale textures" makes, at the
 rem scale chosen. Maintainer tool; never shipped.
@@ -19,8 +19,8 @@ if not exist "%tool%" (
     echo %tool% is not built yet. Run: mingw32-make tools
     goto finish
 )
-if not exist "%root%\wobble\textures\originals\*.png" (
-    echo There are no textures in %root%\wobble\textures\originals.
+if not exist "%root%\wobble\textures\smoothed\*.png" (
+    echo There are no textures in %root%\wobble\textures\smoothed.
     echo Run Setup or Play once so that they are made.
     goto finish
 )
@@ -32,7 +32,7 @@ if not defined scale (
     set "scale=4"
     set /p "scale=Scale, 2 or 4 [4]: "
 )
-"%tool%" upscale "%root%\wobble\textures\originals" "%root%\assets\hd" %scale% "%root%\assets\auth"
+"%tool%" upscale "%root%\wobble\textures\smoothed" "%root%\assets\hd" %scale% "%root%\assets\auth"
 set "result=%errorlevel%"
 
 :finish

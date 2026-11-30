@@ -195,6 +195,11 @@ static BOOL ship_icon_sheet(const char *filename);
 #define SHIP_NO_PAINT 0xffu /* a sheet without ships on it */
 static void ship_metal_build(UINT slot,UINT page,const BYTE *pixels,UINT width);
 static void track_metal_page(const char *filename,UINT page,BYTE *pixels,UINT width);
+static void mat_gloss_build(UINT slot,const char *name,UINT page,const BYTE *pixels,UINT width);
+static void mat_lamp_build(UINT slot,const char *name,UINT page,const BYTE *pixels,UINT width);
+static void track_relief_build(UINT slot,const char *name,UINT page,const BYTE *pixels,UINT width);
+static BOOL prop_page(const char *name,UINT page);
+static void prop_page_build(UINT slot,const BYTE *pixels,UINT width);
 /* Pages are read and put together some at a time; what follows needs them in order. */
 #define UI_HD_AHEAD 6u
 typedef struct UiHdReady {const char *filename;UINT first,pages,width[UI_HD_AHEAD];BYTE *pixels[UI_HD_AHEAD];} UiHdReady;
@@ -215,10 +220,14 @@ static BOOL ui_hd_load(UINT slot,const char *filename,UINT index,UINT pages,BOOL
     if(advert)pixels=board_advert_page(filename,index,pages,pixels,&width);
     if(!pixels)return FALSE;
     track_metal_page(filename,index,pixels,width);
+    mat_gloss_build(slot,filename,index,pixels,width);
+    mat_lamp_build(slot,filename,index,pixels,width);
+    track_relief_build(slot,filename,index,pixels,width);
     if(startup_name(filename,"testmenu.tga"))ui_hd_measure_frame(pixels,width,index,&page->frame_art);
     BOOL ok=ui_hd_upload(pixels,width,width,page);
     if(ok && ship_paint_sheet(filename,index))ship_metal_build(slot,index,pixels,width);
     else if(ok && ship_icon_sheet(filename))ship_metal_build(slot,SHIP_NO_PAINT,pixels,width);
+    else if(ok && prop_page(filename,index))prop_page_build(slot,pixels,width);
     if(ok && hd_world_name(filename)){
         page->world=TRUE;
         /* Upload Purkinje shade (0.82x) and soft-shade (0.91x) sibling pages (capped at 1.00x native max). */
@@ -282,7 +291,7 @@ static UINT ui_hd_world_sat_tier(const BYTE *triangle,const TLVertex *vertices,U
      * Boundary triangles between shade and sunlight smoothly land on 0.84x. */
     UINT sum=0;
     if((const void *)vertices==vertex_kind_of && count<=vertex_kind_count) {
-        static const BYTE tone[32]={2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,0,1,2,2,2,2,2,2,2,2,2,2};
+        static const BYTE tone[35]={2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,0,1,2,0,1,2,2};
         const WORD *t=(const WORD *)triangle;
         if(t[0]>=count || t[1]>=count || t[2]>=count)return 0;
         sum=tone[vertex_kind[t[0]]]+tone[vertex_kind[t[1]]]+tone[vertex_kind[t[2]]];
@@ -292,7 +301,7 @@ static UINT ui_hd_world_sat_tier(const BYTE *triangle,const TLVertex *vertices,U
         UINT idx=((const WORD *)triangle)[k];
         if(idx>=count)return 0;
         DWORD tag=*(const DWORD *)((const BYTE *)(vertices+idx)+12);
-        sum+=(tag==RT_BAKED_SHADE_TAG)?0u:((tag==RT_BAKED_SUN_TAG)?1u:2u);
+        sum+=(tag==RT_BAKED_SHADE_TAG || tag==RT_OVER_SHADE_TAG)?0u:((tag==RT_BAKED_SUN_TAG || tag==RT_OVER_SUN_TAG)?1u:2u);
     }
     return sum<=1u?1u:(sum<=4u?2u:0u);
 }
@@ -425,9 +434,12 @@ static __attribute__((noinline)) UINT ui_hd_rewrite(const BYTE *input,UINT lengt
                  * looks at their vertex alpha, and where that is low (track
                  * faces carry whatever their data holds) testing texture
                  * times vertex alpha cut the panel out of the track. */
-                if(wanted[3]==2 && original[0])wanted[3]=4;
+                /* Light over light takes no alpha from either (the road over
+                 * its shine, a gleam): it goes as an opaque one does. */
+                BOOL blended=original[0] && !(original[1]==2 && original[2]==4);
+                if(wanted[3]==2 && blended)wanted[3]=4;
                 static UINT sampled; /* a diagnostic: one draw in sixteen says as much */
-                if(!original[0] && vertices && !(++sampled&15))for(UINT j=0;j<count;++j)for(UINT k=0;k<3;++k){
+                if(!blended && vertices && !(++sampled&15))for(UINT j=0;j<count;++j)for(UINT k=0;k<3;++k){
                     UINT index=((const WORD *)(input+offset+4+j*8))[k];
                     if(index<vertex_count && vertices[index].color>>24<127){++hd_low_alpha_triangles;break;}
                 }
@@ -436,7 +448,7 @@ static __attribute__((noinline)) UINT ui_hd_rewrite(const BYTE *input,UINT lengt
                 if(!ui_hd_emit(out,&written,capacity,effective,wanted))return 0;
                 BOOL dyn_sat=rt_dyn_sat_active && original[6] && vertices &&
                     ui_hd_shade_pages[slot].handle && ui_hd_sun_pages[slot].handle;
-                if(dyn_sat && !original[0] && count<=8192) {
+                if(dyn_sat && !blended && count<=8192) {
                     /* Group opaque world triangles into at most 3 contiguous tier batches
                      * (mid / shade / sun) so texture binds drop from hundreds to <=2 per bucket. */
                     static BYTE ui_hd_tri_tiers[8192];

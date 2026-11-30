@@ -3,8 +3,14 @@
   "source_length": 752128,
   "target_length": 752128,
   "source_sha256": "bb998d2b3ee810852a801e4216250396212d7fa25966cdd811fba6c64e92514d",
-  "target_sha256": "3c7a217df6bbc6c153a47abca9ace310ed642f7d6301cb56664d993d4c163ad2",
+  "target_sha256": "c4e004d6d4dea1eafa7f4e5cdcb03bc1a481c6171d4dbe8c854eb2bb2f4a17e2",
   "ranges": [
+    {
+      "offset": 150,
+      "xor_hex": [
+        "20"
+      ]
+    },
     {
       "offset": 186004,
       "xor_hex": [

@@ -201,7 +201,7 @@ The original full-size edited PNGs stay in the local export workspace.
 Artwork is looked for in four places, best first: `assets/auth/` (authored,
 shipped with the mod; used while Install HD artwork is ticked), `assets/hd/`
 (upscaled sets, made by Setup's **Upscale textures** from
-`wobble/textures/originals/` or with `tools\neural-upscale.cmd`; not
+`wobble/textures/smoothed/` or with `tools\neural-upscale.cmd`; not
 shipped, and used only while that option is ticked), `assets/sd/` (the
 installer's debanded pictures, below, always used) and the sheet itself.
 The two options are independent of each other. Names that are one

@@ -38,14 +38,26 @@ typedef struct SceneTrackProfile {
     float rt_sun_cone;   /* 0.01..0.25 soft-penumbra solar disc radius */
     float rt_ship_metal; /* 0..2 light of the surroundings on the metal ships; 0 = the game's ships */
     float rt_ship_shine; /* 0..2 sun and lamp highlights on them */
+    float rt_ship_relief; /* 0..2 how deep their panels are cut */
     float rt_ship_round; /* 0..1 how far their panels shade as one rounded surface */
     float rt_ship_exhaust; /* 0..2 exhaust light on the hull and the track; 0 = off */
     float rt_track_metal; /* 0..1 how far the road and its walls are metal; 0 = painted */
     float rt_track_shine; /* 0..2 lamps and sun on that metal */
     float rt_scene_metal; /* 0..1 the same for scenery */
-    float rt_track_wet; /* 0..2 how much a wet road mirrors; 0 = not */
+    float rt_track_wet; /* 0..1.5 how wet it is: 0 dry, 0.35 damp, 1 soaked */
+    float rt_track_dry; /* 0..2 the shine of what is dry */
+    float rt_track_ice; /* 0..1 how far the wet of it is frozen */
+    float rt_track_under; /* 0..1 how wet it is well under cover, where no rain comes */
+    float rt_track_expose; /* 0.2..8 how bright what is mirrored is shown */
+    float rt_scene_gloss; /* 0..2 what scenery of metal or glass mirrors */
+    UINT rt_frosting;     /* 0: the light alone, with nothing that shines on it */
+    float rt_track_least; /* 0..1 the share of its shine the clouds leave anywhere */
     float rt_track_rough; /* 0..1 how far that is drawn out: ice little, asphalt more */
     float rt_track_ripple; /* 0..2 how much its water moves */
+    float rt_track_rain;   /* 0 | 1 does it rain: standing water, and drops on it */
+    float rt_track_pools;  /* 0..2 how much of it stands under water where it rains */
+    float rt_track_rails;  /* 0..2 how much its rails mirror, as rough metal */
+    float rt_track_relief; /* 0..2 how deep its grain, joints and plates are cut (a normal map) */
     float rt_scene_light; /* 0..2 scenery lit by the texel; 0 = by its corners */
     UINT rt_dynamic_sat; /* 0=off, 1=real-life Purkinje shade + Hunt sunlight saturation */
 } SceneTrackProfile;
@@ -134,7 +146,7 @@ static void scene_profile_neutral(SceneTrackProfile *p) {
     p->shadow_floor=0.06f;p->shadow_ceil=0.22f;
     p->rt_mode=SCENE_RT_OFF;p->rt_bounces=3;
     p->rt_sun_boost=1.18f;p->rt_sky_fill=0.70f;p->rt_gi_bounce=0.55f;
-    p->rt_sun_cone=0.060f;p->rt_ship_metal=1;p->rt_ship_shine=1;p->rt_ship_round=0.6f;p->rt_ship_exhaust=1;p->rt_track_metal=0;p->rt_track_shine=1;p->rt_scene_metal=0;p->rt_scene_light=1;p->rt_track_wet=1;p->rt_track_rough=0.5f;p->rt_track_ripple=0.35f;p->rt_dynamic_sat=1;
+    p->rt_sun_cone=0.060f;p->rt_ship_metal=1;p->rt_ship_shine=1;p->rt_ship_relief=1;p->rt_ship_round=0.6f;p->rt_ship_exhaust=1;p->rt_track_metal=0;p->rt_track_shine=1;p->rt_scene_metal=0;p->rt_scene_light=1;p->rt_track_wet=0;p->rt_track_dry=1;p->rt_track_ice=0;p->rt_track_least=0.45f;p->rt_track_expose=1.4f;p->rt_track_under=0;p->rt_scene_gloss=1;p->rt_frosting=1;p->rt_track_rough=0.5f;p->rt_track_ripple=0.35f;p->rt_track_pools=0.5f;p->rt_track_rails=1;p->rt_track_relief=1;p->rt_dynamic_sat=1;
 }
 static UINT scene_track_slot_for_id(UINT track_id) {
     for(UINT i=1;i<SCENE_TRACK_SLOTS;++i)if(scene_track_ids[i]==track_id)return i;
@@ -314,6 +326,7 @@ static void yaml_apply_field(SceneTrackProfile *p,const char *key,UINT klen,cons
     else if(yaml_ieq(key,klen,"rt_sky_fill")) {if(yaml_parse_float(&vp,end,&f))p->rt_sky_fill=light_clamp(f,0.0f,2.0f);}
     else if(yaml_ieq(key,klen,"rt_gi_bounce")) {if(yaml_parse_float(&vp,end,&f))p->rt_gi_bounce=light_clamp(f,0.0f,2.0f);}
     else if(yaml_ieq(key,klen,"rt_sun_cone")) {if(yaml_parse_float(&vp,end,&f))p->rt_sun_cone=light_clamp(f,0.01f,0.25f);}
+    else if(yaml_ieq(key,klen,"rt_ship_relief")) {if(yaml_parse_float(&vp,end,&f))p->rt_ship_relief=light_clamp(f,0.0f,2.0f);}
     else if(yaml_ieq(key,klen,"rt_ship_shine")) {if(yaml_parse_float(&vp,end,&f))p->rt_ship_shine=light_clamp(f,0.0f,2.0f);}
     else if(yaml_ieq(key,klen,"rt_ship_metal")) {if(yaml_parse_float(&vp,end,&f))p->rt_ship_metal=light_clamp(f,0.0f,2.0f);}
     else if(yaml_ieq(key,klen,"rt_ship_round")) {if(yaml_parse_float(&vp,end,&f))p->rt_ship_round=light_clamp(f,0.0f,1.0f);}
@@ -321,10 +334,25 @@ static void yaml_apply_field(SceneTrackProfile *p,const char *key,UINT klen,cons
     else if(yaml_ieq(key,klen,"rt_track_shine")) {if(yaml_parse_float(&vp,end,&f))p->rt_track_shine=light_clamp(f,0.0f,2.0f);}
     else if(yaml_ieq(key,klen,"rt_scene_metal")) {if(yaml_parse_float(&vp,end,&f))p->rt_scene_metal=light_clamp(f,0.0f,1.0f);}
     else if(yaml_ieq(key,klen,"rt_track_wet")) {if(yaml_parse_float(&vp,end,&f))p->rt_track_wet=light_clamp(f,0.0f,2.0f);}
+    else if(yaml_ieq(key,klen,"rt_track_dry")) {if(yaml_parse_float(&vp,end,&f))p->rt_track_dry=light_clamp(f,0.0f,2.0f);}
+    else if(yaml_ieq(key,klen,"rt_track_ice")) {if(yaml_parse_float(&vp,end,&f))p->rt_track_ice=light_clamp(f,0.0f,1.0f);}
+    else if(yaml_ieq(key,klen,"rt_scene_gloss")) {if(yaml_parse_float(&vp,end,&f))p->rt_scene_gloss=light_clamp(f,0.0f,2.0f);}
+    else if(yaml_ieq(key,klen,"rt_track_under")) {if(yaml_parse_float(&vp,end,&f))p->rt_track_under=light_clamp(f,0.0f,1.0f);}
+    else if(yaml_ieq(key,klen,"rt_track_expose")) {if(yaml_parse_float(&vp,end,&f))p->rt_track_expose=light_clamp(f,0.2f,8.0f);}
+    else if(yaml_ieq(key,klen,"rt_track_least")) {if(yaml_parse_float(&vp,end,&f))p->rt_track_least=light_clamp(f,0.0f,1.0f);}
     else if(yaml_ieq(key,klen,"rt_track_rough")) {if(yaml_parse_float(&vp,end,&f))p->rt_track_rough=light_clamp(f,0.0f,1.0f);}
     else if(yaml_ieq(key,klen,"rt_track_ripple")) {if(yaml_parse_float(&vp,end,&f))p->rt_track_ripple=light_clamp(f,0.0f,2.0f);}
+    else if(yaml_ieq(key,klen,"rt_track_relief")) {if(yaml_parse_float(&vp,end,&f))p->rt_track_relief=light_clamp(f,0.0f,2.0f);}
+    else if(yaml_ieq(key,klen,"rt_track_rails")) {if(yaml_parse_float(&vp,end,&f))p->rt_track_rails=light_clamp(f,0.0f,2.0f);}
+    else if(yaml_ieq(key,klen,"rt_track_rain")) {if(yaml_parse_float(&vp,end,&f))p->rt_track_rain=light_clamp(f,0.0f,1.0f);}
+    else if(yaml_ieq(key,klen,"rt_track_pools")) {if(yaml_parse_float(&vp,end,&f))p->rt_track_pools=light_clamp(f,0.0f,2.0f);}
     else if(yaml_ieq(key,klen,"rt_scene_light")) {if(yaml_parse_float(&vp,end,&f))p->rt_scene_light=light_clamp(f,0.0f,2.0f);}
     else if(yaml_ieq(key,klen,"rt_ship_exhaust")) {if(yaml_parse_float(&vp,end,&f))p->rt_ship_exhaust=light_clamp(f,0.0f,2.0f);}
+    else if(yaml_ieq(key,klen,"rt_frosting")) {
+        UINT vlen=(UINT)(end-val);
+        while(vlen && yaml_space(val[vlen-1]))--vlen;
+        p->rt_frosting=!(yaml_ieq(val,vlen,"false") || yaml_ieq(val,vlen,"off") || yaml_ieq(val,vlen,"0"));
+    }
     else if(yaml_ieq(key,klen,"rt_dynamic_sat")) {
         UINT vlen=(UINT)(end-val);
         while(vlen && yaml_space(val[vlen-1]))--vlen;
@@ -382,6 +410,7 @@ static BOOL scene_light_parse_yaml(const char *text,UINT length) {
     if(!any_section)return FALSE;
     for(UINT i=1;i<SCENE_TRACK_SLOTS;++i)
         if(!track_seen[i])copy((BYTE *)(parsed+i),(const BYTE *)(parsed+0),sizeof(SceneTrackProfile));
+    for(UINT i=0;i<SCENE_TRACK_SLOTS;++i)if(!parsed[i].rt_frosting)parsed[i].rt_ship_relief=parsed[i].rt_track_relief=parsed[i].rt_track_metal=parsed[i].rt_scene_metal=parsed[i].rt_scene_gloss=0;
     copy((BYTE *)scene_profiles,(const BYTE *)parsed,sizeof(scene_profiles));
     scene_yaml_loaded=TRUE;
     scene_hotkey_override=FALSE;
@@ -580,8 +609,8 @@ static void scene_lighting_finish(void) {
     if(!buffer || start<buffer || end<start || end>=buffer+size || count>(UINT)(start-buffer)/32)return;
     BOOL known=buffer==vertex_kind_of && count>=vertex_kind_count;
     /* Nothing but what the bake or the metal lit, and layers of light: none of it is graded here. */
-    BOOL plain=!known || scene_light_capture || count>vertex_kind_count || (vertex_kind_mask&(1u<<KIND_NONE|1u<<KIND_OTHER))!=0;
-    if(!plain && !(vertex_kind_mask&1u<<KIND_SKY))return;
+    BOOL plain=!known || scene_light_capture || count>vertex_kind_count || (vertex_kind_mask&(KIND_BIT(KIND_NONE)|KIND_BIT(KIND_OTHER)))!=0;
+    if(!plain && !(vertex_kind_mask&KIND_BIT(KIND_SKY)))return;
     if(plain && !scene_light_classify(start,(UINT)(end-start),count))return;
     for(UINT i=0;i<count;++i) {
         if(known && !scene_light_capture && i<vertex_kind_count && vertex_kind[i] && vertex_kind[i]!=KIND_OTHER && vertex_kind[i]!=KIND_SKY)continue;
@@ -599,7 +628,7 @@ static void scene_lighting_finish(void) {
             }
             continue;
         }
-        if(scene_light_usage[i]!=1 || tag==TRAIL_VERTEX_TAG || tag==SPRITE_VERTEX_TAG || tag==SHIP_METAL_TAG || tag==ICON_METAL_TAG)continue;
+        if(scene_light_usage[i]!=1 || tag==TRAIL_VERTEX_TAG || tag==SPRITE_VERTEX_TAG || tag==SHIP_METAL_TAG || tag==ICON_METAL_TAG || (tag>=TRACK_MIRROR_TAG && tag<=SCENE_LAMP_TAG))continue;
         /* RT-baked vertices already carry the full post-tone-curve RGB; skip double LUT unless F9 capture. */
         if(!scene_light_capture && rt_is_baked_tag(tag))continue;
         DWORD colour=*(DWORD *)(v+16);
