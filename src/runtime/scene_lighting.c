@@ -39,7 +39,10 @@ typedef struct SceneTrackProfile {
     float rt_ship_metal; /* 0..2 light of the surroundings on the metal ships; 0 = the game's ships */
     float rt_ship_shine; /* 0..2 sun and lamp highlights on them */
     float rt_ship_round; /* 0..1 how far their panels shade as one rounded surface */
-    float rt_ship_exhaust; /* 0..2 exhaust light on the hull; 0 = off */
+    float rt_ship_exhaust; /* 0..2 exhaust light on the hull and the track; 0 = off */
+    float rt_track_metal; /* 0..1 how far the road and its walls are metal; 0 = painted */
+    float rt_track_shine; /* 0..2 lamps and sun on that metal */
+    float rt_scene_metal; /* 0..1 the same for scenery */
     UINT rt_dynamic_sat; /* 0=off, 1=real-life Purkinje shade + Hunt sunlight saturation */
 } SceneTrackProfile;
 
@@ -127,7 +130,7 @@ static void scene_profile_neutral(SceneTrackProfile *p) {
     p->shadow_floor=0.06f;p->shadow_ceil=0.22f;
     p->rt_mode=SCENE_RT_OFF;p->rt_bounces=3;
     p->rt_sun_boost=1.18f;p->rt_sky_fill=0.70f;p->rt_gi_bounce=0.55f;
-    p->rt_sun_cone=0.060f;p->rt_ship_metal=1;p->rt_ship_shine=1;p->rt_ship_round=0.6f;p->rt_ship_exhaust=1;p->rt_dynamic_sat=1;
+    p->rt_sun_cone=0.060f;p->rt_ship_metal=1;p->rt_ship_shine=1;p->rt_ship_round=0.6f;p->rt_ship_exhaust=1;p->rt_track_metal=0;p->rt_track_shine=1;p->rt_scene_metal=0;p->rt_dynamic_sat=1;
 }
 static UINT scene_track_slot_for_id(UINT track_id) {
     for(UINT i=1;i<SCENE_TRACK_SLOTS;++i)if(scene_track_ids[i]==track_id)return i;
@@ -310,6 +313,9 @@ static void yaml_apply_field(SceneTrackProfile *p,const char *key,UINT klen,cons
     else if(yaml_ieq(key,klen,"rt_ship_shine")) {if(yaml_parse_float(&vp,end,&f))p->rt_ship_shine=light_clamp(f,0.0f,2.0f);}
     else if(yaml_ieq(key,klen,"rt_ship_metal")) {if(yaml_parse_float(&vp,end,&f))p->rt_ship_metal=light_clamp(f,0.0f,2.0f);}
     else if(yaml_ieq(key,klen,"rt_ship_round")) {if(yaml_parse_float(&vp,end,&f))p->rt_ship_round=light_clamp(f,0.0f,1.0f);}
+    else if(yaml_ieq(key,klen,"rt_track_metal")) {if(yaml_parse_float(&vp,end,&f))p->rt_track_metal=light_clamp(f,0.0f,1.0f);}
+    else if(yaml_ieq(key,klen,"rt_track_shine")) {if(yaml_parse_float(&vp,end,&f))p->rt_track_shine=light_clamp(f,0.0f,2.0f);}
+    else if(yaml_ieq(key,klen,"rt_scene_metal")) {if(yaml_parse_float(&vp,end,&f))p->rt_scene_metal=light_clamp(f,0.0f,1.0f);}
     else if(yaml_ieq(key,klen,"rt_ship_exhaust")) {if(yaml_parse_float(&vp,end,&f))p->rt_ship_exhaust=light_clamp(f,0.0f,2.0f);}
     else if(yaml_ieq(key,klen,"rt_dynamic_sat")) {
         UINT vlen=(UINT)(end-val);
@@ -580,7 +586,7 @@ static void scene_lighting_finish(void) {
             }
             continue;
         }
-        if(scene_light_usage[i]!=1 || tag==TRAIL_VERTEX_TAG || tag==SPRITE_VERTEX_TAG || tag==SHIP_METAL_TAG)continue;
+        if(scene_light_usage[i]!=1 || tag==TRAIL_VERTEX_TAG || tag==SPRITE_VERTEX_TAG || tag==SHIP_METAL_TAG || tag==ICON_METAL_TAG)continue;
         /* RT-baked vertices already carry the full post-tone-curve RGB; skip double LUT unless F9 capture. */
         if(!scene_light_capture && rt_is_baked_tag(tag))continue;
         DWORD colour=*(DWORD *)(v+16);

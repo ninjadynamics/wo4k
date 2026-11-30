@@ -51,12 +51,20 @@ static BYTE *refresh_camera(void);
 #define SHIP_METAL_TAG 0x574f534du
 #define SHIP_GLEAM_TAG 0x574f5347u
 #define SHIP_MIRROR_TAG 0x574f5352u
+#define TRACK_GLEAM_TAG 0x574f5447u
+#define SHIP_GLASS_TAG 0x574f5358u
+#define SHIP_HALO_TAG 0x574f5359u
+#define ICON_METAL_TAG 0x574f5341u
+#define ICON_GLEAM_TAG 0x574f5342u
+#define ICON_SHINE_TAG 0x574f5343u
 /* ship_metal_texture.c: pages by the game's texture handle or slot, 0 where there is none. */
-static DWORD ship_sky_handle;
+static DWORD ship_sky_handle,ship_icon_handle,ship_studio_handle;
 static void ship_sky_load(void);
 static void ship_sky_at(float x,float z,float *rgb);
 static DWORD ship_metal_handle(DWORD texture);
 static BOOL ship_metal_ready(UINT slot);
+static DWORD ship_glass_handle(DWORD texture);
+static BOOL ship_glass_ready(UINT slot);
 static BOOL ship_slot_canopy(UINT slot,float u,float v);
 static BOOL ship_page_colour(UINT slot,float u,float v,float *rgb);
 static float ship_exhaust_level(int ship);
@@ -380,6 +388,7 @@ static void __cdecl render_object(BYTE *object,int mode,BYTE *rgb) {
         capture_ship_glow_matrix(object,before);
         if(menu_model_depth)ship_menu_metal(object,before);
         else if(!is_backdrop)rt_light_ship_entry(object,before);
+        else if(backdrop_count && *(int *)(game+0x53f19c)==before+1)queue_backdrop_flash();
     }
 }
 static void __cdecl render_skeleton(BYTE *skeleton,void *vertices,int count,void *triangles,void *quads,int quad_count,int mode) {
@@ -472,6 +481,7 @@ void wo_render_initialize(BYTE *image,const WCHAR *root) {
     wo_render_event("render_display_width",width);wo_render_event("render_display_height",height);
     wo_render_event("render_geometry_width_percent",geometry_width);
     initialize_menu();
+    initialize_menu_icons();
     initialize_scene_lighting(settings);
     initialize_shadows(settings);
     initialize_exhaust(settings);

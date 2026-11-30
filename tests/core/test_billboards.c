@@ -21,8 +21,11 @@ static unsigned be16(const uint8_t *p) {
 }
 
 /* A 64x64 picture of one colour, or of a different colour at every texel. */
+static uint16_t picture_x, picture_y; /* its place in video memory */
 static void picture(WoBuf *tim, bool flat) {
     tb_tim16(tim, 64, 64, 1);
+    wo_put_le16(tim->data + 12, picture_x);
+    wo_put_le16(tim->data + 14, picture_y);
     if (flat) {
         for (size_t i = 0; i < 64 * 64; i++) {
             wo_put_le16(tim->data + 20 + i * 2, 0x7fff);
@@ -140,9 +143,9 @@ static void test_fit(void) {
                           p[18] >= 8 && p[18] <= 55 && p[19] >= 8 && p[19] <= 55);
                     p += 44;
                 } else {
-                    /* White, lit as the board was: 255 at the board's 128. */
+                    /* White, lit as the board was: the PC takes colours as they are. */
                     CHECK(be16(p) == 7);
-                    CHECK(p[12] == 127 && p[13] == 255 && p[14] == 255 && p[15] == 0x3c);
+                    CHECK(p[12] == 64 && p[13] == 128 && p[14] == 192 && p[15] == 0x3c);
                     p += 28;
                 }
             }
@@ -318,6 +321,167 @@ static void test_shown_picture(void) {
     wo_json_free(entries);
 }
 
+/* Artwork placed on the sheet where the texture lies is what is shown too,
+ * whatever it is called; placed elsewhere it is not. */
+static void test_shown_place(void) {
+    const char *dir = wo_test_dir("billboards-place");
+    WoError error = {0};
+    WoJson *entries = parse("[{\"object\":0,\"faces\":[0],\"mode\":\"fit\",\"source\":[0,0,64,64],"
+                            "\"stretch\":100,\"scale\":100,\"tiles\":0,\"bars\":\"#ffffff\"}]");
+    const char *path = shown_png(dir, true);
+    for (int here = 0; here < 2; here++) {
+        WoJson *shown = wo_json_new_object(), *places = wo_json_new_array(), *place = wo_json_new_object();
+        CHECK(wo_json_put_int(place, "page", 1) && wo_json_put_int(place, "x", 10) &&
+              wo_json_put_int(place, "y", here ? 20 : 21) && wo_json_put_int(place, "width", 64) &&
+              wo_json_put_int(place, "height", 64) && wo_json_put_str(place, "path", path) &&
+              wo_json_push(places, place) && wo_json_put(shown, "places", places));
+        picture_x = 320 + 256 + 10;
+        picture_y = 20;
+        WoBuf made = {0};
+        archive(&made, true); /* white everywhere, shown black */
+        picture_x = picture_y = 0;
+        CHECK_OK(wo_billboards_apply(entries, shown, &made, NULL, &error), &error);
+        WoWad wad = {0};
+        size_t size = 0;
+        const uint8_t *prm = models(&made, &wad, &size);
+        if (prm) {
+            CHECK(be16(prm + 144 + 8 * 8 + 16 + 44) == (here ? 7u : 8u));
+        }
+        wo_wad_free(&wad);
+        wo_buf_free(&made);
+        wo_json_free(shown);
+    }
+    wo_json_free(entries);
+}
+
+/* A bars colour near the picture's, not in it (picked from another drawing
+ * of it): the picture's own is used, lit as it is, rather than plain faces. */
+static void test_nearest_colour(void) {
+    WoError error = {0};
+    static const char *const colours[2] = {"#e8e8fa", "#806040"};
+    for (int far_off = 0; far_off < 2; far_off++) {
+        char text[256];
+        snprintf(text, sizeof(text),
+                 "[{\"object\":0,\"faces\":[0],\"mode\":\"fit\",\"source\":[0,0,64,64],"
+                 "\"stretch\":100,\"scale\":100,\"tiles\":0,\"bars\":\"%s\"}]",
+                 colours[far_off]);
+        WoJson *entries = parse(text);
+        WoBuf made = {0};
+        archive(&made, true);
+        CHECK_OK(wo_billboards_apply(entries, NULL, &made, NULL, &error), &error);
+        WoWad wad = {0};
+        size_t size = 0;
+        const uint8_t *prm = models(&made, &wad, &size);
+        if (prm) {
+            CHECK(be16(prm + 144 + 8 * 8 + 16 + 44) == (far_off ? 7u : 8u));
+        }
+        wo_wad_free(&wad);
+        wo_buf_free(&made);
+        wo_json_free(entries);
+    }
+}
+
+/* A side of a turning sign: three panels round a drum, two triangles each,
+ * narrower than high. The picture keeps its proportions, as wide as the
+ * side, with bars above and below, all cut where the side bends. */
+static void test_curved(void) {
+    WoBuf contents[2] = {{0}, {0}};
+    WoBuf *prm = &contents[0];
+    uint8_t header[144] = {0};
+    memcpy(header, "AGunit", 6);
+    header[17] = 8;
+    header[33] = 6;
+    wo_buf_append(prm, header, sizeof(header), NULL);
+    static const int plan[4][2] = {{0, 0}, {100, 60}, {200, 60}, {300, 0}}; /* x, z round the drum */
+    for (int col = 0; col < 4; col++) {
+        for (int row = 0; row < 2; row++) {
+            put_be16(prm, (unsigned)plan[col][0]);
+            put_be16(prm, (unsigned)(row * 500));
+            put_be16(prm, (unsigned)plan[col][1]);
+            put_be16(prm, 0);
+        }
+    }
+    static const uint8_t across[4] = {0, 20, 42, 63};
+    for (unsigned panel = 0; panel < 3; panel++) {
+        unsigned tl = panel * 2, bl = tl + 1, tr = tl + 2, br = tl + 3;
+        uint8_t l = across[panel], r = across[panel + 1];
+        unsigned tris[2][3] = {{tl, tr, bl}, {tr, br, bl}};
+        uint8_t uvs[2][6] = {{l, 0, r, 0, l, 62}, {r, 0, r, 62, l, 62}};
+        for (int t = 0; t < 2; t++) {
+            static const uint8_t light[4] = {95, 95, 95, 0x3c};
+            put_be16(prm, 6);
+            put_be16(prm, 0x0001);
+            for (int c = 0; c < 3; c++) {
+                put_be16(prm, tris[t][c]);
+            }
+            put_be16(prm, 0);
+            put_be16(prm, 0);
+            put_be16(prm, 0x1008);
+            wo_buf_append(prm, uvs[t], 6, NULL);
+            put_be16(prm, 0);
+            for (int c = 0; c < 3; c++) {
+                wo_buf_append(prm, light, 4, NULL);
+            }
+        }
+    }
+    WoBuf tim = {0};
+    picture(&tim, true);
+    tb_cmp(&contents[1], &tim, 1);
+    static const char *const names[] = {"scene.prm", "scene.cmp"};
+    WoBuf made = {0};
+    tb_wad(&made, names, contents, 2);
+    wo_buf_free(&tim);
+    wo_buf_free(&contents[0]);
+    wo_buf_free(&contents[1]);
+
+    /* 333 round the drum by 500: the square picture two thirds of the height. */
+    WoError error = {0};
+    WoJson *entries = parse("[{\"object\":0,\"faces\":[0,1,2,3,4,5],\"mode\":\"stretch\",\"curved\":true,"
+                            "\"source\":[0,0,64,64],\"stretch\":100,\"scale\":67,"
+                            "\"tiles\":0,\"bars\":\"#ffffff\"}]");
+    size_t changed = 0;
+    CHECK_OK(wo_billboards_apply(entries, NULL, &made, &changed, &error), &error);
+    CHECK(changed == 1);
+    WoWad wad = {0};
+    size_t size = 0;
+    const uint8_t *out = models(&made, &wad, &size);
+    if (out) {
+        CHECK(be16(out + 32) == 9); /* picture, bar above, bar below: three pieces each */
+        const uint8_t *p = out + 144 + be16(out + 16) * 8u;
+        int top = 0, middle = 0, low = 0, last_u = -1;
+        for (int i = 0; i < 9; i++, p += 44) {
+            CHECK(be16(p) == 8 && p[28] == 95);
+            int y[4], x[4];
+            for (int c = 0; c < 4; c++) {
+                const uint8_t *v = out + 144 + be16(p + 4 + c * 2) * 8u;
+                x[c] = (int16_t)be16(v);
+                y[c] = (int16_t)be16(v + 2);
+                /* Every corner on the drum's flat panels. */
+                int z = (int16_t)be16(v + 4);
+                int want = x[c] <= 100 ? x[c] * 60 / 100 : x[c] <= 200 ? 60 : (300 - x[c]) * 60 / 100;
+                CHECK(abs(z - want) <= 1 && x[c] >= 0 && x[c] <= 300);
+            }
+            CHECK(x[1] > x[0] && y[2] > y[0] && x[0] == x[2] && x[1] == x[3]);
+            CHECK(x[1] <= 100 || x[0] >= 100);
+            CHECK(x[1] <= 200 || x[0] >= 200);
+            if (p[18] == p[20] && p[19] == p[23]) {
+                top += y[0] == 0;
+                low += y[2] == 500;
+            } else {
+                middle++;
+                CHECK(abs(y[0] - 83) <= 1 && abs(y[2] - 418) <= 1);
+                /* The picture runs on across the bends. */
+                CHECK(p[18] == last_u || last_u < 0);
+                last_u = p[20];
+            }
+        }
+        CHECK(top == 3 && middle == 3 && low == 3 && last_u >= 62);
+    }
+    wo_wad_free(&wad);
+    wo_buf_free(&made);
+    wo_json_free(entries);
+}
+
 /* The new faces are shaded as the board was where they lie: a board dark
  * at its left edge and bright at its right gives the picture in its middle
  * (150 to 250 of 400 across) the shades a quarter and more of the way
@@ -443,6 +607,9 @@ int main(void) {
     RUN(test_tile);
     RUN(test_sprite_and_others);
     RUN(test_shown_picture);
+    RUN(test_shown_place);
+    RUN(test_nearest_colour);
+    RUN(test_curved);
     RUN(test_shading_follows_the_board);
     RUN(test_tiled_triangles);
     return wo_test_finish();

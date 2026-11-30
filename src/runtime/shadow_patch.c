@@ -97,17 +97,17 @@ static UINT effect_triangle_kind(const BYTE *triangle,const BYTE *vertices,UINT 
     UINT first=((const WORD *)triangle)[0];
     if(first>=count)return 0;
     DWORD wanted=screen?FLARE_VERTEX_TAG:*(const DWORD *)(vertices+first*32+12);
-    if(!screen && wanted!=TRAIL_VERTEX_TAG && wanted!=SKY_VERTEX_TAG && wanted!=SPRITE_VERTEX_TAG && wanted!=PS1_ADD_VERTEX_TAG && wanted!=PS1_SUB_VERTEX_TAG && wanted!=SHIP_METAL_TAG && wanted!=SHIP_GLEAM_TAG && wanted!=SHIP_MIRROR_TAG)return 0;
+    if(!screen && wanted!=TRAIL_VERTEX_TAG && wanted!=SKY_VERTEX_TAG && wanted!=SPRITE_VERTEX_TAG && wanted!=PS1_ADD_VERTEX_TAG && wanted!=PS1_SUB_VERTEX_TAG && wanted!=SHIP_METAL_TAG && wanted!=SHIP_GLEAM_TAG && wanted!=SHIP_MIRROR_TAG && wanted!=TRACK_GLEAM_TAG && wanted!=SHIP_GLASS_TAG && wanted!=SHIP_HALO_TAG && wanted!=ICON_METAL_TAG && wanted!=ICON_GLEAM_TAG && wanted!=ICON_SHINE_TAG)return 0;
     for(UINT corner=0;corner<3;++corner) {
         UINT index=((const WORD *)triangle)[corner];
         if(index>=count || *(const DWORD *)(vertices+index*32+(screen?24:12))!=wanted)return 0;
     }
-    return screen?3:(wanted==SKY_VERTEX_TAG?4:(wanted==SPRITE_VERTEX_TAG?5:(wanted==PS1_ADD_VERTEX_TAG?7:(wanted==PS1_SUB_VERTEX_TAG?8:(wanted==SHIP_MIRROR_TAG?9:(wanted==SHIP_GLEAM_TAG?10:(wanted==SHIP_METAL_TAG?11:2)))))));
+    return screen?3:(wanted==SKY_VERTEX_TAG?4:(wanted==SPRITE_VERTEX_TAG?5:(wanted==PS1_ADD_VERTEX_TAG?7:(wanted==PS1_SUB_VERTEX_TAG?8:(wanted==SHIP_MIRROR_TAG?9:(wanted==SHIP_GLEAM_TAG?10:(wanted==SHIP_METAL_TAG?11:(wanted==TRACK_GLEAM_TAG?12:(wanted==SHIP_GLASS_TAG?13:(wanted==SHIP_HALO_TAG?14:(wanted==ICON_METAL_TAG?15:(wanted==ICON_GLEAM_TAG?16:(wanted==ICON_SHINE_TAG?17:2)))))))))))));
 }
 static void clear_effect_tags(BYTE *vertices,UINT count,BOOL screen) {
     for(UINT i=0;i<count;++i) {
         DWORD *tag=(DWORD *)(vertices+i*32+(screen?24:12));
-        if(*tag==(screen?FLARE_VERTEX_TAG:TRAIL_VERTEX_TAG) || (!screen && (*tag==SKY_VERTEX_TAG || *tag==SPRITE_VERTEX_TAG || *tag==PS1_ADD_VERTEX_TAG || *tag==PS1_SUB_VERTEX_TAG || *tag==SHIP_METAL_TAG || *tag==SHIP_GLEAM_TAG || *tag==SHIP_MIRROR_TAG)))*tag=0;
+        if(*tag==(screen?FLARE_VERTEX_TAG:TRAIL_VERTEX_TAG) || (!screen && (*tag==SKY_VERTEX_TAG || *tag==SPRITE_VERTEX_TAG || *tag==PS1_ADD_VERTEX_TAG || *tag==PS1_SUB_VERTEX_TAG || *tag==SHIP_METAL_TAG || *tag==SHIP_GLEAM_TAG || *tag==SHIP_MIRROR_TAG || *tag==TRACK_GLEAM_TAG || *tag==SHIP_GLASS_TAG || *tag==SHIP_HALO_TAG || *tag==ICON_METAL_TAG || *tag==ICON_GLEAM_TAG || *tag==ICON_SHINE_TAG)))*tag=0;
     }
 }
 static const UINT trail_values[6]={1,5,2,4,0,1};
@@ -118,13 +118,16 @@ static const UINT ps1_add_values[6]={1,2,2,2,0,1};
  * screen + screen * sky. */
 static const UINT ship_hull_values[6]={0,2,2,2,1,1};
 static const UINT ship_mirror_values[6]={1,9,2,2,0,1};
+/* Light: screen, the source over what the source leaves of the screen. It
+ * brightens what it falls on and never flattens it. */
+static const UINT light_screen_values[6]={1,2,4,2,0,1};
 /* Their pages have mipmaps; afterwards the world's own filter. */
 static BOOL ship_filter(BYTE *out,UINT *written,UINT capacity,UINT filter,BOOL hull,BOOL sheen){
     UINT states=hull?2:1;
     if(*written>capacity || capacity-*written<4+states*8)return FALSE;
     BYTE *p=out+*written;p[0]=8;p[1]=8;*(WORD *)(p+2)=(WORD)states;
     *(DWORD *)(p+4)=18;*(DWORD *)(p+8)=filter;
-    /* SPECULARENABLE, which the game leaves off: the hull's own vertices only. */
+    /* SPECULARENABLE, which the game leaves off: the track's light layer only. */
     if(hull){*(DWORD *)(p+12)=29;*(DWORD *)(p+16)=sheen;}
     *written+=4+states*8;return TRUE;
 }
@@ -239,17 +242,39 @@ static UINT rewrite_effect_material_ps1(const BYTE *input,UINT length,BYTE *outp
                     }
                     touched=TRUE;first=last;continue;
                 }
+                if(kind==14){
+                    /* Light in the air: colours alone, screened. */
+                    UINT run=(last-first)*8;
+                    if(!ps1_texture_state(output,&written,capacity,0) ||
+                       !emit_material(output,&written,capacity,effective,light_screen_values) ||
+                       written+4+run>capacity)return effect_rewrite_failed();
+                    output[written]=3;output[written+1]=8;*(WORD *)(output+written+2)=(WORD)(last-first);
+                    copy(output+written+4,triangle,run);written+=4+run;
+                    if(!ps1_texture_state(output,&written,capacity,texture))return effect_rewrite_failed();
+                    touched=TRUE;first=last;continue;
+                }
+                if(kind==12){
+                    /* The track's light past full, through its own page, and its sheen. */
+                    UINT run=(last-first)*8;
+                    if(!ship_filter(output,&written,capacity,filter,TRUE,TRUE) ||
+                       !emit_material(output,&written,capacity,effective,light_screen_values) ||
+                       written+4+run>capacity)return effect_rewrite_failed();
+                    output[written]=3;output[written+1]=8;*(WORD *)(output+written+2)=(WORD)(last-first);
+                    copy(output+written+4,triangle,run);written+=4+run;
+                    if(!ship_filter(output,&written,capacity,filter,TRUE,FALSE))return effect_rewrite_failed();
+                    touched=TRUE;first=last;continue;
+                }
                 if(kind>=9){
                     /* Without its page a layer draws nothing, rather than a wrong texture. */
-                    DWORD own=kind==9?ship_sky_handle:ship_metal_handle(texture);
+                    DWORD own=kind==9?ship_sky_handle:(kind==17?ship_studio_handle:(kind>=15?ship_icon_handle:(kind==13?ship_glass_handle(texture):ship_metal_handle(texture))));
                     if(own){
                         UINT run=(last-first)*8;
-                        if(!ps1_texture_state(output,&written,capacity,own) || !ship_filter(output,&written,capacity,6,kind==11,TRUE) ||
-                           !emit_material(output,&written,capacity,effective,kind==9?ship_mirror_values:(kind==10?ps1_add_values:ship_hull_values)) ||
+                        if(!ps1_texture_state(output,&written,capacity,own) || !ship_filter(output,&written,capacity,6,FALSE,FALSE) ||
+                           !emit_material(output,&written,capacity,effective,kind==9?ship_mirror_values:(kind==10 || kind==13 || kind>=16?ps1_add_values:ship_hull_values)) ||
                            written+4+run>capacity)return effect_rewrite_failed();
                         output[written]=3;output[written+1]=8;*(WORD *)(output+written+2)=(WORD)(last-first);
                         copy(output+written+4,triangle,run);written+=4+run;
-                        if(!ship_filter(output,&written,capacity,filter,kind==11,FALSE) ||
+                        if(!ship_filter(output,&written,capacity,filter,FALSE,FALSE) ||
                            !ps1_texture_state(output,&written,capacity,texture))return effect_rewrite_failed();
                     }
                     touched=TRUE;first=last;continue;
@@ -281,7 +306,29 @@ static UINT rewrite_effect_material(const BYTE *input,UINT length,BYTE *output,U
                                    const BYTE *vertices,UINT vertex_count,BOOL screen){
     return rewrite_effect_material_ps1(input,length,output,capacity,handle15,handle16,vertices,vertex_count,screen,0);
 }
+/* A flash (lightning, a great explosion) or a screen fade: the native code adds it to
+ * every vertex (1c4e0). On a layer of light that is added or screened over the picture
+ * that would be a grey sheet, so the same sum is done here, and those take only what
+ * darkens: they go out with the rest in a fade, and a flash passes them by. */
+static BOOL light_layer(DWORD tag) {
+    return tag==SHIP_GLEAM_TAG || tag==SHIP_MIRROR_TAG || tag==TRACK_GLEAM_TAG || tag==SHIP_GLASS_TAG || tag==SHIP_HALO_TAG || tag==ICON_GLEAM_TAG || tag==ICON_SHINE_TAG;
+}
+static void flash_vertices(BYTE *vertices,UINT count) {
+    int flash=*(int *)(game+0x8bba8),add[3]; /* blue, green, red: as they lie */
+    add[0]=*(SHORT *)(game+0x519292)+flash;
+    add[1]=*(SHORT *)(game+0x5192dc)+*(int *)(game+0x89c84)+flash;
+    add[2]=*(SHORT *)(game+0x5192de)+flash;
+    for(UINT i=0;i<count;++i) {
+        BYTE *c=vertices+i*32+16;
+        BOOL light=light_layer(*(DWORD *)(vertices+i*32+12));
+        int v[3],top=0;
+        for(UINT q=0;q<3;++q){v[q]=c[q]+(light && add[q]>0?0:add[q]);if(v[q]>top)top=v[q];}
+        if(top>255){float k=255.0f/(float)top;for(UINT q=0;q<3;++q)v[q]=(int)((float)v[q]*k);}
+        for(UINT q=0;q<3;++q)c[q]=(BYTE)(v[q]<0?0:(v[q]>255?255:v[q]));
+    }
+}
 static void __cdecl finish_transform(void) {
+    BYTE fading=game[0x519290];BOOL flashed=FALSE;
     {
         BYTE *start=*(BYTE **)(game+0x53f1a0),*end=*(BYTE **)(game+0x631d54);
         BYTE *buffer=*(BYTE **)(game+0x53f190);
@@ -303,12 +350,15 @@ static void __cdecl finish_transform(void) {
             }
             /* Classify the final material states, before effect tags are cleared. */
             scene_lighting_finish();
+            if(fading && *(DWORD *)(game+0x8ace0)){flash_vertices(buffer,count);flashed=TRUE;}
             clear_effect_tags(buffer,count,FALSE);
             hd_world_finish();
             rt_clear_baked_tags(buffer,count);
         }
     }
+    if(flashed)game[0x519290]=0;
     old_finish_transform();
+    if(flashed)game[0x519290]=fading;
 }
 static void initialize_shadows(const WCHAR *settings) {
     if(!equal(game+RVA_finish_transform,entry_finish_transform,sizeof(entry_finish_transform)))return;

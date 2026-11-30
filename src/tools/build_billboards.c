@@ -1061,6 +1061,32 @@ bool build_billboards(const char *game, const char *output, const char *assets, 
         printf("%s: %zu boards so far\n", TRACK_NAMES[t][1], wo_json_length(boards));
         track_free(&track);
     }
+    /* What the manifest lays out already, on the boards it names. */
+    WoJson *laid = NULL;
+    if (ok && wo_is_file("manifests/billboard-layout.json")) {
+        ok = wo_read_json("manifests/billboard-layout.json", 16u << 20, &laid, error);
+    }
+    for (size_t i = 0; ok && laid && i < wo_json_length(boards); i++) {
+        WoJson *board = wo_json_at(boards, i);
+        const WoJson *entries = wo_json_get(wo_json_get(laid, "tracks"), wo_json_str(board, "track", ""));
+        const WoJson *first = wo_json_at(wo_json_get(board, "instances"), 0);
+        const WoJson *faces = wo_json_get(first, "faces");
+        for (size_t k = 0; first && k < wo_json_length(entries); k++) {
+            const WoJson *entry = wo_json_at(entries, k);
+            const WoJson *its = wo_json_get(entry, "faces");
+            bool same = wo_json_length(faces) && wo_json_length(faces) == wo_json_length(its) &&
+                        wo_json_int(entry, "object", -1) == wo_json_int(first, "objectIndex", -2);
+            for (size_t f = 0; same && f < wo_json_length(faces); f++) {
+                same = wo_json_as_int(wo_json_at(faces, f), -1) == wo_json_as_int(wo_json_at(its, f), -2);
+            }
+            if (same) {
+                ok = wo_json_put(board, "installed", wo_json_clone(entry)) ||
+                     wo_fail(error, WO_ERR_INTERNAL, "Out of memory.");
+                break;
+            }
+        }
+    }
+    wo_json_free(laid);
     WoJson *picture_map = wo_json_new_object();
     for (size_t i = 0; ok && i < pictures.count; i++) {
         const Picture *p = &pictures.items[i];
@@ -1195,15 +1221,18 @@ bool build_billboard_layout(const char *export_path, const char *output, WoError
         }
         boards++;
     }
-    /* Boards the game's own code fills are not on the page: their entries
-     * ("routine") are kept from the manifest as it was. */
+    /* Boards the game's own code fills, and curved ones, are not on the page:
+     * their entries ("routine", "curved", and "hand" for one put in by hand) are
+     * kept from the manifest as it was. */
     WoJson *previous = NULL;
     if (wo_is_file(output) && wo_read_json(output, 16u << 20, &previous, NULL)) {
         const WoJson *old_tracks = wo_json_get(previous, "tracks");
         for (size_t t = 0; t < WO_COUNT(TRACK_NAMES); t++) {
             const WoJson *old = wo_json_get(old_tracks, TRACK_NAMES[t][0]);
             for (size_t i = 0; i < wo_json_length(old); i++) {
-                if (!wo_json_bool(wo_json_at(old, i), "routine", false)) {
+                if (!wo_json_bool(wo_json_at(old, i), "routine", false) &&
+                    !wo_json_bool(wo_json_at(old, i), "curved", false) &&
+                    !wo_json_bool(wo_json_at(old, i), "hand", false)) {
                     continue;
                 }
                 WoJson *list = wo_json_get(tracks, TRACK_NAMES[t][0]);

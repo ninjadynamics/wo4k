@@ -94,12 +94,20 @@ static bool put_picture(WoJson *shown, int number, const char *folder, const cha
     return ok || wo_error_is_set(error) || wo_fail(error, WO_ERR_INTERNAL, "Out of memory.");
 }
 
+/* The HD catalogue, where there is one. */
+static bool load_catalog(const WoMod *mod, WoJson **out, WoError *error) {
+    char *path = wo_mod_path(mod, "manifests/hd-textures.json", error);
+    bool ok = path && (!wo_is_file(path) || wo_read_json(path, MANIFEST_MAX, out, error));
+    wo_free(path);
+    return ok;
+}
+
 /* A scenery entry's "shown": the authored pictures its scenery textures
  * show, by texture number ({"3": "<path>"}), each its own or its group's
  * (manifests/auth-masters.json), as Play shows them. The boards' bars take
  * their colour from the pictures shown (wo_billboards.h). */
 static bool put_shown(WoJson *entry, const char *folder, const WoDirList *authored,
-                      const WoJson *masters, WoError *error) {
+                      const WoJson *masters, const WoJson *catalog, WoError *error) {
     char prefix[48];
     const char *track = wo_json_str(entry, "track", "");
     size_t n = 0;
@@ -129,6 +137,46 @@ static bool put_shown(WoJson *entry, const char *folder, const WoDirList *author
             }
         }
     }
+    /* A picture of another track can lie on this one's sheet where a texture
+     * of its own does: by place, then (what the index goes by too). */
+    const char *atlas = wo_json_as_str(wo_json_at(wo_json_get(entry, "atlases"), 0), "");
+    const char *sheet = strrchr(atlas, '/');
+    sheet = sheet ? sheet + 1 : atlas;
+    WoJson *places = wo_json_new_array();
+    ok = ok && places != NULL;
+    for (size_t i = 0; ok && i < wo_json_length(catalog); i++) {
+        const WoJson *item = wo_json_at(catalog, i);
+        const char *art = authored_name(authored, wo_json_str(item, "file", ""));
+        const WoJson *regions = wo_json_get(item, "regions");
+        for (size_t r = 0; ok && art && r < wo_json_length(regions); r++) {
+            const WoJson *region = wo_json_at(regions, r);
+            if (!wo_str_ieq(wo_json_str(region, "native", ""), sheet)) {
+                continue;
+            }
+            char *path = wo_path_child(folder, art, error);
+            WoJson *place = path ? wo_json_new_object() : NULL;
+            ok = place != NULL;
+            static const char *const numbers[] = {"page", "x", "y", "width", "height"};
+            for (size_t k = 0; ok && k < WO_COUNT(numbers); k++) {
+                ok = wo_json_put_int(place, numbers[k], wo_json_int(region, numbers[k], -1));
+            }
+            ok = ok && wo_json_put_str(place, "path", path);
+            if (ok) {
+                ok = wo_json_push(places, place);
+            } else {
+                wo_json_free(place);
+            }
+            wo_free(path);
+            if (!ok && !wo_error_is_set(error)) {
+                wo_fail(error, WO_ERR_INTERNAL, "Out of memory.");
+            }
+        }
+    }
+    if (ok && wo_json_length(places)) {
+        ok = wo_json_put(shown, "places", places) || wo_fail(error, WO_ERR_INTERNAL, "Out of memory.");
+        places = NULL;
+    }
+    wo_json_free(places);
     if (ok && wo_json_length(shown)) {
         ok = wo_json_put(entry, "shown", shown) || wo_fail(error, WO_ERR_INTERNAL, "Out of memory.");
         shown = NULL;
@@ -188,14 +236,17 @@ bool wo_load_plan(const WoMod *mod, WoJson **out, WoError *error) {
     char *folder = ok ? wo_mod_path(mod, "assets/auth", error) : NULL;
     WoDirList authored = {0};
     WoJson *masters = NULL;
+    WoJson *catalog = NULL;
     ok = folder && (!wo_is_dir(folder) || wo_list_dir(folder, &authored, error)) &&
-         wo_load_masters(mod, &masters, error);
+         wo_load_masters(mod, &masters, error) &&
+         (!authored.count || load_catalog(mod, &catalog, error));
     for (size_t i = 0; ok && authored.count && i < wo_json_length(scenery); i++) {
         WoJson *entry = wo_json_at(scenery, i);
         if (wo_json_get(entry, "billboards")) {
-            ok = put_shown(entry, folder, &authored, masters, error);
+            ok = put_shown(entry, folder, &authored, masters, catalog, error);
         }
     }
+    wo_json_free(catalog);
     wo_json_free(masters);
     wo_dirlist_free(&authored);
     wo_free(folder);

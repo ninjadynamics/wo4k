@@ -981,7 +981,9 @@ static void rt_restore_scenery(void) {
 /* The level's memory is about to be reused: no restoring, nothing to look up. */
 static void ship_scenery_colours(void);
 static void ship_probes_reset(void);
+static void track_metal_forget(void);
 static void rt_forget_level(void) {
+    track_metal_forget();
     rt_baked_valid = FALSE;
     rt_baked_track_ptr = 0;
     rt_baked_scn_head = 0;
@@ -1246,6 +1248,7 @@ static void rt_prepare_track(UINT slot) {
     rt_ship_norm_count = 0;
     for (UINT s = 0; s < RT_DYN_SMOOTH_SLOTS; ++s) rt_dyn_smooth[s].valid = FALSE;
     ship_probes_reset();
+    track_metal_forget();
     scene_track_applied_slot = slot;
     scene_track_applied_gen = scene_yaml_gen;
 
@@ -1268,6 +1271,29 @@ static DWORD rt_tag_for_tier(BYTE tier) {
     return tier == 1 ? RT_BAKED_SHADE_TAG : (tier == 2 ? RT_BAKED_SUN_TAG : RT_BAKED_MID_TAG);
 }
 
+/* A road whose pages were made into lifted metal is lit less, to come out as bright
+ * as it was painted; near by, track_metal.c then adds its reflections. */
+static UINT track_page_lifted; /* ship_metal_texture.c: the profile those pages are of, or 0 */
+static DWORD rt_drawn_colour(DWORD c) {
+    if (!track_page_lifted || track_page_lifted != rt_baked_slot) return c;
+    return (c & 0xff000000u) | ((((c >> 16) & 255u) * 240u + 128u) >> 8) << 16 | ((((c >> 8) & 255u) * 240u + 128u) >> 8) << 8 | (((c & 255u) * 240u + 128u) >> 8);
+}
+/* What the light far down the track adds to a face's corners, as shown; its colour at
+ * one of its 25 samples (track_metal.c). Null: the bake alone. */
+static const SHORT (*track_far_face)[4][3];
+static DWORD rt_face_colour(UINT f, UINT slot) {
+    DWORD c = rt_drawn_colour(rt_track_colors[f * RT_GRID_VERTS + slot]);
+    if (!track_far_face) return c;
+    const SHORT (*d)[3] = track_far_face[f];
+    int x = (int)(slot % RT_GRID), y = (int)(slot / RT_GRID), n = (int)RT_SUB;
+    DWORD out = c & 0xff000000u;
+    for (UINT q = 0; q < 3; ++q) { /* corners 0-1-2-3 go round the face */
+        int add = (d[0][q] * (n - x) * (n - y) + d[1][q] * x * (n - y) + d[2][q] * x * y + d[3][q] * (n - x) * y) / (n * n);
+        int v = (int)((c >> (16 - q * 8)) & 255u) + add;
+        out |= (DWORD)(v < 0 ? 0 : (v > 255 ? 255 : v)) << (16 - q * 8);
+    }
+    return out;
+}
 static const BYTE rt_grid2_idx[9] = { 0, 2, 4, 10, 12, 14, 20, 22, 24 };
 static const BYTE rt_grid1_idx[4] = { 0, 4, 24, 20 };
 
@@ -1285,15 +1311,18 @@ static void rt_write_1x1_inplace(LitVertex *src_v, UINT face_start, UINT face_co
         LitVertex *vq = src_v + q * 4;
         for (UINT c = 0; c < 4; ++c) {
             UINT slot = base + rt_grid1_idx[c];
-            vq[c].color = rt_track_colors[slot];
+            vq[c].color = rt_face_colour(face_start + q, rt_grid1_idx[c]);
             vq[c].reserved = rt_tag_for_tier(rt_track_tags[slot]);
             vq[c].specular = 0;
         }
     }
 }
 
+static BOOL track_metal_section(BYTE *entry, UINT face_start, UINT face_count);
+static void track_metal_scenery(UINT o, int before);
 static void rt_subdivide_track_entry(BYTE *entry, UINT face_start, UINT face_count) {
     if (rt_baked_valid) ship_track_tints(entry, face_start, face_count);
+    if (rt_baked_valid && entry && track_metal_section(entry, face_start, face_count)) return;
     if (!rt_baked_valid || !entry || !face_count || face_start + face_count > rt_baked_face_count) return;
     LitVertex *src_v = *(LitVertex **)(entry + 0x48);
     UINT src_vc = *(const UINT *)(entry + 0x4c);
@@ -1372,7 +1401,7 @@ static void rt_subdivide_track_entry(BYTE *entry, UINT face_start, UINT face_cou
             for (UINT c = 0; c < 4; ++c) {
                 UINT slot = fbase + rt_grid1_idx[c];
                 dv[c] = V0[c];
-                dv[c].color = rt_track_colors[slot];
+                dv[c].color = rt_face_colour(face_start + q, rt_grid1_idx[c]);
                 dv[c].reserved = rt_tag_for_tier(rt_track_tags[slot]);
                 dv[c].specular = 0;
             }
@@ -1386,7 +1415,7 @@ static void rt_subdivide_track_entry(BYTE *entry, UINT face_start, UINT face_cou
             for (UINT i = 0; i < 9; ++i) {
                 UINT slot = fbase + rt_grid2_idx[i];
                 dv[i].reserved = rt_tag_for_tier(rt_track_tags[slot]);
-                dv[i].color = rt_track_colors[slot];
+                dv[i].color = rt_face_colour(face_start + q, rt_grid2_idx[i]);
                 dv[i].specular = 0;
             }
         } else {
@@ -1405,7 +1434,7 @@ static void rt_subdivide_track_entry(BYTE *entry, UINT face_start, UINT face_cou
             }
             for (UINT i = 0; i < 25; ++i) {
                 dv[i].reserved = rt_tag_for_tier(rt_track_tags[fbase + i]);
-                dv[i].color = rt_track_colors[fbase + i];
+                dv[i].color = rt_face_colour(face_start + q, i);
                 dv[i].specular = 0;
             }
         }
@@ -1467,6 +1496,7 @@ static BOOL ship_shine_eye(RtVec3 *eye) {
     return TRUE;
 }
 #include "ship_metal.c"
+#include "track_metal.c"
 
 /* --- Real-Time BVH Ray-Traced Lighting for ALL Moving 3D Objects (~0.05 ms total) ---
  * Covers:
@@ -1595,6 +1625,7 @@ static void rt_light_ship_entry(const BYTE *object, int before) {
         if (!scn_ref->has_super &&
             equal(scn_ref->baked_skel, skel, 18) &&
             equal(scn_ref->baked_skel + 18, skel + 0x14, 12)) {
+            track_metal_scenery((UINT)scn_i, before);
             return; /* Unmoved static scenery: keep its 4-bounce static bake! */
         }
         if (!rt_skeleton_matrix(obj_m, skel, 0)) return;

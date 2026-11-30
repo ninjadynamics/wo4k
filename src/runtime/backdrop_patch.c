@@ -2,6 +2,39 @@
  * It must not become a depth-writing wall around the newly complete scene. */
 static LitVertex backdrop_vertices[2048];
 static UINT backdrop_count;
+/* Lightning lights the track and what stands round it, vertex by vertex, but a night
+ * sky's picture is black, and above the sky's ring of faces there is only the screen's
+ * clear colour. So the sky itself flashes: a sheet of light over all of it, behind the
+ * world, as bright as the game's flash is and gone with it. */
+static LitVertex backdrop_flash[4];
+static ShadowTriangle backdrop_flash_faces[2]={{2,1,0,0},{3,1,2,0}};
+static ShadowList backdrop_flash_lists[32];
+static BOOL backdrop_storm(void) { /* where the game's own code makes lightning (2b31c) */
+    const BYTE *config=*(const BYTE *const *)(game+0x517958);
+    return config && (config[1]==2 || config[1]==7 || game[0x89c90]);
+}
+static void queue_backdrop_flash(void) {
+    int flash=*(int *)(game+0x8bba8),at=*(int *)(game+0x53f19c);
+    if(flash<=0 || at<0 || at+1>4096 || !backdrop_storm())return;
+    if(flash>255)flash=255;
+    /* Past 180 the game clears the screen to the flash itself. */
+    float k=(float)flash*(1.0f/255.0f),tint[3]={0.34f,0.38f,0.47f};
+    DWORD colour=0xff000000u;
+    for(UINT q=0;q<3;++q)colour|=(DWORD)((flash>180?k:k*tint[q])*255.0f+0.5f)<<(16-q*8);
+    static const float corner[4][2]={{-6,-6},{6,-6},{-6,6},{6,6}};
+    for(UINT i=0;i<4;++i) {
+        LitVertex v={0};
+        v.x=corner[i][0];v.y=corner[i][1];v.z=2.0f;v.reserved=SHIP_HALO_TAG;v.color=colour;
+        backdrop_flash[i]=v;
+    }
+    backdrop_flash_lists[0].count=2;backdrop_flash_lists[0].triangles=backdrop_flash_faces;
+    BYTE *entry=render_entries+at*96;
+    for(UINT i=0;i<96;++i)entry[i]=0;
+    float *m=(float *)entry;m[0]=m[5]=m[10]=m[15]=1;
+    *(LitVertex **)(entry+0x48)=backdrop_flash;*(UINT *)(entry+0x4c)=4;
+    *(ShadowList **)(entry+0x50)=backdrop_flash_lists;*(UINT *)(entry+0x54)=1;
+    *(int *)(game+0x53f19c)=at+1;
+}
 static void capture_backdrop(int before) {
     int after=*(int *)(game+0x53f19c);
     if(!distance_active || !exhaust_active || before<0 || after!=before+1)return;

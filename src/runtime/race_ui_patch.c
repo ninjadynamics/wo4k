@@ -19,6 +19,12 @@ static void __cdecl detail_keys(void) {
         WritePrivateProfileStringW(L"Render",L"ShowFPS",refresh_show_fps?L"1":L"0",race_ui_settings);
         return;
     }
+    if(pressed==0x3f) { /* F5 switches the trails: of light, or the game's own. */
+        ship_trail_on=!ship_trail_on;*key=-1;
+        wo_render_event("render_light_trails",ship_trail_on);
+        WritePrivateProfileStringW(L"Render",L"LightTrails",ship_trail_on?L"1":L"0",race_ui_settings);
+        return;
+    }
     old_detail_keys();
     if(pressed==0x3e) { /* F4 cycles off/on/full; retain the selected mode. */
         BYTE *config=*(BYTE **)(game+0x517958);
@@ -62,6 +68,7 @@ static void initialize_race_ui(const WCHAR *settings) {
     if(settings[n])return;race_ui_settings[n]=0;
     race_trail_detail=GetPrivateProfileIntW(L"Render",L"EngineTrails",2,settings);
     if(race_trail_detail>2)race_trail_detail=2;
+    ship_trail_on=GetPrivateProfileIntW(L"Render",L"LightTrails",1,settings)!=0;
     old_detail_keys=(void *)hook(0x283f0,detail_entry,sizeof(detail_entry),detail_keys);
     race_ui_active=old_detail_keys!=0;
     wo_render_event("render_race_ui_clock",race_ui_active);

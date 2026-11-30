@@ -31,7 +31,13 @@
 #                   (0 = the game's own ships; the menus' ship uses the defaults)
 #   rt_ship_shine:  0..2 sun and lamp highlights on that metal (0 = none)
 #   rt_ship_round:  0..1 how far their panels shade as one rounded surface (0 = flat)
-#   rt_ship_exhaust: 0..2 blue light of a ship's exhaust on its own hull (0 = none)
+#   rt_ship_exhaust: 0..2 blue light of a ship's exhaust on its own hull and on a metal
+#                   track (0 = none)
+#
+# Metal track (it reflects what is round it; 0 = painted, as baked):
+#   rt_track_metal: 0..1 the road and its walls
+#   rt_scene_metal: 0..1 the scenery
+#   rt_track_shine: 0..2 lamps and sun on that metal (0 = none)
 #
 # Dynamic saturation (Purkinje-only, strictly capped <= 1.00x native saturation):
 #   rt_dynamic_sat: true | false (0.66x deep shade / 0.84x soft shade / 1.00x lit)
@@ -73,6 +79,8 @@ tracks:
     contrast: 1.00
     gamma: 0.90
     sun_dir: [0.84, 0.52, -0.12]
+    rt_track_metal: 1.00
+    rt_scene_metal: 0.70
     rt_mode: day_preserve
     rt_sun_boost: 0.90
     rt_sky_fill: 0.78
@@ -148,6 +156,7 @@ tracks:
     exposure: 1.74
     contrast: 1.00
     gamma: 0.90
+    rt_track_metal: 1.00
     rt_mode: night_local
     rt_sky_fill: 0.35
     rt_gi_bounce: 0.60

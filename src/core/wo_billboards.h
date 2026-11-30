@@ -34,6 +34,9 @@
  * narrowing it about its middle to the picture's proportions ("aspect"),
  * with faces in the bars colour beside it.
  *
+ * A board round part of a drum ("curved": the sides of Sagarmatha's turning
+ * signs) is laid out along its curve, cut where it bends.
+ *
  * A board is named by its object and faces in the installed archive, which
  * the boards and moves of wo_boards.h make: the layout comes after them. */
 #ifndef WO_BILLBOARDS_H
@@ -45,7 +48,9 @@
 /* Lay out the boards `entries` (a track's list of the manifest) in the
  * track archive `archive`, which is replaced. `shown` (optional) names the
  * pictures the game shows in place of the archive's scenery textures
- * ({"<texture number>": "<PNG path>"}: authored artwork): a bar's texel is
+ * ({"<texture number>": "<PNG path>"}: authored artwork; and "places", an array
+ * of {"page", "x", "y", "width", "height", "path"}, for artwork placed on the
+ * track's sheet where a texture lies): a bar's texel is
  * found where that picture, not the archive's, is in the bars colour. *changed (optional) counts the
  * boards laid out; a board this code cannot read is left as it is. Only
  * running out of memory fails. */

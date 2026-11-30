@@ -205,6 +205,8 @@ void __stdcall test_entry(void){
     if(!race_ui_active || race_ui_event!=1 || !old_detail_keys || image[0x283f0]!=0xe9)ExitProcess(10);
     if(image+RVA_ship_effects+5+*(LONG *)(image+RVA_ship_effects+1)!=(BYTE *)ship_effects)ExitProcess(11);
     if(!old_title_screen || image[0x2f670]!=0xe9 || image[0x2f864]!=0xe8)ExitProcess(19);
+    /* The menus' icons are made when the game has loaded their models. */
+    if(image[0x338f6]!=0xe8 || image+0x338fb+*(LONG *)(image+0x338f7)!=(BYTE *)menu_models_loaded || (BYTE *)old_menu_models_loaded!=image+0x3eb20)ExitProcess(363);
     if(image+0x2f869+*(LONG *)(image+0x2f865)!=(BYTE *)title_input)ExitProcess(20);
     for(UINT rate=30;rate<=240;rate+=(rate==30?30:(rate==60?105:75))){
         for(UINT f=0;f<rate*30;++f)if(title_frames((double)f/rate)>=900)ExitProcess(21);
@@ -291,6 +293,12 @@ void __stdcall test_entry(void){
     if(refresh_show_fps || *(SHORT *)(image+0x66496a)!=-1 || GetPrivateProfileIntW(L"Render",L"ShowFPS",99,race_ui_settings)!=0)ExitProcess(17);
     *(SHORT *)(image+0x66496a)=0x3b;((RefreshVoidFn)(image+0x283f0))();
     if(observed_native_key!=0x3b || refresh_show_fps)ExitProcess(18);
+    /* F5 switches the trails: remembered, and not for the game to see. */
+    observed_native_key=0;
+    *(SHORT *)(image+0x66496a)=0x3f;((RefreshVoidFn)(image+0x283f0))();
+    if(ship_trail_on || *(SHORT *)(image+0x66496a)!=-1 || observed_native_key || GetPrivateProfileIntW(L"Render",L"LightTrails",99,race_ui_settings)!=0)ExitProcess(320);
+    *(SHORT *)(image+0x66496a)=0x3f;((RefreshVoidFn)(image+0x283f0))();
+    if(!ship_trail_on || observed_native_key || GetPrivateProfileIntW(L"Render",L"LightTrails",99,race_ui_settings)!=1)ExitProcess(321);
     test_scene_lighting(image,race_ui_settings);
     test_keyboard_focus(image);
     test_native_transform_finish(image);

@@ -14,6 +14,7 @@ static BOOL test_write(LPCWSTR section,LPCWSTR key,LPCWSTR value,LPCWSTR path){
 }
 #define WritePrivateProfileStringW test_write
 static BOOL scene_light_key(SHORT key){(void)key;return FALSE;}
+static BOOL ship_trail_on=TRUE; /* ship_trail.c */
 #include "../src/runtime/race_ui_patch.c"
 static BYTE config[48];
 static void __cdecl native_keys(void){
@@ -34,6 +35,13 @@ void __stdcall test_entry(void){
     *key=0x3e;detail_keys();if(config[0x19]!=0 || race_trail_detail!=0 || last_preference[0]!=L'0')ExitProcess(7);
     config[0x19]=1;apply_race_preferences();if(config[0x19]!=0)ExitProcess(8);
     *key=0x3e;detail_keys();if(config[0x19]!=1 || race_trail_detail!=1)ExitProcess(9);
+    /* F5 switches the trails alone: remembered, consumed, and the game never sees it. */
+    {
+        UINT writes=preference_writes,natives=native_key_calls;
+        *key=0x3f;detail_keys();if(ship_trail_on || *key!=-1 || last_preference[0]!=L'0' || preference_writes!=writes+1 || native_key_calls!=natives)ExitProcess(40);
+        detail_keys();if(ship_trail_on || preference_writes!=writes+1)ExitProcess(41);
+        *key=0x3f;detail_keys();if(!ship_trail_on || last_preference[0]!=L'1' || preference_writes!=writes+2 || config[0x19]!=1 || race_trail_detail!=1)ExitProcess(42);
+    }
     *(DWORD *)(game+0x8c98c)=1;*(int *)(game+0x87640)=60;
     const UINT rates[]={30,60,165,240};
     for(UINT r=0;r<4;++r){

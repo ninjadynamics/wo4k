@@ -36,6 +36,7 @@ static float ui_panel_phase(void) {return ui_draw_phase;}
 static DWORD ui_steps,ui_ticks,ui_angle_step,ui_units,model_units;
 static DWORD ui_present_serial;
 static void advance_ui_clock(double seconds) {
+    ship_trail_tick(seconds);
     ++ui_present_serial;
     if(seconds<0)seconds=0;
     ui_draw_phase=(float)ui_phase;
@@ -48,13 +49,20 @@ static void advance_ui_clock(double seconds) {
 }
 static RefreshVoidFn old_ui_particles;
 static RefreshVoidFn old_loading_ui;
+/* The load screen prints a running number over the third of "LOAD 33 33 33". */
+static void loading_text(void) {
+    char *text=(char *)game+0x8ad10;
+    static const char native[]="  LOAD          33    33    33";
+    if(equal((const BYTE *)text,(const BYTE *)native,sizeof(native)))text[24]=0;
+}
 static void __cdecl loading_ui(void) {
     scene_level_load_frame();
-    if(!refresh_active) {old_loading_ui();return;}
+    loading_text();
+    if(!refresh_active) {++loading_depth;old_loading_ui();--loading_depth;return;}
     BYTE bars[47];copy(bars,game+0x65aee0,47);
     *(SHORT *)(game+0x65af70)+=(SHORT)(ui_steps-1);
     *(DWORD *)(game+0x65adbc)=(*(DWORD *)(game+0x65adbc)+10-ui_steps*10)&255;
-    old_loading_ui();
+    ++loading_depth;old_loading_ui();--loading_depth;
     if(!ui_steps)copy(game+0x65aee0,bars,47);
     else for(UINT n=1;n<ui_steps;++n)for(UINT i=0;i<47;++i) {
         UINT step=((int (__cdecl *)(void))(game+0xc820))()&3;

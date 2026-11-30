@@ -20,6 +20,7 @@ static TimeFn old_time_text;
 static SpeedoFn old_speedo;
 static int menu_model_depth,menu_frame_depth,anchor_depth;
 static int audio_config_depth;
+static int loading_depth;
 static BOOL menu_patching;
 static BOOL menu_thin_x,menu_thin_y;
 static void (__cdecl *old_slide_menu)(void);
@@ -274,6 +275,9 @@ static BOOL menu_footer_icon(const BYTE *p) {
     return x1-x0==30 && y1-y0==30 && y0>=380;
 }
 static void text4(Text4Fn original,const char *text,int x,int y,int color) {
+    /* The load screen's last number runs inside the box at its lower right, which
+     * reaches across a wide screen: it starts where the box does. */
+    if(loading_depth && x>=258 && y==168 && ui_x<1)x+=(int)(96/ui_x-96+0.5f);
     float ax=anchor_x,ay=anchor_y;int depth=ui_depth,ad=anchor_depth;
     if(menu_active() || hud_depth) {text_anchor(x,y,FALSE);++ui_depth;++anchor_depth;}
     BYTE *buffer=*(BYTE **)(game+0x87038);UINT before=buffer?*(UINT *)(buffer+0x39214):0;

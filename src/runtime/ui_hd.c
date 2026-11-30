@@ -183,7 +183,10 @@ static void ui_hd_scale_saturation(const BYTE *src,BYTE *dst,UINT count,float sa
 static void ship_page_loaded(UINT slot,const char *filename,UINT page,UINT pages);
 static void ship_page_fallback(UINT slot);
 static BOOL ship_paint_sheet(const char *filename,UINT page);
+static BOOL ship_icon_sheet(const char *filename);
+#define SHIP_NO_PAINT 0xffu /* a sheet without ships on it */
 static void ship_metal_build(UINT slot,UINT page,const BYTE *pixels,UINT width);
+static void track_metal_page(const char *filename,UINT page,BYTE *pixels,UINT width);
 static BOOL ui_hd_load(UINT slot,const char *filename,UINT index,UINT pages,BOOL cycled,BOOL advert,
                        UiHdPage *page,UiHdPage *opaque,UiHdPage *shade,UiHdPage *sun) {
     BOOL logo=index==0 && startup_name(filename,"xllogo.tga");
@@ -192,9 +195,11 @@ static BOOL ui_hd_load(UINT slot,const char *filename,UINT index,UINT pages,BOOL
     if(cycled)pixels=palette_cycle_page(filename,index,pages,pixels,&width);
     if(advert)pixels=board_advert_page(filename,index,pages,pixels,&width);
     if(!pixels)return FALSE;
+    track_metal_page(filename,index,pixels,width);
     if(startup_name(filename,"testmenu.tga"))ui_hd_measure_frame(pixels,width,index,&page->frame_art);
     BOOL ok=ui_hd_upload(pixels,width,width,page);
     if(ok && ship_paint_sheet(filename,index))ship_metal_build(slot,index,pixels,width);
+    else if(ok && ship_icon_sheet(filename))ship_metal_build(slot,SHIP_NO_PAINT,pixels,width);
     if(ok && hd_world_name(filename)){
         page->world=TRUE;
         /* Upload Purkinje shade (0.82x) and soft-shade (0.91x) sibling pages (capped at 1.00x native max). */

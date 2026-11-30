@@ -1,4 +1,7 @@
 static UINT fixture_tracks;
+static UINT fixture_trails;
+static UINT fixture_trails_hidden;
+static void __cdecl fixture_trail(void *camera,void *trail,int ship) {(void)camera;(void)trail;(void)ship;++fixture_trails;if(trail_hidden)++fixture_trails_hidden;}
 static void __cdecl fixture_old_track(BYTE *camera){(void)camera;++fixture_tracks;}
 static UINT scene_finish_calls;
 static BOOL scene_expect_world_reset=TRUE;
@@ -422,10 +425,180 @@ static __attribute__((noinline)) void test_scene_lighting(BYTE *image,const WCHA
             for(int e=1;e<*(int *)(image+0x53f19c);++e){
                 const BYTE *x=ship_entries+e*96;const LitVertex *xv=*(LitVertex *const *)(x+0x48);
                 if(*(UINT *)(x+0x54)!=1 || *(UINT *)(x+0x58) || render_stage(x)!=2 || !ship_metal_owns(xv) ||
-                   (xv[0].reserved!=SHIP_GLEAM_TAG && xv[0].reserved!=SHIP_MIRROR_TAG))ExitProcess(232);
+                   (xv[0].reserved!=SHIP_GLEAM_TAG && xv[0].reserved!=SHIP_MIRROR_TAG && xv[0].reserved!=SHIP_GLASS_TAG && xv[0].reserved!=SHIP_HALO_TAG))ExitProcess(232);
             }
         }
         if(lum[1]<=lum[0]+20)ExitProcess(233); /* open sky lights it more than the roof does */
+        /* Lightning: the sky flashes as one sheet behind the world, only where the game makes a storm;
+         * the flash is added to the world's points as the game does, not to layers of light. */
+        {
+            static BYTE storm[64],fv[4*32];
+            BYTE *keep_config=*(BYTE **)(image+0x517958);int keep_at=*(int *)(image+0x53f19c);UINT keep_bd=backdrop_count;
+            *(BYTE **)(image+0x517958)=storm;*(int *)(image+0x53f19c)=2;*(int *)(image+0x8bba8)=118;storm[1]=1;
+            queue_backdrop_flash();if(*(int *)(image+0x53f19c)!=2)ExitProcess(352); /* Talon's Reach: no storm */
+            storm[1]=2;*(int *)(image+0x8bba8)=0;queue_backdrop_flash();if(*(int *)(image+0x53f19c)!=2)ExitProcess(353);
+            DWORD last=0;
+            for(UINT k=0;k<3;++k){
+                static const int level[3]={60,118,228};
+                *(int *)(image+0x53f19c)=2;*(int *)(image+0x8bba8)=level[k];queue_backdrop_flash();
+                const BYTE *fe=ship_entries+2*96;const LitVertex *q=*(LitVertex *const *)(fe+0x48);
+                if(*(int *)(image+0x53f19c)!=3 || q!=backdrop_flash || *(UINT *)(fe+0x54)!=1 || *(UINT *)(fe+0x4c)!=4)ExitProcess(354);
+                backdrop_count=4;if(render_stage(fe)!=0)ExitProcess(355); /* behind the world */
+                for(UINT i=0;i<4;++i)if(q[i].reserved!=SHIP_HALO_TAG || q[i].color!=q[0].color || (q[0].color&255)<=(last&255))ExitProcess(356);
+                last=q[0].color;
+            }
+            if((last&255)!=228 || (last>>16&255)!=228)ExitProcess(357); /* as bright as the cleared screen then */
+            BYTE keep_fade[6];copy(keep_fade,image+0x519292,2);copy(keep_fade+2,image+0x5192dc,4);
+            *(SHORT *)(image+0x519292)=0;*(SHORT *)(image+0x5192dc)=0;*(SHORT *)(image+0x5192de)=0;*(int *)(image+0x89c84)=0;*(int *)(image+0x8bba8)=118;
+            static const DWORD tags[4]={0,SHIP_METAL_TAG,SHIP_HALO_TAG,ICON_SHINE_TAG};
+            for(UINT i=0;i<4;++i){((LitVertex *)fv)[i]=(LitVertex){0};((LitVertex *)fv)[i].reserved=tags[i];((LitVertex *)fv)[i].color=0xff0a141eu;}
+            flash_vertices(fv,4);
+            for(UINT i=0;i<4;++i)if(((LitVertex *)fv)[i].color!=(i<2?0xff808a94u:0xff0a141eu))ExitProcess(358);
+            ((LitVertex *)fv)[0].color=0xffff6432u;flash_vertices(fv,1);
+            {DWORD c=((LitVertex *)fv)[0].color;if((c>>16&255)<253 || (c>>8&255)<147 || (c>>8&255)>150 || (c&255)<112 || (c&255)>115)ExitProcess(359);} /* past full it keeps its hue */
+            *(int *)(image+0x8bba8)=0;*(SHORT *)(image+0x519292)=*(SHORT *)(image+0x5192dc)=*(SHORT *)(image+0x5192de)=-300;
+            flash_vertices(fv,4);
+            for(UINT i=0;i<4;++i)if(((LitVertex *)fv)[i].color!=0xff000000u)ExitProcess(360); /* a fade takes them all */
+            copy(image+0x519292,keep_fade,2);copy(image+0x5192dc,keep_fade+2,4);
+            *(BYTE **)(image+0x517958)=keep_config;*(int *)(image+0x53f19c)=keep_at;backdrop_count=keep_bd;
+            /* The load screen's line ends before the place its running number takes. */
+            char keep_text[30];copy((BYTE *)keep_text,image+0x8ad10,30);
+            loading_text();
+            if(!equal(image+0x8ad10,(const BYTE *)"  LOAD          33    33",25))ExitProcess(361);
+            loading_text();if(!equal(image+0x8ad10,(const BYTE *)"  LOAD          33    33",25))ExitProcess(362);
+            copy(image+0x8ad10,(BYTE *)keep_text,30);
+        }
+        /* The menus' icons: bigger than a ship, cut at once, spread over buckets that hold
+         * them, in their own colours; their layers have pages of their own whatever is bound. */
+        {
+            static BYTE io[64];static LitVertex iv[780];static ShadowTriangle it[260];static ShadowList il[32];
+            WORD keep_sets=*(WORD *)(image+0xc8620);DWORD keep_icon=ship_icon_handle,keep_studio=ship_studio_handle;
+            *(WORD *)(image+0xc8620)=7;
+            for(UINT i=0;i<260;++i){
+                float a=(float)i*0.02f;
+                iv[i*3]=(LitVertex){0};iv[i*3].x=a;iv[i*3+1]=iv[i*3];iv[i*3+1].x=a+0.02f;iv[i*3+2]=iv[i*3];iv[i*3+2].y=0.02f;iv[i*3+2].z=0.01f*(float)(i%3);
+                for(UINT q=0;q<3;++q)iv[i*3+q].color=0xff402010u;
+                it[i]=(ShadowTriangle){(WORD)(i*3+2),(WORD)(i*3+1),(WORD)(i*3),0};
+            }
+            il[7].count=260;il[7].triangles=it;*(ShadowList **)(io+0x1c)=il;
+            ui_present_serial+=2;
+            if(ship_mesh(io,iv,780,0.6f))ExitProcess(340); /* not a ship */
+            ui_present_serial+=2;
+            const ShipMesh *im=ship_mesh_of(io,iv,780,0.6f,TRUE);UINT sum=0; /* there when first asked for: never seen as it was */
+            if(!im || ship_mesh_of(io,iv,780,0.6f,TRUE)!=im)ExitProcess(341);
+            if(im->tris!=260 || !im->fine_fits || im->canopy_count)ExitProcess(342);
+            for(UINT b=0;b<8;++b){
+                if(im->lists[1][b].count>1700)ExitProcess(343);
+                sum+=im->lists[1][b].count;
+                for(UINT i=0;i<im->lists[1][b].count;++i)if(im->lists[1][b].triangles[i].a>=260*SHIP_PTS || im->lists[1][b].triangles[i].c>=260*SHIP_PTS)ExitProcess(344);
+            }
+            if(sum!=260*SHIP_CUTS || im->lists[0][7].count!=260)ExitProcess(345);
+            for(UINT i=0;i<260*SHIP_PTS;++i)if(im->paint[i][0]<0x40 || im->paint[i][0]<im->paint[i][1]*2-4 || im->paint[i][1]<im->paint[i][2]*2-4)ExitProcess(346);
+            ship_icon_handle=0;if(ship_mesh_pages(im))ExitProcess(347);
+            ship_icon_handle=91;ship_studio_handle=92;if(!ship_mesh_pages(im))ExitProcess(348);
+            for(UINT k=0;k<3;++k){
+                DWORD want=k==2?92:91,seen=0,tex=99,st[48];
+                for(UINT i=0;i<48;++i)st[i]=0;
+                st[14]=1;st[19]=st[20]=2;
+                LitVertex mv[3];for(UINT i=0;i<3;++i){mv[i]=(LitVertex){0};mv[i].reserved=k==0?ICON_METAL_TAG:(k==1?ICON_GLEAM_TAG:ICON_SHINE_TAG);}
+                BYTE in[128];UINT n=scene_test_state(in,18,2);n+=scene_test_state(in+n,1,0);n+=scene_test_triangle(in+n,0,1,2);
+                UINT m=rewrite_effect_material(in,n,metal_out,sizeof(metal_out),0,0,(const BYTE *)mv,3,FALSE);
+                for(UINT at=0;at<m;){
+                    UINT c=*(WORD *)(metal_out+at+2);
+                    if(metal_out[at]==8)for(UINT i=0;i<c;++i){DWORD q=*(DWORD *)(metal_out+at+4+i*8),val=*(DWORD *)(metal_out+at+8+i*8);if(q==1)tex=val;else if(q<48)st[q]=val;}
+                    if(metal_out[at]==3){
+                        ++seen;
+                        if(tex!=want || st[27]!=(k?1u:0u) || (k && (st[19]!=2 || st[20]!=2)))ExitProcess(349);
+                    }
+                    at+=4+metal_out[at+1]*c;
+                }
+                if(seen!=1 || tex!=0 || st[27] || st[18]!=2)ExitProcess(350);
+                clear_effect_tags((BYTE *)mv,3,FALSE);if(mv[0].reserved)ExitProcess(351);
+            }
+            ship_icon_handle=keep_icon;ship_studio_handle=keep_studio;*(WORD *)(image+0xc8620)=keep_sets;
+        }
+        /* A ship takes the light of where it is, from the bake under it: its hue, its shadows, and
+         * over nothing the game's own colour. It sets off gently, and its engine's light stays. */
+        {
+            static DWORD road_keep[RT_GRID_VERTS];static BYTE fe[96];ShipShade fs;float target[FIELD_CELLS][4];
+            DWORD *road=rt_track_colors+RT_GRID_VERTS;const WORD *fv=(const WORD *)(rt_baked_track_ptr+20);
+            RtVec3 c=rv3(0,0,0),over;float *fm=(float *)fe,seen[3];BOOL keep_valid=ship_field[5].valid;float keep_dt=ship_frame_seconds;
+            for(UINT i=0;i<4;++i)c=rv3_add(c,rv3_mul(rt_tr_verts[fv[i]],0.25f));
+            over=rv3_add(c,rv3(0,300,0));
+            for(UINT i=0;i<RT_GRID_VERTS;++i)road_keep[i]=road[i];
+            for(UINT i=0;i<96;++i)fe[i]=0;
+            fm[0]=fm[5]=fm[10]=fm[15]=1;*(UINT *)(fe+0x58)=1;
+            /* between the bake's samples */
+            for(UINT i=0;i<RT_GRID_VERTS;++i)road[i]=0xff000000u|0x10101u*(i%RT_GRID*63u);
+            ship_face_light(1,rt_tr_verts[fv[0]],seen);if(seen[0]>0.01f)ExitProcess(322);
+            ship_face_light(1,rt_tr_verts[fv[1]],seen);if(seen[0]<0.94f)ExitProcess(323);
+            ship_face_light(1,c,seen);if(seen[0]<0.20f || seen[0]>0.28f)ExitProcess(324);
+            ship_face_light(1,rv3_add(c,rv3(90000,0,90000)),seen);if(seen[0]<-0.01f || seen[0]>1.01f)ExitProcess(325);
+            /* white, green, nearly dark: each whole on arrival */
+            static const DWORD lights[3]={0xffffffffu,0xff093e24u,0xff0a0606u};
+            for(UINT k=0;k<3;++k){
+                for(UINT i=0;i<RT_GRID_VERTS;++i)road[i]=lights[k];
+                for(UINT q=0;q<3;++q)fe[0x5c+q]=k==0?255:(BYTE)(lights[k]>>(16-q*8));
+                ship_field[5].valid=FALSE;ship_shade_setup(&fs,fe,(const float *)(image+0x8b210),0);
+                for(UINT q=0;q<3;++q)if(fs.cell[0][q]!=1.0f || fs.sun_weight!=0)ExitProcess(326);
+                ship_field_update(5,&fs,fe,over,FALSE,2);
+                for(UINT i=0;i<FIELD_CELLS;++i){
+                    const float *t=fs.cell[i];
+                    if(t[3]!=0)ExitProcess(327);
+                    if(k==0)for(UINT q=0;q<3;++q)if(t[q]<0.97f || t[q]>1.03f)ExitProcess(328);
+                    if(k==1 && (t[1]<t[0]*20 || t[1]<t[2]*2.5f || t[1]<0.30f))ExitProcess(329);
+                    if(k==2 && (t[0]>0.40f || t[0]<0.04f))ExitProcess(330);
+                }
+                if(k==1)for(UINT i=0;i<FIELD_CELLS;++i)for(UINT q=0;q<4;++q)target[i][q]=fs.cell[i][q];
+            }
+            /* white to green: no step in how it moves, and it gets there */
+            ship_frame_seconds=1.0f/60.0f;
+            for(UINT i=0;i<RT_GRID_VERTS;++i)road[i]=0xffffffffu;
+            for(UINT q=0;q<3;++q)fe[0x5c+q]=255;
+            ship_field[5].valid=FALSE;ship_field_update(5,&fs,fe,over,FALSE,12);
+            for(UINT i=0;i<RT_GRID_VERTS;++i)road[i]=0xff093e24u;
+            for(UINT q=0;q<3;++q)fe[0x5c+q]=(BYTE)(0xff093e24u>>(16-q*8));
+            float before=fs.cell[4][0],speed=0;
+            for(UINT f=0;f<90;++f){
+                ship_field_update(5,&fs,fe,over,FALSE,f%2?12u:4u);
+                float move=before-fs.cell[4][0];
+                if(move<-0.001f || move-speed>0.06f || speed-move>0.06f)ExitProcess(331);
+                before=fs.cell[4][0];speed=move;
+            }
+            for(UINT i=0;i<FIELD_CELLS;++i)for(UINT q=0;q<3;++q)if(rt_fabs(fs.cell[i][q]-target[i][q])>0.02f)ExitProcess(332);
+            /* over nothing */
+            ship_field[5].valid=FALSE;ship_field_update(5,&fs,fe,rv3(900000,5000,900000),FALSE,12);
+            if(fs.cell[0][1]<fs.cell[0][0]*4)ExitProcess(333);
+            *(UINT *)(fe+0x58)=0;ship_field[5].valid=FALSE;ship_field_update(5,&fs,fe,rv3(900000,5000,900000),FALSE,12);
+            for(UINT q=0;q<3;++q)if(fs.cell[7][q]<0.97f || fs.cell[7][q]>1.03f)ExitProcess(334);
+            /* between the places, past their edges too */
+            for(UINT i=0;i<FIELD_CELLS;++i)for(UINT q=0;q<4;++q)fs.cell[i][q]=(float)i;
+            float at[4];
+            ship_field_at(&fs,rv3(-1,0,-1),at);if(rt_fabs(at[0])>0.001f)ExitProcess(335);
+            ship_field_at(&fs,rv3(1,0,1),at);if(rt_fabs(at[3]-11)>0.001f)ExitProcess(336);
+            ship_field_at(&fs,rv3(0,0,0),at);if(rt_fabs(at[1]-5.5f)>0.01f)ExitProcess(337);
+            /* on the hull itself, as drawn */
+            UINT hull[2][3]={{0,0,0},{0,0,0}};
+            mp->rt_ship_metal=1;ship_metal_pages[0].handle=88;
+            ((LONG *)(metal_cam+0x14))[0]=-4500;((LONG *)(ship_skel+0x14))[0]=4500;
+            for(UINT k=0;k<2;++k){
+                for(UINT i=0;i<rt_baked_face_count*RT_GRID_VERTS;++i)if(i>=RT_GRID_VERTS && i<2*RT_GRID_VERTS)rt_track_colors[i]=lights[k];
+                ship_field[0].valid=ship_field[1].valid=FALSE;
+                ++ui_present_serial;rt_begin_track_frame();
+                for(UINT i=0;i<sizeof(ship_entries);++i)ship_entries[i]=0;
+                float *em=(float *)ship_entries;em[0]=em[5]=em[10]=em[15]=1;em[14]=0.37f;
+                *(LitVertex **)(ship_entries+0x48)=ship_v;*(UINT *)(ship_entries+0x4c)=5;*(UINT *)(ship_entries+0x58)=1;
+                for(UINT q=0;q<3;++q)ship_entries[0x5c+q]=k==0?255:(BYTE)(lights[k]>>(16-q*8));
+                *(ShadowList **)(ship_entries+0x50)=ship_lists;*(int *)(image+0x53f19c)=1;
+                rt_light_ship_entry(ship_obj,0);
+                const LitVertex *hv=*(LitVertex **)(ship_entries+0x48);
+                if(!ship_metal_owns(hv))ExitProcess(338);
+                for(UINT i=0;i<tris*SHIP_PTS;++i)for(UINT q=0;q<3;++q)hull[k][q]+=hv[i].color>>(16-q*8)&255;
+            }
+            if(hull[1][1]<hull[1][0]*3 || hull[1][1]<hull[1][2]+hull[1][2]/3 || hull[0][1]>hull[0][0]*2 || hull[1][1]*2<hull[0][1]/2)ExitProcess(339);
+            for(UINT i=0;i<RT_GRID_VERTS;++i)road[i]=road_keep[i];
+            ship_field[0].valid=ship_field[1].valid=FALSE;ship_field[5].valid=keep_valid;ship_frame_seconds=keep_dt;
+        }
         for(UINT k=0;k<3;++k){
             DWORD tag=k==0?SHIP_METAL_TAG:(k==1?SHIP_GLEAM_TAG:SHIP_MIRROR_TAG),want=k==2?77:88,seen=0,tex=0,st[48];
             for(UINT i=0;i<48;++i)st[i]=0;
@@ -438,7 +611,7 @@ static __attribute__((noinline)) void test_scene_lighting(BYTE *image,const WCHA
                 if(metal_out[at]==8)for(UINT i=0;i<c;++i){DWORD s=*(DWORD *)(metal_out+at+4+i*8),val=*(DWORD *)(metal_out+at+8+i*8);if(s==1)tex=val;else if(s<48)st[s]=val;}
                 if(metal_out[at]==3){
                     ++seen;
-                    if(tex!=want || st[27]!=(k?1u:0u) || st[18]!=6 || st[29]!=(k?0u:1u))ExitProcess(234);
+                    if(tex!=want || st[27]!=(k?1u:0u) || st[18]!=6 || st[29])ExitProcess(234);
                     if(k==0 && (st[19]!=2 || st[20]!=2 || st[14]!=1))ExitProcess(235);
                     if(k==1 && (st[19]!=2 || st[20]!=2))ExitProcess(236);
                     if(k==2 && (st[19]!=9 || st[20]!=2))ExitProcess(237);
@@ -508,16 +681,135 @@ static __attribute__((noinline)) void test_scene_lighting(BYTE *image,const WCHA
             }
             if(bend[1]>=bend[0])ExitProcess(262);
         }
+        /* Metal track: off, a section draws as baked; on, a near face is cut finer on the very surface
+         * it had, a face of two tones keeps each baked triangle's tone, the added layer uses the same
+         * points, and what the light does stays off the bake. */
+        {
+            static BYTE sec[156],tent[8*96];static LitVertex tsrc[4];static ShadowTriangle ttri[2]={{2,1,0,7},{3,2,0,7}};static ShadowList tls[32];
+            static BYTE tkeep[RT_GRID_VERTS];
+            BYTE *tr=*(BYTE **)(image+0x65f794),*keep_secs=*(BYTE **)(tr+0x14),*keep_q=render_entries;LONG keep_n=*(LONG *)(tr+8);BYTE keep_level=rt_track_level[1];
+            float keep_tm=mp->rt_track_metal,keep_sm=mp->rt_scene_metal;int keep_count=*(int *)(image+0x53f19c);
+            for(UINT i=0;i<156;++i)sec[i]=0;
+            *(BYTE **)(sec+8)=sec; /* in memory: an address */
+            ((LONG *)(sec+12))[0]=4500;((LONG *)(sec+12))[2]=500;*(WORD *)(sec+0x8e)=0;*(WORD *)(sec+0x90)=(WORD)rt_baked_face_count;
+            *(LONG *)(tr+8)=1;*(BYTE **)(tr+0x14)=sec;
+            for(UINT i=0;i<32;++i){tls[i].count=0;tls[i].triangles=0;}
+            tls[0].count=2;tls[0].triangles=ttri;
+            const WORD *tfv=(const WORD *)(rt_baked_track_ptr+20);
+            for(UINT i=0;i<4;++i){RtVec3 q=rt_tr_verts[tfv[i]];tsrc[i]=(LitVertex){0};tsrc[i].x=q.x/4096;tsrc[i].y=-q.y/4096;tsrc[i].z=q.z/4096;tsrc[i].u=(i==1||i==2)?1.0f:0.0f;tsrc[i].v=i>=2?1.0f:0.0f;}
+            for(UINT i=0;i<RT_GRID_VERTS;++i)tkeep[i]=rt_track_tags[RT_GRID_VERTS+i];
+            render_entries=tent;
+            float whole=0;
+            for(UINT k=0;k<3;++k){
+                mp->rt_track_metal=k?1.0f:0.0f;mp->rt_scene_metal=0;
+                rt_track_level[1]=k==2?2:0;
+                for(UINT i=0;i<RT_GRID_VERTS;++i)rt_track_tags[RT_GRID_VERTS+i]=k==2 && i%RT_GRID>=3?1:0;
+                track_metal_forget();++ui_present_serial;rt_begin_track_frame();
+                for(UINT i=0;i<sizeof(tent);++i)tent[i]=0;
+                for(UINT round=0;round<2;++round){
+                    *(LitVertex **)(tent+0x48)=tsrc;*(UINT *)(tent+0x4c)=4;*(ShadowList **)(tent+0x50)=tls;*(int *)(image+0x53f19c)=1;
+                    rt_subdivide_track_entry(tent,1,1);
+                    if(!k){if(track_metal_built || *(LitVertex **)(tent+0x48)!=tsrc || *(UINT *)(tent+0x4c)!=4 || *(int *)(image+0x53f19c)!=1)ExitProcess(266);continue;}
+                    if(!round){if(!track_metal_built || !track_probe[0].ready)ExitProcess(267);track_metal_ready=TRUE;track_metal_share=1;++ui_present_serial;rt_begin_track_frame();}
+                }
+                if(!k)continue;
+                const LitVertex *tv=*(LitVertex **)(tent+0x48);const ShadowList *tl=*(ShadowList **)(tent+0x50);UINT tn=*(UINT *)(tent+0x4c);
+                if(tn!=(k==1?81u:288u) || tl[0].count!=128u || *(UINT *)(tent+0x54))ExitProcess(268);
+                float area=0;
+                for(UINT i=0;i<tl[0].count;++i){
+                    const ShadowTriangle *t3=tl[0].triangles+i;const LitVertex *a=tv+t3->a,*b=tv+t3->b,*c=tv+t3->c;
+                    if(t3->a>=tn || t3->b>=tn || t3->c>=tn || t3->flags!=7)ExitProcess(269);
+                    RtVec3 x=rv3_sub(rv3(b->x,b->y,b->z),rv3(a->x,a->y,a->z)),y=rv3_sub(rv3(c->x,c->y,c->z),rv3(a->x,a->y,a->z)),z=rv3_cross(x,y);
+                    area+=light_sqrt(rv3_dot(z,z))*0.5f;
+                    if(a->reserved!=b->reserved || a->reserved!=c->reserved || !rt_is_baked_tag(a->reserved) || a->specular)ExitProcess(270);
+                }
+                RtVec3 e1=rv3_sub(rv3(tsrc[1].x,tsrc[1].y,tsrc[1].z),rv3(tsrc[0].x,tsrc[0].y,tsrc[0].z)),e2=rv3_sub(rv3(tsrc[3].x,tsrc[3].y,tsrc[3].z),rv3(tsrc[0].x,tsrc[0].y,tsrc[0].z)),e3=rv3_cross(e1,e2);
+                whole=light_sqrt(rv3_dot(e3,e3));
+                if(area<whole*0.999f || area>whole*1.001f)ExitProcess(271);
+                for(UINT i=0;i<tn;++i){ /* on the face, its picture where it was */
+                    RtVec3 d=rv3_sub(rv3(tv[i].x,tv[i].y,tv[i].z),rv3(tsrc[0].x,tsrc[0].y,tsrc[0].z));
+                    float u=rv3_dot(d,e1)/rv3_dot(e1,e1),w=rv3_dot(d,e2)/rv3_dot(e2,e2),off=rv3_dot(d,e3);
+                    if(u<-0.001f || u>1.001f || w<-0.001f || w>1.001f || rt_fabs(off)>0.0001f || rt_fabs(tv[i].u-u)>0.002f || rt_fabs(tv[i].v-w)>0.002f)ExitProcess(272);
+                    if((tv[i].color>>24)!=255)ExitProcess(273);
+                }
+                if(*(int *)(image+0x53f19c)>1){
+                    const BYTE *g=tent+96;const LitVertex *gv=*(LitVertex *const *)(g+0x48);
+                    if(*(UINT *)(g+0x4c)!=tn || *(UINT *)(g+0x54)!=1 || render_stage(g)!=2 || render_stage(tent)!=1)ExitProcess(274);
+                    for(UINT i=0;i<tn;++i)if(gv[i].reserved!=TRACK_GLEAM_TAG || gv[i].x!=tv[i].x || gv[i].y!=tv[i].y || gv[i].z!=tv[i].z)ExitProcess(275);
+                }
+                if(k==2){UINT tones=0;for(UINT i=0;i<tn;++i)tones|=tv[i].reserved==RT_BAKED_SHADE_TAG?1u:(tv[i].reserved==RT_BAKED_SUN_TAG?2u:4u);if(tones!=7u)ExitProcess(276);}
+            }
+            /* The game hands its points over moved by the camera's place: the light is the same, and is there. */
+            {
+                static DWORD seen_colour[81];UINT lit=0;
+                rt_track_level[1]=0;for(UINT i=0;i<RT_GRID_VERTS;++i)rt_track_tags[RT_GRID_VERTS+i]=0;
+                mp->rt_track_metal=1;
+                for(UINT round=0;round<2;++round){
+                    static LitVertex moved_src[4];
+                    for(UINT i=0;i<4;++i){moved_src[i]=tsrc[i];if(round){moved_src[i].x-=4500.0f/4096;moved_src[i].y+=1600.0f/4096;moved_src[i].z-=500.0f/4096;}}
+                    track_metal_ready=TRUE;track_metal_share=1;++ui_present_serial;rt_begin_track_frame();
+                    for(UINT i=0;i<sizeof(tent);++i)tent[i]=0;
+                    *(LitVertex **)(tent+0x48)=moved_src;*(UINT *)(tent+0x4c)=4;*(ShadowList **)(tent+0x50)=tls;*(int *)(image+0x53f19c)=1;
+                    rt_subdivide_track_entry(tent,1,1);
+                    const LitVertex *mv=*(LitVertex **)(tent+0x48);
+                    if(*(UINT *)(tent+0x4c)!=81u)ExitProcess(288);
+                    for(UINT i=0;i<81;++i){
+                        if(!round){seen_colour[i]=mv[i].color;if(((mv[i].color^rt_track_colors[RT_GRID_VERTS+12])&0xf8f8f8u))++lit;continue;}
+                        for(UINT z=0;z<24;z+=8){int d=(int)(mv[i].color>>z&255)-(int)(seen_colour[i]>>z&255);if(d>2 || d<-2)ExitProcess(289);}
+                        if(mv[i].x>tsrc[0].x+4 || mv[i].x<tsrc[0].x-4)ExitProcess(290);
+                    }
+                    if(!round && lit<40)ExitProcess(291); /* the metal shows */
+                }
+            }
+            /* The added layer: its own texture, additive, the sheen on for it alone. */
+            {
+                DWORD seen=0,tex=0,st[48];for(UINT i=0;i<48;++i)st[i]=0;
+                st[19]=st[20]=2;st[14]=1;
+                LitVertex mv[3];for(UINT i=0;i<3;++i){mv[i]=(LitVertex){0};mv[i].reserved=TRACK_GLEAM_TAG;}
+                BYTE in[128];UINT n=scene_test_state(in,18,2);n+=scene_test_state(in+n,1,5);n+=scene_test_triangle(in+n,0,1,2);
+                UINT m=rewrite_effect_material(in,n,metal_out,sizeof(metal_out),0,0,(const BYTE *)mv,3,FALSE);
+                for(UINT at=0;at<m;){
+                    UINT c=*(WORD *)(metal_out+at+2);
+                    if(metal_out[at]==8)for(UINT i=0;i<c;++i){DWORD s=*(DWORD *)(metal_out+at+4+i*8),val=*(DWORD *)(metal_out+at+8+i*8);if(s==1)tex=val;else if(s<48)st[s]=val;}
+                    if(metal_out[at]==3){++seen;if(tex!=5 || st[27]!=1 || st[19]!=2 || st[20]!=4 || st[14] || st[29]!=1 || st[18]!=2)ExitProcess(277);}
+                    at+=4+metal_out[at+1]*c;
+                }
+                if(seen!=1 || tex!=5 || st[27] || st[29] || st[18]!=2 || st[14]!=1)ExitProcess(278);
+                clear_effect_tags((BYTE *)mv,3,FALSE);if(mv[0].reserved)ExitProcess(279);
+            }
+            /* The race's sheets are numbered as the profiles are, and only they are the road's. */
+            if(track_page_slot("nrace01.tga")!=1 || track_page_slot("Pics\\NRACE08.TGA")!=8 || track_page_slot("nrace09.tga") || track_page_slot("menuhf.tga") || track_page_slot("nra"))ExitProcess(280);
+            if(!track_region_road(L"track01-road-6-128.png") || track_region_road(L"track01-scene-cmp-6.png"))ExitProcess(281);
+            for(UINT i=0;i<RT_GRID_VERTS;++i)rt_track_tags[RT_GRID_VERTS+i]=tkeep[i];
+            rt_track_level[1]=keep_level;*(LONG *)(tr+8)=keep_n;*(BYTE **)(tr+0x14)=keep_secs;render_entries=keep_q;*(int *)(image+0x53f19c)=keep_count;
+            mp->rt_track_metal=keep_tm;mp->rt_scene_metal=keep_sm;track_metal_forget();
+        }
         /* The title picture is kept as its shown middle, which then fills the screen. */
         if(art_crop_width(7680,2160,16.0/9)!=3840 || art_crop_width(7680,2160,0)!=7680 || art_crop_width(1920,1080,32.0/9)!=1920)ExitProcess(255);
         {ArtLayout al=startup_layout(3840,2160,640,480,3840,2160,FALSE);
          if(al.source.left || al.source.right!=3840 || al.destination.left || al.destination.right!=640 || al.destination.bottom!=480)ExitProcess(256);}
         /* The exhaust's light follows the flare, eased. */
-        exhaust_level[4]=0;exhaust_flare_serial[4]=0;++ui_present_serial;if(ship_exhaust_level(4))ExitProcess(245);
-        for(UINT i=0;i<60;++i){exhaust_flare_serial[4]=++ui_present_serial;ship_exhaust_level(4);}
-        if(exhaust_level[4]<0.95f)ExitProcess(246);
-        for(UINT i=0;i<60;++i){++ui_present_serial;ship_exhaust_level(4);}
-        if(exhaust_level[4]>0.05f)ExitProcess(247);
+        {
+            static BYTE xs[15*240],xo[0x20];BYTE *os=*(BYTE **)(image+0x518030),*oo=*(BYTE **)(image+0x517958);SHORT op=*(SHORT *)(image+0x664820);
+            *(BYTE **)(image+0x518030)=xs;*(BYTE **)(image+0x517958)=xo;xo[0x19]=1;*(SHORT *)(image+0x664820)=2;
+            exhaust_level[4]=0;exhaust_flare_serial[4]=0;++ui_present_serial;if(ship_exhaust_level(4))ExitProcess(245);
+            /* drawn every frame, but with no thrust: none */
+            for(UINT i=0;i<60;++i){exhaust_flare_serial[4]=++ui_present_serial;ship_exhaust_level(4);}
+            if(exhaust_level[4]>0)ExitProcess(282);
+            *(WORD *)(xs+4*240+0x94)=900;*(WORD *)(xs+4*240+0xb6)=1000;
+            for(UINT i=0;i<60;++i){exhaust_flare_serial[4]=++ui_present_serial;ship_exhaust_level(4);}
+            if(exhaust_level[4]<0.95f)ExitProcess(246);
+            *(WORD *)(xs+4*240+0x94)=200;if(ship_exhaust_thrust(4)<0.2f || ship_exhaust_thrust(4)>0.3f)ExitProcess(283);
+            xs[4*240+0xad]=0x80;if(ship_exhaust_thrust(4))ExitProcess(284);xs[4*240+0xad]=0;
+            xo[0x19]=0;if(ship_exhaust_thrust(4))ExitProcess(285);xo[0x19]=1;
+            for(UINT i=0;i<60;++i){++ui_present_serial;ship_exhaust_level(4);}
+            if(exhaust_level[4]>0.05f)ExitProcess(247);
+            /* the player's own is the HUD's bar */
+            *(DWORD *)(xs+2*240+0xc)=0x40;*(WORD *)(xs+2*240+0x94)=999;*(WORD *)(xs+2*240+0xb6)=1000;*(SHORT *)(xs+2*240+0x9a)=500;
+            if(ship_exhaust_thrust(2))ExitProcess(286);
+            *(SHORT *)(xs+2*240+0x98)=500;if(ship_exhaust_thrust(2)!=1)ExitProcess(287);
+            *(BYTE **)(image+0x518030)=os;*(BYTE **)(image+0x517958)=oo;*(SHORT *)(image+0x664820)=op;
+        }
         exhaust_level[4]=0;exhaust_flare_serial[4]=0;
         /* It is intense and blue at the tail even on paint with no blue to show, fades forwards,
          * never reaches the nose, is left out of the added layers, and out of a screen fade. */
@@ -530,13 +822,117 @@ static __attribute__((noinline)) void test_scene_lighting(BYTE *image,const WCHA
             for(UINT i=0;i<4;++i){
                 em.pos[0]=rv3(0,-100.0f/4096.0f,(i<3?at[i]:-380.0f)/4096.0f);em.normal[0]=rv3(0,0,-1);em.open[0]=1;
                 image[0x519290]=i==3;
-                ship_shade_point(&es,&em,0,&h,&g,0);
+                ship_shade_point(&es,&em,0,&h,&g,0,0);
                 if(g.specular || h.specular>>24)ExitProcess(263);
                 blue_at[i]=h.specular&255;
-                if(i==0 && (blue_at[0]<60 || (h.specular>>16&255)*3>blue_at[0] || (h.color&255)<200))ExitProcess(264);
+                if(h.specular || (i==0 && ((h.color&255)<150 || (h.color>>16&255)*5>(h.color&255)*4)))ExitProcess(264);
+                blue_at[i]=h.color&255;
             }
             image[0x519290]=0;
-            if(blue_at[1]>=blue_at[0] || blue_at[2] || blue_at[3])ExitProcess(265);
+            if(blue_at[1]>=blue_at[0] || blue_at[2]>=blue_at[1])ExitProcess(265);
+            /* Its trail: where the ship is metal it takes the native one's place, for
+             * ships alone (the star stays, so the native routine still runs); it follows the nozzle, marches back, and leaves no streak after a jump. */
+            {
+                static BYTE te[4*96],ts[15*240];BYTE *tq=render_entries,*os=*(BYTE **)(image+0x518030);int tc=*(int *)(image+0x53f19c);
+                BOOL oa=refresh_active,orr=refresh_race,op=refresh_pose_valid,oe=exhaust_active,od=distance_active,oy=scene_yaml_loaded;float oal=refresh_alpha;double ock=ship_trail_clock;
+                TrailFn ot=old_draw_trail;SceneTrackProfile *tp=scene_profiles+rt_baked_slot;float otm=tp->rt_ship_metal,ote=tp->rt_ship_exhaust;BOOL ob=rt_baked_valid;
+                DWORD opause=*(DWORD *)(image+0x89cb0);float keep_pose[21];
+                for(UINT q=0;q<3;++q){keep_pose[q]=camera_previous[q];keep_pose[3+q]=camera_current[q];keep_pose[6+q]=ship_previous[5][q];keep_pose[9+q]=ship_current[5][q];
+                    keep_pose[12+q]=ship_nose_current[5][q];keep_pose[15+q]=ship_wing_current[5][q];keep_pose[18+q]=ship_nose_previous[5][q];}
+                *(BYTE **)(image+0x518030)=ts;render_entries=te;old_draw_trail=fixture_trail;
+                refresh_active=refresh_race=refresh_pose_valid=exhaust_active=distance_active=scene_yaml_loaded=rt_baked_valid=TRUE;refresh_alpha=1;
+                tp->rt_ship_metal=tp->rt_ship_exhaust=1;
+                for(UINT q=0;q<3;++q){camera_previous[q]=camera_current[q]=0;ship_nose_previous[5][q]=ship_nose_current[5][q]=q==2?4096.0f:0;ship_wing_previous[5][q]=ship_wing_current[5][q]=q==0?4096.0f:0;}
+                fixture_trails=fixture_trails_hidden=0;*(int *)(image+0x53f19c)=0;
+                ui_present_serial+=10;ship_halo_serial[5]=0;draw_trail(0,0,5);if(fixture_trails!=1)ExitProcess(302); /* not drawn as metal */
+                ship_halo_serial[5]=ui_present_serial;draw_trail(0,0,20);if(fixture_trails!=2)ExitProcess(303); /* a weapon's */
+                tp->rt_ship_exhaust=0;draw_trail(0,0,5);if(fixture_trails!=3)ExitProcess(304);tp->rt_ship_exhaust=1;
+                ship_trail_on=FALSE;ship_halo_serial[5]=ui_present_serial;if(ship_trail_replaces(5))ExitProcess(318);ship_trail_on=TRUE;if(!ship_trail_replaces(5))ExitProcess(319); /* F5 */
+                ship_trails[5].count=0;exhaust_level[5]=1;float first_s=0;
+                for(UINT f=0;f<90;++f){
+                    ++ui_present_serial;ship_halo_serial[5]=ui_present_serial;*(int *)(image+0x53f19c)=0;
+                    ship_previous[5][0]=ship_current[5][0]=0;ship_previous[5][1]=ship_current[5][1]=0;ship_previous[5][2]=ship_current[5][2]=2500.0f+40.0f*f;
+                    draw_trail(0,0,5);
+                }
+                (void)first_s;
+                if(fixture_trails!=93 || fixture_trails_hidden!=90 || trail_hidden || *(int *)(image+0x53f19c)!=1)ExitProcess(305);
+                {
+                    /* of the native trail nothing is left to see; the others' is as it was */
+                    static LitVertex nv[6];UINT keep_marks=trail_mark_count;
+                    ++trail_depth;
+                    for(UINT h=0;h<2;++h){
+                        for(UINT i=0;i<6;++i){nv[i]=(LitVertex){0};nv[i].color=0x80406080u;}
+                        trail_hidden=h==0;prepare_trail_vertices(nv,6);
+                        for(UINT i=0;i<6;++i)if(nv[i].reserved!=TRAIL_VERTEX_TAG || (h==0)!=(nv[i].color==0))ExitProcess(317);
+                    }
+                    --trail_depth;trail_hidden=FALSE;trail_mark_count=keep_marks;
+                }
+                const LitVertex *tv=*(LitVertex **)(te+0x48);const ShadowList *tl=*(ShadowList **)(te+0x50);UINT tn=*(UINT *)(te+0x4c);
+                if(*(UINT *)(te+0x54)!=1 || render_stage(te)!=2 || tn<TRAIL_COLUMNS*10 || tn>TRAIL_ROWS*TRAIL_COLUMNS || tn%TRAIL_COLUMNS || tl[0].count!=(tn/TRAIL_COLUMNS-1)*(TRAIL_COLUMNS-1)*2)ExitProcess(306);
+                for(UINT i=0;i<tl[0].count;++i)if(tl[0].triangles[i].a>=tn || tl[0].triangles[i].b>=tn || tl[0].triangles[i].c>=tn)ExitProcess(307);
+                UINT bright=0;
+                for(UINT i=0;i<tn;++i){
+                    if(tv[i].reserved!=SHIP_HALO_TAG || tv[i].specular)ExitProcess(308);
+                    if((i%TRAIL_COLUMNS==0 || i%TRAIL_COLUMNS==TRAIL_COLUMNS-1) && (tv[i].color&0xffffffu))ExitProcess(309); /* soft sides */
+                    if((tv[i].color&255)>bright)bright=tv[i].color&255;
+                    if(i>=TRAIL_COLUMNS && i%TRAIL_COLUMNS==2 && tv[i].z>=tv[i-TRAIL_COLUMNS].z)ExitProcess(310); /* back from the nozzle */
+                }
+                if(bright<90)ExitProcess(311);
+                /* marching: a pulse moves on, and by as much wherever it is */
+                ship_trail_clock=10;float a0=ship_trail_pulse(200),b0=ship_trail_pulse(900);
+                ship_trail_clock=10+0.05;float a1=ship_trail_pulse(200+0.05f*TRAIL_RATE*TRAIL_WAVE),b1=ship_trail_pulse(900+0.05f*TRAIL_RATE*TRAIL_WAVE);
+                if(rt_fabs(a0-a1)>0.01f || rt_fabs(b0-b1)>0.01f || rt_fabs(ship_trail_pulse(200)-a0)<0.02f)ExitProcess(312);
+                for(UINT i=0;i<400;++i){float q=ship_trail_pulse(i*7.0f);if(q<0.29f || q>1.01f || (i && rt_fabs(q-ship_trail_pulse((i-1)*7.0f))>0.06f))ExitProcess(313);}
+                /* a ship put somewhere else starts a new trail */
+                ++ui_present_serial;ship_previous[5][0]=ship_current[5][0]=30000;*(int *)(image+0x53f19c)=0;ship_halo_serial[5]=ui_present_serial;draw_trail(0,0,5);
+                if(*(int *)(image+0x53f19c)!=0 || ship_trails[5].count!=1)ExitProcess(314);
+                /* the march stands still while the game is paused */
+                ship_trail_clock=5;*(DWORD *)(image+0x89cb0)=1;ship_trail_tick(0.1);if(ship_trail_clock!=5)ExitProcess(315);*(DWORD *)(image+0x89cb0)=0;ship_trail_tick(0.1);if(ship_trail_clock<=5.05)ExitProcess(316);
+                render_entries=tq;*(BYTE **)(image+0x518030)=os;*(int *)(image+0x53f19c)=tc;old_draw_trail=ot;tp->rt_ship_metal=otm;tp->rt_ship_exhaust=ote;rt_baked_valid=ob;ship_trail_clock=ock;
+                refresh_active=oa;refresh_race=orr;refresh_pose_valid=op;exhaust_active=oe;distance_active=od;scene_yaml_loaded=oy;refresh_alpha=oal;ship_halo_serial[5]=0;exhaust_level[5]=0;exhaust_flare_serial[5]=0;
+                *(DWORD *)(image+0x89cb0)=opause;ship_trails[5].count=0;
+                for(UINT q=0;q<3;++q){camera_previous[q]=keep_pose[q];camera_current[q]=keep_pose[3+q];ship_previous[5][q]=keep_pose[6+q];ship_current[5][q]=keep_pose[9+q];
+                    ship_nose_current[5][q]=keep_pose[12+q];ship_wing_previous[5][q]=ship_wing_current[5][q]=keep_pose[15+q];ship_nose_previous[5][q]=keep_pose[18+q];}
+                for(UINT q=0;q<4096;++q)render_history[q].skeleton=0;
+            }
+            /* Its halo: added, round, bright in the middle, black at the rim, in the camera's own
+             * space; as strong as the thrust, none without it, and none in a screen fade. */
+            {
+                static BYTE he[4*96];BYTE *hq=render_entries;int hc=*(int *)(image+0x53f19c);UINT heart[2];float hm[16]={0};
+                hm[0]=hm[5]=hm[10]=hm[15]=1;hm[14]=0.4f;
+                render_entries=he;es.m=hm;es.eye_z=0;
+                for(UINT k=0;k<4;++k){
+                    for(UINT i=0;i<sizeof(he);++i)he[i]=0;
+                    copy(he,(BYTE *)hm,64);*(UINT *)(he+0x58)=1;*(int *)(image+0x53f19c)=1;
+                    es.exhaust=k==2?0:(k==1?0.4f:1.0f);image[0x519290]=k==3;
+                    ship_halo(he,&es);image[0x519290]=0;
+                    if(k>=2){if(*(int *)(image+0x53f19c)!=(k==3?2:1))ExitProcess(292);continue;} /* in a fade it fades with the rest (flash_vertices) */
+                    const BYTE *g=he+96;const LitVertex *hv2=*(LitVertex *const *)(g+0x48);const ShadowList *hl2=*(ShadowList *const *)(g+0x50);UINT hn2=*(UINT *)(g+0x4c);
+                    if(*(int *)(image+0x53f19c)!=2 || *(UINT *)(g+0x54)!=1 || render_stage(g)!=2 || ((float *)g)[0]!=1 || ((float *)g)[14]!=0)ExitProcess(293);
+                    for(UINT i=0;i<hn2;++i){
+                        if(hv2[i].reserved!=SHIP_HALO_TAG || hv2[i].specular || (hv2[i].color&255)>(hv2[0].color&255))ExitProcess(294);
+                        if(i>=hn2-SHIP_HALO_SPOKES && (hv2[i].color&0xffffffu))ExitProcess(295);
+                        if(hv2[i].z!=hv2[0].z || hv2[i].z<=0)ExitProcess(296);
+                    }
+                    for(UINT i=0;i<hl2[0].count;++i)if(hl2[0].triangles[i].a>=hn2 || hl2[0].triangles[i].b>=hn2 || hl2[0].triangles[i].c>=hn2)ExitProcess(297);
+                    heart[k]=hv2[0].color&255;
+                }
+                if(heart[0]<120 || heart[1]>=heart[0] || heart[1]<20)ExitProcess(298);
+                render_entries=hq;*(int *)(image+0x53f19c)=hc;es.m=um;es.exhaust=1;
+                DWORD seen=0,tex=9,last=0,st[48];for(UINT i=0;i<48;++i)st[i]=0;
+                st[19]=st[20]=2;st[14]=1;
+                LitVertex av[3];for(UINT i=0;i<3;++i){av[i]=(LitVertex){0};av[i].reserved=SHIP_HALO_TAG;}
+                BYTE in[128];UINT n=scene_test_state(in,18,2);n+=scene_test_state(in+n,1,5);n+=scene_test_triangle(in+n,0,1,2);
+                UINT m=rewrite_effect_material(in,n,metal_out,sizeof(metal_out),0,0,(const BYTE *)av,3,FALSE);
+                for(UINT at=0;at<m;){
+                    UINT c=*(WORD *)(metal_out+at+2);
+                    if(metal_out[at]==8)for(UINT i=0;i<c;++i){DWORD q=*(DWORD *)(metal_out+at+4+i*8),val=*(DWORD *)(metal_out+at+8+i*8);if(q==1)last=val;else if(q<48)st[q]=val;}
+                    if(metal_out[at]==3){++seen;tex=last;if(st[27]!=1 || st[19]!=2 || st[20]!=4 || st[14])ExitProcess(299);}
+                    at+=4+metal_out[at+1]*c;
+                }
+                if(seen!=1 || tex!=0 || last!=5 || st[27] || st[14]!=1)ExitProcess(300);
+                clear_effect_tags((BYTE *)av,3,FALSE);if(av[0].reserved)ExitProcess(301);
+            }
         }
         ship_metal_pages[0].handle=0;ship_sky_handle=0;mp->rt_ship_metal=keep_metal;
         for(UINT i=0;i<sizeof(ship_entries);++i)ship_entries[i]=0;

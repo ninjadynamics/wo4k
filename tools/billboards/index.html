@@ -192,7 +192,8 @@ for (const b of boards) {
   }
   b.behind = covered > 0.3;
   const named = b.instances.some(i => LIKELY_NAME.test(i.object));
-  b.likely = !b.behind && (named || (b.standing && usesByPicture[b.picture] <= 3));
+  /* A sponsor's picture can be on many boards: one that has artwork of its own is no wall. */
+  b.likely = !b.behind && (named || (b.standing && (usesByPicture[b.picture] <= 3 || pictures[b.picture + "@auth"])));
 }
 
 /* Duplicates: boards showing the same picture (the same pixels, whatever
@@ -237,8 +238,23 @@ const choices = {};
 function defaultChoice(b) {
   return { mode: "keep", bars: null, barsAuto: true, stretch: Math.round(b.stretch * 100), trim: true };
 }
+/* What is installed (manifests/billboard-layout.json) is the choice a board
+ * starts from, so that an export keeps it. */
+function installedChoice(b) {
+  const e = b.installed, c = defaultChoice(b);
+  c.mode = e.mode; c.bars = e.bars || null; c.barsAuto = false; c.autoTried = true; c.area = e.source;
+  if (e.mode === "tile") { c.tileStretch = e.stretch; c.tiles = e.tiles; } else c.stretch = e.stretch;
+  c.scale = e.scale;
+  return c;
+}
 function choice(b) {
   const g = b.group || b;
+  const from = g.installed ? g : (g.members || []).find(m => m.installed);
+  /* Once: a board left as it was before it was laid out. */
+  if (from && (!choices[g.key] || (choices[g.key].mode === "keep" && !choices[g.key].installedSeen))) {
+    choices[g.key] = installedChoice({ ...g, installed: from.installed });
+    choices[g.key].installedSeen = true;
+  }
   return choices[g.key] || (choices[g.key] = defaultChoice(g));
 }
 function save() {

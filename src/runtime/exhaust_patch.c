@@ -9,20 +9,36 @@ static FlareFn old_draw_flare;
 static TrailFn old_draw_trail;
 static FinishFn old_finish_render;
 static int flare_depth,trail_depth;
+static BOOL trail_hidden; /* a ship with a trail of light (ship_trail.c): of the native one only the star shows */
 static int flare_integer_x,flare_integer_y;
 static float flare_x,flare_y;
 static DWORD exhaust_flares,exhaust_trails,exhaust_material_buffers;
 static DWORD glow_mesh_attachment_hits,glow_mesh_attachment_fallbacks;
 
-/* The flare of a ship was drawn lately: its light on the hull follows, eased. */
+/* The flare of a ship was drawn lately: its light on the hull follows its thrust, eased. */
 static DWORD exhaust_flare_serial[15],exhaust_level_serial[15];
 static float exhaust_level[15];
+/* How hard a ship's engine burns, 0..1: what its native flare (30320) is drawn from.
+ * That routine is called every frame; it draws nothing without thrust, nor for a
+ * ship flagged so. The player's bar on the HUD (9c0a) is +98 of +9a; a ship the
+ * computer flies has its speed at +94, of +b6. */
+static float ship_exhaust_thrust(int ship) {
+    const BYTE *ships=*(const BYTE *const *)(game+0x518030),*options=*(const BYTE *const *)(game+0x517958);
+    if(!ships || !options || ship<0 || ship>=15 || !options[0x19])return 0;
+    const BYTE *s=ships+ship*240;
+    if(s[0xad]&0x80)return 0;
+    BOOL player=ship==*(SHORT *)(game+0x664820) && (*(const DWORD *)(s+0xc)&0x40);
+    int thrust=player?*(const SHORT *)(s+0x98):*(const WORD *)(s+0x94),most=player?*(const SHORT *)(s+0x9a):*(const WORD *)(s+0xb6);
+    if(thrust<=0 || most<=0)return 0;
+    float level=(float)thrust/(float)most*1.25f;
+    return level>1?1:level;
+}
 static float ship_exhaust_level(int ship) {
     if(ship<0 || ship>=15)return 0;
     if(exhaust_level_serial[ship]!=ui_present_serial) {
         BOOL lit=exhaust_flare_serial[ship] && ui_present_serial-exhaust_flare_serial[ship]<=2;
         exhaust_level_serial[ship]=ui_present_serial;
-        exhaust_level[ship]+=((lit?1.0f:0.0f)-exhaust_level[ship])*0.10f;
+        exhaust_level[ship]+=((lit?ship_exhaust_thrust(ship):0.0f)-exhaust_level[ship])*0.10f;
     }
     return exhaust_level[ship];
 }
@@ -166,7 +182,7 @@ static void prepare_trail_vertices(void *vertices,int count) {
     trail_marks[trail_mark_count].vertices=v;trail_marks[trail_mark_count++].count=count;
     for(int i=0;i<count;++i) {
         BOOL center=(i%6==1 || i%6==4);
-        v[i].color=(v[i].color&0xffffff)|(center?0xff000000u:0);
+        v[i].color=trail_hidden?0:(v[i].color&0xffffff)|(center?0xff000000u:0);
         v[i].reserved=TRAIL_VERTEX_TAG;
     }
     if(!(exhaust_trails++%600))wo_render_event("render_exhaust_trails",exhaust_trails);
@@ -237,10 +253,14 @@ static BOOL copy_interpolated_trail(BYTE *out,const BYTE *trail,int ship) {
     }
     return TRUE;
 }
+#include "ship_trail.c"
 static void __cdecl draw_trail(void *camera,void *trail,int ship) {
+    trail_hidden=ship_trail_replaces(ship);
+    if(trail_hidden)ship_trail_draw(ship);
     BYTE render_trail[0x4c0];
     if(copy_interpolated_trail(render_trail,trail,ship))trail=render_trail;
     ++trail_depth;old_draw_trail(camera,trail,ship);--trail_depth;
+    trail_hidden=FALSE;
 }
 static void __cdecl __attribute__((noinline)) draw_flare(int x,int y,int distance,int ship,float z) {
     if(!exhaust_active) {old_draw_flare(x,y,distance,ship,z);return;}

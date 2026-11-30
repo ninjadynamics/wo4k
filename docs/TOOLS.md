@@ -226,7 +226,7 @@ the game shows it, its frame or backing behind it, and how much the picture
 is stretched across. Each board takes a choice: keep, fit vertically (bars in
 a colour picked from the picture), tile from the centre, stretch by a
 percentage of the picture's own proportions, or not a billboard. Choices are
-kept in the browser and exported as JSON. `tools\billboards.cmd` makes the
+kept in the browser, start from what is installed, and are exported as JSON. `tools\billboards.cmd` makes the
 sheet again from the current textures and opens it: run it after adding or
 changing artwork in `assets\auth`, which shows on the page at once, without
 starting the game first. `wo4k-build

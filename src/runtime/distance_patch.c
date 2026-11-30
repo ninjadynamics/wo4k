@@ -111,8 +111,8 @@ static void retain_current_matrices(void) {
 }
 static UINT render_stage(const BYTE *entry) {
     const void *vertices=*(const void *const *)(entry+0x48);
-    if(backdrop_count && vertices==backdrop_vertices)return 0;
-    if(ship_metal_owns(vertices) && *(UINT *)(entry+0x54))return 2; /* on the finished hulls, under the effects */
+    if(backdrop_count && (vertices==backdrop_vertices || vertices==backdrop_flash))return 0;
+    if((ship_metal_owns(vertices) || track_metal_owns(vertices)) && *(UINT *)(entry+0x54))return 2; /* on the finished hulls and track, under the effects */
     if(*(UINT *)(entry+0x54))return 3;
     UINT count=*(UINT *)(entry+0x40);const BYTE *sprites=*(const BYTE *const *)(entry+0x44);
     if(sprites && count<=32)for(UINT i=0;i<count;++i){

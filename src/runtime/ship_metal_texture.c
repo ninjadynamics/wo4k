@@ -5,7 +5,7 @@
 #define SHIP_SLOTS 32u
 typedef struct ShipPageSource { char name[64]; UINT page, pages; BOOL known; } ShipPageSource;
 static ShipPageSource ship_page_source[SHIP_SLOTS];
-static UiHdPage ship_metal_pages[SHIP_SLOTS], ship_sky_page;
+static UiHdPage ship_metal_pages[SHIP_SLOTS], ship_sky_page, ship_icon_page, ship_studio_page;
 static void *ship_sky_device;
 
 /* Where each picture of COMMON/TERRY.CMP (the five ships' paint) lies on
@@ -29,6 +29,8 @@ static BOOL ship_paint_panel(UINT id) { return id == 8 || id == 13 || id == 17 |
 static BOOL ship_paint_sheet(const char *filename, UINT page) {
     return startup_name(filename, "menuhf.tga") && (page == 2 || page == 3);
 }
+/* The menus' mouse, keyboard and joystick. */
+static BOOL ship_icon_sheet(const char *filename) { return startup_name(filename, "menukey.tga"); }
 static const ShipPaint *ship_paint_at(UINT page, float u, float v) {
     for (UINT i = 0; i < SHIP_PAINTS; ++i) {
         const ShipPaint *p = ship_paint + i;
@@ -133,6 +135,29 @@ static float ship_canopy_glass(UINT id, const BYTE *bgr) {
     if (id == 28) return light_smoothstep(0.36f, 0.50f, hi) * (1.0f - light_smoothstep(0.36f, 0.50f, s));
     return light_smoothstep(0.36f, 0.50f, hi) * (1.0f - light_smoothstep(0.66f, 0.80f, s));
 }
+static UiHdPage ship_glass_pages[SHIP_SLOTS];
+static int ship_texture_slot(DWORD texture) {
+    if (texture) for (UINT i = 0; i < SHIP_SLOTS; ++i)
+        if (((const DWORD *)(game + 0xc7910))[i] == texture) return (int)i;
+    return -1;
+}
+static DWORD ship_glass_handle(DWORD texture) { int s = ship_texture_slot(texture); return s < 0 ? 0 : ship_glass_pages[s].handle; }
+static BOOL ship_glass_ready(UINT slot) { return slot < SHIP_SLOTS && ship_glass_pages[slot].handle != 0; }
+/* White where a pane is, black elsewhere, at the sheet's native size. */
+static void ship_glass_build(UINT slot, const BYTE *glass, UINT width) {
+    UINT k = width / 256u;
+    BYTE *mask = VirtualAlloc(0, 256 * 256 * 4, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!mask) return;
+    for (UINT y = 0; y < 256; ++y) for (UINT x = 0; x < 256; ++x) {
+        UINT sum = 0;
+        for (UINT j = 0; j < k; ++j) for (UINT i = 0; i < k; ++i) sum += glass[(y * k + j) * width + x * k + i];
+        BYTE *m = mask + (y * 256 + x) * 4;
+        m[0] = m[1] = m[2] = (BYTE)(sum / (k * k));
+        m[3] = 255;
+    }
+    if (!ship_upload(mask, 256, 1, ship_glass_pages + slot)) wo_render_event("ship_glass_error", slot);
+    VirtualFree(mask, 0, MEM_RELEASE);
+}
 static void ship_metal_build(UINT slot, UINT page, const BYTE *pixels, UINT width) {
     if (slot >= SHIP_SLOTS || !pixels || width < 256 || width > 2048) return;
     ship_tables();
@@ -177,7 +202,7 @@ static void ship_metal_build(UINT slot, UINT page, const BYTE *pixels, UINT widt
                 const BYTE *c = pixels + (y * (int)width + x) * 4;
                 BYTE top = c[0] > c[1] ? c[0] : c[1];
                 if (c[2] > top) top = c[2];
-                sum += light_pow(ship_linear[top], 0.66f) * 1.42f;
+                sum += light_pow(ship_linear[top], 0.92f) * 1.18f;
             }
             panels[i] = sum / (float)(p->w * k * p->h * k);
         }
@@ -194,12 +219,12 @@ static void ship_metal_build(UINT slot, UINT page, const BYTE *pixels, UINT widt
                     c[q] = ship_linear[src[2 - q]];
                     if (c[q] > hi) hi = c[q];
                 }
-                /* Lifted to reflect as a metal does, dark paints most, so they keep
-                 * their colour instead of going grey; bare machinery is gunmetal. */
-                float lift = light_pow(hi, 0.66f) * 1.42f;
+                /* There is no map of what is bare and what is not: the paint says it. What
+                 * is painted bright reflects, what is painted dark hardly does. */
+                float lift = light_pow(hi, 0.92f) * 1.18f;
                 /* Plain panels: their scribbled shading reads as bark, so most of it goes. */
                 if (panel > 0) lift = panel + (lift - panel) * 0.30f;
-                float steel = 0.05f + lift * 0.9f;
+                float steel = lift * 0.9f;
                 if (lift > 0.96f) lift = 0.96f;
                 if (steel > 0.36f) steel = 0.36f;
                 float g = ship_grit(x, y);
@@ -213,12 +238,13 @@ static void ship_metal_build(UINT slot, UINT page, const BYTE *pixels, UINT widt
                 BYTE *m = metal + (y * (int)width + x) * 4;
                 for (UINT q = 0; q < 3; ++q) {
                     /* The metal itself carries the paint's colour. */
-                    float a = hi > 0 ? lift * (1.0f - 0.90f * (1.0f - c[q] / hi)) : 0;
-                    a += (steel * (q == 2 ? 1.06f : 1.0f) - a) * 0.17f;
-                    if (ring > 0) a += (0.20f * (q == 2 ? 1.06f : 1.0f) - a) * ring * 0.85f; /* the canopy's steel frame */
+                    /* All of it: grey let in here, in linear light, is most of a colour gone. */
+                    float a = hi > 0 ? lift * (c[q] / hi) : 0;
+                    a += (steel * (q == 2 ? 1.06f : 1.0f) - a) * 0.012f;
+                    if (ring > 0) a += (0.11f * (q == 2 ? 1.06f : 1.0f) - a) * ring * 0.85f; /* the canopy's steel frame */
                     float soft = a * g;
                     /* The panes stay the painted glass, a little deeper so the sky on them shows. */
-                    float tint = q == 0 ? 0.52f : (q == 1 ? 0.60f : 0.70f);
+                    float tint = q == 0 ? 0.34f : (q == 1 ? 0.42f : 0.54f);
                     if (canopy && p->id == 52) tint *= 2.6f; /* Piranha's pane is painted dark */
                     soft += (c[q] * tint + (p->id == 52 ? 0.05f : 0.0f) - soft) * pane;
                     m[2 - q] = ship_encode(soft);
@@ -227,15 +253,109 @@ static void ship_metal_build(UINT slot, UINT page, const BYTE *pixels, UINT widt
             }
         }
         BOOL ok = ship_upload(metal, width, width >= 1024 ? 5 : 3, ship_metal_pages + slot);
+        ship_glass_build(slot, glass, width);
         wo_render_event("ship_metal_page", ok ? slot : 1000 + slot);
     }
     if (metal) VirtualFree(metal, 0, MEM_RELEASE);
     if (glass) VirtualFree(glass, 0, MEM_RELEASE);
 }
-static int ship_texture_slot(DWORD texture) {
-    if (texture) for (UINT i = 0; i < SHIP_SLOTS; ++i)
-        if (((const DWORD *)(game + 0xc7910))[i] == texture) return (int)i;
-    return -1;
+/* --- The road's pages --- its tiles as the same metal, in place: dark paint lifted
+ * until it can reflect, paint kept as the metal's colour, streaks (which read as
+ * cloth or planks) mostly gone, grit. Done before the upload: no more memory. */
+static UINT track_page_slot(const char *filename) { /* nraceNN.tga: the track's profile, 0 for others */
+    const char *f = filename;
+    for (const char *c = filename; *c; ++c) if (*c == '\\' || *c == '/') f = c + 1;
+    const char *want = "nrace";
+    for (UINT i = 0; want[i]; ++i) if ((f[i] | 32) != want[i]) return 0;
+    if (f[5] < '0' || f[5] > '9' || f[6] < '0' || f[6] > '9') return 0;
+    UINT slot = (UINT)(f[5] - '0') * 10u + (UINT)(f[6] - '0'); /* numbered in the championship's order, as the profiles are */
+    return slot < SCENE_TRACK_SLOTS ? slot : 0;
+}
+static BOOL track_region_road(const WCHAR *png) {
+    const WCHAR *want = L"-road-";
+    for (; *png; ++png) {
+        UINT i = 0;
+        while (want[i] && png[i] == want[i]) ++i;
+        if (!want[i]) return TRUE;
+    }
+    return FALSE;
+}
+static void track_metal_tile(BYTE *pixels, UINT width, UINT x0, UINT y0, UINT w, UINT h) {
+    enum { LOW = 64 };
+    static float low[LOW][LOW], calm[LOW][LOW], tint[LOW][LOW][3], hue[LOW][LOW][3];
+    UINT k = width / 256u;
+    /* The tile's broad tones, without its streaks, kept apart where the paint changes. */
+    for (UINT y = 0; y < LOW; ++y) for (UINT x = 0; x < LOW; ++x) {
+        float sum = 0;
+        for (UINT q = 0; q < 3; ++q) tint[y][x][q] = 0;
+        for (UINT j = 0; j < 4; ++j) for (UINT i = 0; i < 4; ++i) {
+            const BYTE *c = pixels + ((y0 + (y * 4 + j) * h / (LOW * 4)) * width + x0 + (x * 4 + i) * w / (LOW * 4)) * 4;
+            for (UINT q = 0; q < 3; ++q) tint[y][x][q] += ship_linear[c[2 - q]] / 16.0f;
+            BYTE top = c[0] > c[1] ? c[0] : c[1];
+            if (c[2] > top) top = c[2];
+            sum += ship_linear[top];
+        }
+        low[y][x] = light_pow(sum / 16.0f, 0.98f) * 1.08f;
+    }
+    for (int y = 0; y < LOW; ++y) for (int x = 0; x < LOW; ++x) {
+        float sum = 0, n = 0, mix[3] = {0, 0, 0};
+        for (int dy = -8; dy <= 8; dy += 2) for (int dx = -8; dx <= 8; dx += 2) {
+            int sx = x + dx, sy = y + dy;
+            if (sx < 0 || sy < 0 || sx >= LOW || sy >= LOW) continue;
+            float d = rt_fabs(low[sy][sx] - low[y][x]), q = 1.0f - light_smoothstep(0.06f, 0.16f, d);
+            sum += low[sy][sx] * q; n += q;
+            for (UINT k = 0; k < 3; ++k) mix[k] += tint[sy][sx][k] * q;
+        }
+        calm[y][x] = n > 0 ? sum / n : low[y][x];
+        float top = mix[0] > mix[1] ? mix[0] : mix[1];
+        if (mix[2] > top) top = mix[2];
+        for (UINT k = 0; k < 3; ++k) hue[y][x][k] = top > 0 ? mix[k] / top : 1.0f;
+    }
+    for (UINT y = 0; y < h; ++y) for (UINT x = 0; x < w; ++x) {
+        BYTE *m = pixels + ((y0 + y) * width + x0 + x) * 4;
+        float c[3], hi = 0;
+        for (UINT q = 0; q < 3; ++q) { c[q] = ship_linear[m[2 - q]]; if (c[q] > hi) hi = c[q]; }
+        float fx = (float)x * LOW / (float)w - 0.5f, fy = (float)y * LOW / (float)h - 0.5f;
+        if (fx < 0) fx = 0;
+        if (fy < 0) fy = 0;
+        UINT ix = (UINT)fx, iy = (UINT)fy, jx = ix + 1 < LOW ? ix + 1 : ix, jy = iy + 1 < LOW ? iy + 1 : iy;
+        if (ix >= LOW) ix = jx = LOW - 1;
+        if (iy >= LOW) iy = jy = LOW - 1;
+        fx -= (float)ix; fy -= (float)iy;
+        float base = (calm[iy][ix] * (1 - fx) + calm[iy][jx] * fx) * (1 - fy) + (calm[jy][ix] * (1 - fx) + calm[jy][jx] * fx) * fy;
+        float lift = light_pow(hi, 0.98f) * 1.08f, d = lift - base, lo = c[0] < c[1] ? c[0] : c[1];
+        if (c[2] < lo) lo = c[2];
+        lift = base + d * (0.55f + 0.45f * light_smoothstep(0.05f, 0.16f, rt_fabs(d)));
+        if (lift < 0.02f) lift = 0.02f;
+        if (lift > 0.92f) lift = 0.92f;
+        float steel = 0.05f + lift * 0.9f;
+        if (steel > 0.36f) steel = 0.36f;
+        float grey = 0.04f - 0.04f * light_smoothstep(0.15f, 0.55f, hi > 0 ? 1.0f - lo / hi : 0); /* bare steel where there is no colour */
+        /* Coarse grain, like asphalt or cast metal. Nothing finer: these pages have no
+         * mipmaps, and fine grit would crawl in the distance. */
+        int gx = (int)((x0 + x) * 4u / (k ? k : 1u)), gy = (int)((y0 + y) * 4u / (k ? k : 1u));
+        float g = 1.0f + (ship_smooth_noise(gx, gy, 7) - 0.5f) * 0.34f + (ship_smooth_noise(gx + 291, gy + 53, 19) - 0.5f) * 0.26f + (ship_smooth_noise(gx + 77, gy + 811, 61) - 0.5f) * 0.18f;
+        for (UINT q = 0; q < 3; ++q) {
+            float calm_hue = (hue[iy][ix][q] * (1 - fx) + hue[iy][jx][q] * fx) * (1 - fy) + (hue[jy][ix][q] * (1 - fx) + hue[jy][jx][q] * fx) * fy;
+            float a = hi > 0 ? lift * (c[q] / hi + (calm_hue - c[q] / hi) * 0.75f) : 0;
+            a += (steel * (q == 2 ? 1.06f : 1.0f) - a) * grey;
+            m[2 - q] = ship_encode(a * g);
+        }
+    }
+}
+static void track_metal_page(const char *filename, UINT page, BYTE *pixels, UINT width) {
+    UINT slot = track_page_slot(filename);
+    if (!slot || !pixels || width < 256 || width > 4096 || width % 256u) return;
+    if (!page) track_page_lifted = 0;
+    if (!scene_yaml_loaded || scene_profiles[slot].rt_track_metal <= 0 || scene_profiles[slot].rt_mode == SCENE_RT_OFF) return;
+    ship_tables();
+    UINT k = width / 256u;
+    for (UINT i = 0; i < hd_region_count; ++i) {
+        const HdRegion *r = hd_regions + i;
+        if (r->page != page || !startup_name(filename, r->native) || !track_region_road(r->png) || r->x + r->width > 256 || r->y + r->height > 256) continue;
+        track_metal_tile(pixels, width, r->x * k, r->y * k, r->width * k, r->height * k);
+        track_page_lifted = slot;
+    }
 }
 static DWORD ship_metal_handle(DWORD texture) { int s = ship_texture_slot(texture); return s < 0 ? 0 : ship_metal_pages[s].handle; }
 static BOOL ship_metal_ready(UINT slot) { return slot < SHIP_SLOTS && ship_metal_pages[slot].handle != 0; }
@@ -282,6 +402,7 @@ static void ship_page_loaded(UINT slot, const char *filename, UINT page, UINT pa
     if (slot >= SHIP_SLOTS) return;
     ship_page_small_state[slot] = 0;
     ui_hd_release(ship_metal_pages + slot);
+    ui_hd_release(ship_glass_pages + slot);
     ShipPageSource *s = ship_page_source + slot;
     UINT n = 0;
     while (filename[n] && n + 1 < sizeof(s->name)) { s->name[n] = filename[n]; ++n; }
@@ -292,10 +413,10 @@ static void ship_page_loaded(UINT slot, const char *filename, UINT page, UINT pa
 static void ship_page_fallback(UINT slot) {
     if (slot >= SHIP_SLOTS || ship_metal_pages[slot].handle) return;
     const ShipPageSource *s = ship_page_source + slot;
-    if (!s->known || !ship_paint_sheet(s->name, s->page)) return;
+    if (!s->known || (!ship_paint_sheet(s->name, s->page) && !ship_icon_sheet(s->name))) return;
     BYTE *page = hd_native_page(s->name, s->page, s->pages, 512);
     if (!page) return;
-    ship_metal_build(slot, s->page, page, 512);
+    ship_metal_build(slot, ship_icon_sheet(s->name) ? SHIP_NO_PAINT : s->page, page, 512);
     VirtualFree(page, 0, MEM_RELEASE);
 }
 
@@ -345,10 +466,54 @@ static void ship_sky_at(float x, float z, float *rgb) { /* level part of a direc
     UINT px = (UINT)(light_clamp(0.5f + 0.5f * x, 0, 0.999f) * 32.0f), pz = (UINT)(light_clamp(0.5f + 0.5f * z, 0, 0.999f) * 32.0f);
     for (UINT q = 0; q < 3; ++q) rgb[q] = ship_sky_small[pz * 32 + px][q];
 }
+/* The grit of plain coloured metal, for the menus' untextured icons: their colours
+ * come with their points. It tiles. */
+static float ship_tile_noise(int x, int y, int size) {
+    int n = 256 / size, cx = x / size, cy = y / size, ex = (cx + 1) % n, ey = (cy + 1) % n;
+    float fx = (float)(x - cx * size) / (float)size, fy = (float)(y - cy * size) / (float)size;
+    fx = fx * fx * (3.0f - 2.0f * fx); fy = fy * fy * (3.0f - 2.0f * fy);
+    float a = ship_noise(cx, cy), b = ship_noise(ex, cy), c = ship_noise(cx, ey), d = ship_noise(ex, ey);
+    return (a + (b - a) * fx) * (1.0f - fy) + (c + (d - c) * fx) * fy;
+}
+/* What an icon mirrors: a photographer's studio, by the direction half way between the
+ * mirrored one and the eye's. Soft light from above, a tall strip of lamps on either
+ * side, a little from below; straight ahead it is dark, so a face that turns catches
+ * one strip, then the other. */
+static float ship_bell(float x, float width) { x /= width; return 1.0f / (1.0f + x * x * (1.0f + 0.6f * x * x)); }
+static float ship_studio(float x, float y) {
+    float far_off = light_sqrt(x * x + y * y), rim = light_smoothstep(0.80f, 0.98f, far_off);
+    float above = ship_bell(y - 0.52f - 0.10f * x, 0.16f) * ship_bell(x, 0.75f);
+    float right = ship_bell(x - 0.36f + 0.16f * y, 0.075f) * ship_bell(y, 0.60f), left = ship_bell(x + 0.50f - 0.12f * y, 0.060f) * ship_bell(y, 0.50f);
+    float below = ship_bell(y + 0.72f, 0.14f) * ship_bell(x, 0.60f);
+    return light_clamp(0.03f + 0.80f * above + 0.85f * right + 0.50f * left + 0.22f * below + 0.25f * rim, 0, 1);
+}
+static void ship_icon_load(void) {
+    ship_icon_handle = ship_studio_handle = 0;
+    ui_hd_release(&ship_icon_page);
+    ui_hd_release(&ship_studio_page);
+    BYTE *grit = VirtualAlloc(0, 256 * 256 * 4, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!grit) return;
+    for (int y = 0; y < 256; ++y) for (int x = 0; x < 256; ++x) {
+        float g = 0.90f + (ship_noise(x, y) - 0.5f) * 0.07f + (ship_tile_noise(x, y, 4) - 0.5f) * 0.06f + (ship_tile_noise(x, y, 32) - 0.5f) * 0.08f;
+        BYTE *c = grit + (y * 256 + x) * 4;
+        c[0] = c[1] = c[2] = (BYTE)(light_clamp(g, 0, 1) * 255.0f + 0.5f);
+        c[3] = 255;
+    }
+    if (ship_upload(grit, 256, 4, &ship_icon_page)) ship_icon_handle = ship_icon_page.handle;
+    for (int y = 0; y < 256; ++y) for (int x = 0; x < 256; ++x) {
+        float v = ship_studio(((float)x + 0.5f) / 128.0f - 1.0f, 1.0f - ((float)y + 0.5f) / 128.0f);
+        BYTE *c = grit + (y * 256 + x) * 4;
+        c[2] = (BYTE)(v * 255.0f + 0.5f); c[1] = (BYTE)(v * 255.0f + 0.5f); c[0] = (BYTE)(light_clamp(v * 1.03f, 0, 1) * 255.0f + 0.5f);
+        c[3] = 255;
+    }
+    if (ship_upload(grit, 256, 4, &ship_studio_page)) ship_studio_handle = ship_studio_page.handle;
+    VirtualFree(grit, 0, MEM_RELEASE);
+}
 static void ship_sky_load(void) {
     void *device = *(void **)(game + 0xc8d10);
     if (!device || device == ship_sky_device) return;
     ship_sky_device = device;
+    ship_icon_load();
     ship_sky_handle = 0;
     ui_hd_release(&ship_sky_page);
     ship_tables();

@@ -197,6 +197,7 @@ typedef struct Piece {
     double x0, x1, y0, y1;
     bool textured;
     double u0, u1, v0, v1;
+    bool cut_left, cut_right; /* goes on there, round a curved board */
 } Piece;
 
 typedef struct Layout {
@@ -209,7 +210,7 @@ static void piece(Layout *l, double x0, double x1, double y0, double y1, bool te
     if (x1 - x0 < 1e-4 || y1 - y0 < 1e-4 || l->count == MAX_PIECES) {
         return;
     }
-    l->pieces[l->count++] = (Piece){x0, x1, y0, y1, textured, u0, u1, v0, v1};
+    l->pieces[l->count++] = (Piece){x0, x1, y0, y1, textured, u0, u1, v0, v1, false, false};
 }
 
 /* A copy of the picture's part over [x0, x1) of the board, cut to the board. */
@@ -370,6 +371,15 @@ static int texel(double t) {
     return v < 0 ? 0 : v > 255 ? 255 : v;
 }
 
+/* A board round part of a drum (a turning sign's side): its picture's columns
+ * of corners, from the picture's left, each a straight line down. */
+#define MAX_COLUMNS 12
+typedef struct Curve {
+    int count;
+    double x[MAX_COLUMNS]; /* along the curve, in board units */
+    Vec top[MAX_COLUMNS], bottom[MAX_COLUMNS];
+} Curve;
+
 typedef struct Board {
     const uint8_t *data;
     const Object *object;
@@ -382,10 +392,22 @@ typedef struct Board {
     bool reversed; /* the model's corners go round the other way */
     const int *prims; /* the board's faces (primitive numbers) */
     size_t count;
+    const Curve *curve; /* NULL: flat */
 } Board;
 
 /* The board's point (x, y) in board units, in the object's coordinates. */
 static Vec board_point(const Board *b, double x, double y) {
+    if (b->curve) {
+        const Curve *c = b->curve;
+        int i = 0;
+        while (i + 2 < c->count && x > c->x[i + 1]) {
+            i++;
+        }
+        double t = (x - c->x[i]) / (c->x[i + 1] - c->x[i]);
+        Vec top = add(c->top[i], scale(sub(c->top[i + 1], c->top[i]), t));
+        Vec bottom = add(c->bottom[i], scale(sub(c->bottom[i + 1], c->bottom[i]), t));
+        return add(top, scale(sub(bottom, top), y));
+    }
     return add(b->origin, add(scale(b->sx, x), scale(b->sy, y)));
 }
 
@@ -411,7 +433,9 @@ static bool board_coords(const Board *b, Vec p, double *x, double *y) {
  * any size), the texel is judged by all of that picture that covers it and
  * its neighbours: that is what the bar shows. */
 #define BAR_MATCH 30 /* the most the colour of a texel and its neighbours may differ, summed */
-static bool find_bar_texel(Board *b, const double *source, const uint8_t bar[3]) {
+#define BAR_NEAREST 64 /* ... where none is that near: a colour picked from another drawing of it */
+static bool find_bar_texel_within(Board *b, const double *source, const uint8_t bar[3], int match,
+                                  bool nearest) {
     b->bar_u = b->bar_v = -1;
     const WoImage *img = b->picture;
     if (!img) {
@@ -422,7 +446,7 @@ static bool find_bar_texel(Board *b, const double *source, const uint8_t bar[3])
     int y1 = (int)fmin((double)img->height - 2, ceil(fmax(source[1] + source[3] - 1, b->vmax)));
     /* Of the texels alike enough, the one farthest from the picture's edges:
      * near one, the filtering reads the art beside the picture too. */
-    int best = BAR_MATCH + 1, best_room = -1;
+    int best = match + 1, best_room = -1;
     for (int y = y0; y <= y1; y++) {
         for (int x = x0; x <= x1; x++) {
             int room = x - x0;
@@ -430,6 +454,7 @@ static bool find_bar_texel(Board *b, const double *source, const uint8_t bar[3])
             room = y - y0 < room ? y - y0 : room;
             room = y1 - y < room ? y1 - y : room;
             room = room > 8 ? 8 : room;
+            room = nearest && room > 1 ? 1 : room;
             int worst = 0;
             const WoImage *seen = b->shown ? b->shown : img;
             double sx = (double)seen->width / img->width, sy = (double)seen->height / img->height;
@@ -439,14 +464,14 @@ static bool find_bar_texel(Board *b, const double *source, const uint8_t bar[3])
             py1 = py1 >= (int)seen->height ? (int)seen->height - 1 : py1;
             /* (Stopping once it cannot be alike enough: a texel no better than
              * the best so far may still have more room.) */
-            for (int py = py0 < 0 ? 0 : py0; py <= py1 && worst <= BAR_MATCH; py++) {
+            for (int py = py0 < 0 ? 0 : py0; py <= py1 && worst <= match; py++) {
                 for (int qx = px0 < 0 ? 0 : px0; qx <= px1; qx++) {
                     const uint8_t *px = seen->pixels + ((size_t)py * seen->width + (size_t)qx) * 4;
                     int d = px[3] ? abs(px[2] - bar[0]) + abs(px[1] - bar[1]) + abs(px[0] - bar[2]) : 999;
                     worst = d > worst ? d : worst;
                 }
             }
-            if (worst <= BAR_MATCH && (room > best_room || (room == best_room && worst < best))) {
+            if (worst <= match && (room > best_room || (room == best_room && worst < best))) {
                 best = worst;
                 best_room = room;
                 b->bar_u = x;
@@ -456,6 +481,10 @@ static bool find_bar_texel(Board *b, const double *source, const uint8_t bar[3])
     }
     return b->bar_u >= 0;
 }
+static bool find_bar_texel(Board *b, const double *source, const uint8_t bar[3]) {
+    return find_bar_texel_within(b, source, bar, BAR_MATCH, false) ||
+           find_bar_texel_within(b, source, bar, BAR_NEAREST, true);
+}
 
 /* The colour the board had at its point (x, y) (board units), as the game
  * shades its faces: each triangle evenly between its corners (a quad's are
@@ -464,6 +493,9 @@ static bool find_bar_texel(Board *b, const double *source, const uint8_t bar[3])
  * the board's faces are not all shaded textured faces, or none is there. */
 static bool board_light(const Board *b, double x, double y, uint8_t out[4]) {
     static const int triangles[2][3] = {{0, 1, 2}, {1, 3, 2}};
+    if (b->curve) {
+        return false; /* its faces are lit alike: the model's colours do */
+    }
     for (size_t f = 0; f < b->count; f++) {
         const Primitive *p = &b->object->primitives[b->prims[f]];
         if (p->kind != KIND_SHADED_TEXTURED_QUAD && p->kind != KIND_SHADED_TEXTURED_TRI) {
@@ -547,13 +579,13 @@ static bool add_piece(const Board *b, const Piece *p, const uint8_t bar[3], Buil
         for (int c = 0; c < QUAD; c++) {
             put_be16(face + 4 + c * 2, index[c]);
             bool right = xs[c] == p->x1, bottom = ys[c] == p->y1;
-            int u0 = texel(p->u0), u1 = texel(p->u1) - 1, v0 = texel(p->v0), v1 = texel(p->v1) - 1;
+            int u0 = texel(p->u0), u1 = texel(p->u1) - !p->cut_right, v0 = texel(p->v0), v1 = texel(p->v1) - 1;
             /* Where the picture's edge meets a bar or another tile rather
              * than the board's edge, a texel in: the game's filtering reads
              * past the edge, into the art beside the picture on its page,
              * and draws a line of it there at a glancing angle. */
-            u0 += p->x0 > 1e-4 && u1 - u0 > 2;
-            u1 -= p->x1 < b->aspect - 1e-4 && u1 - u0 > 2;
+            u0 += !p->cut_left && p->x0 > 1e-4 && u1 - u0 > 2;
+            u1 -= !p->cut_right && p->x1 < b->aspect - 1e-4 && u1 - u0 > 2;
             v0 += p->y0 > 1e-4 && v1 - v0 > 2;
             v1 -= p->y1 < 1 - 1e-4 && v1 - v0 > 2;
             u1 = u1 < u0 ? u0 : u1;
@@ -575,8 +607,9 @@ static bool add_piece(const Board *b, const Piece *p, const uint8_t bar[3], Buil
         built->primitive_count++;
         return wo_buf_append(&built->primitives, face, size, error);
     }
-    /* A bar: a plain shaded quad in the bars colour, lit as the board is (a
-     * textured face's colour of 128 leaves the picture as it is). */
+    /* A bar: a plain shaded quad in the bars colour, lit as the board is (the PC
+     * game takes a textured face's colours as they are: 255 leaves the picture
+     * as it is). */
     uint8_t face[4 + 24];
     put_be16(face, KIND_SHADED_QUAD);
     face[2] = model[2];
@@ -588,7 +621,7 @@ static bool add_piece(const Board *b, const Piece *p, const uint8_t bar[3], Buil
                                    ? here
                                    : colours + (shaded && c < b->model->corners ? c * 4 : 0);
         for (int k = 0; k < 3; k++) {
-            unsigned value = (unsigned)bar[k] * light[k] / 128u;
+            unsigned value = (unsigned)bar[k] * light[k] / 255u;
             face[4 + 8 + c * 4 + k] = (uint8_t)(value > 255 ? 255 : value);
         }
         face[4 + 8 + c * 4 + 3] = light[3];
@@ -771,7 +804,7 @@ static bool lay_out_routine_board(uint8_t *copy, const Object *object, const WoJ
             for (int q = 0; q < QUAD; q++) {
                 put_be16(face + 4 + q * 2, index[q]);
                 for (int ch = 0; ch < 3; ch++) {
-                    unsigned value = (unsigned)bar[ch] * light[q * 4 + ch] / 128u;
+                    unsigned value = (unsigned)bar[ch] * light[q * 4 + ch] / 255u;
                     face[4 + 8 + q * 4 + ch] = (uint8_t)(value > 255 ? 255 : value);
                 }
                 face[4 + 8 + q * 4 + 3] = light[q * 4 + 3];
@@ -784,6 +817,137 @@ static bool lay_out_routine_board(uint8_t *copy, const Object *object, const WoJ
     }
     ++*changed;
     return true;
+}
+
+/* The authored picture placed exactly where a texture lies on its sheet. */
+static const char *shown_over(const WoJson *shown, const WoCmp *frames, unsigned number,
+                              const WoImage *picture) {
+    const WoJson *places = wo_json_get(shown, "places");
+    uint32_t x = 0, y = 0, per_word = 1;
+    if (!wo_json_length(places) ||
+        !wo_tim_origin(frames->data + frames->offsets[number], frames->sizes[number], &x, &y,
+                       &per_word, NULL) ||
+        x < 320) {
+        return NULL;
+    }
+    int64_t left = ((int64_t)x - 320) * per_word;
+    for (size_t i = 0; i < wo_json_length(places); i++) {
+        const WoJson *place = wo_json_at(places, i);
+        if (wo_json_int(place, "page", -1) == left / 256 && wo_json_int(place, "x", -1) == left % 256 &&
+            wo_json_int(place, "y", -1) == y && wo_json_int(place, "width", -1) == picture->width &&
+            wo_json_int(place, "height", -1) == picture->height) {
+            return wo_json_str(place, "path", NULL);
+        }
+    }
+    return NULL;
+}
+
+/* The columns of a curved board: the corners that share a place across the
+ * picture, its highest and lowest. False when that is not what they are. */
+static bool read_curve(const Board *b, Curve *c, double *aspect) {
+    int us[MAX_COLUMNS], lowest[MAX_COLUMNS], highest[MAX_COLUMNS];
+    memset(c, 0, sizeof(*c));
+    for (size_t f = 0; f < b->count; f++) {
+        const Primitive *p = &b->object->primitives[b->prims[f]];
+        const uint8_t *body = b->data + p->at + 4;
+        const uint8_t *uv = body + (size_t)p->corners * 2u + 6u;
+        for (int k = 0; k < p->corners; k++) {
+            int u = uv[k * 2], v = uv[k * 2 + 1], i = 0;
+            Vec at = vertex(b->data, b->object, be16(body + k * 2));
+            /* (A texel's slack: the game's own coordinates are not quite even.) */
+            while (i < c->count && abs(us[i] - u) > 2) {
+                i++;
+            }
+            if (i == c->count) {
+                if (c->count == MAX_COLUMNS) {
+                    return false;
+                }
+                c->count++;
+                us[i] = u;
+                lowest[i] = highest[i] = v;
+                c->top[i] = c->bottom[i] = at;
+            }
+            if (v < lowest[i]) {
+                lowest[i] = v;
+                c->top[i] = at;
+            }
+            if (v > highest[i]) {
+                highest[i] = v;
+                c->bottom[i] = at;
+            }
+        }
+    }
+    /* A column goes all the way down: corners partway round a panel's edge do not make one. */
+    double whole = 0;
+    for (int i = 0; i < c->count; i++) {
+        whole = fmax(whole, highest[i] - lowest[i]);
+    }
+    int kept = 0;
+    for (int i = 0; i < c->count; i++) {
+        if (highest[i] - lowest[i] > whole * 0.8) {
+            us[kept] = us[i];
+            c->top[kept] = c->top[i];
+            c->bottom[kept++] = c->bottom[i];
+        }
+    }
+    c->count = kept;
+    if (c->count < 2) {
+        return false;
+    }
+    for (int i = 1; i < c->count; i++) {
+        for (int k = i; k > 0 && us[k] < us[k - 1]; k--) {
+            int u = us[k]; us[k] = us[k - 1]; us[k - 1] = u;
+            Vec t = c->top[k]; c->top[k] = c->top[k - 1]; c->top[k - 1] = t;
+            t = c->bottom[k]; c->bottom[k] = c->bottom[k - 1]; c->bottom[k - 1] = t;
+        }
+    }
+    double height = 0, along = 0;
+    for (int i = 0; i < c->count; i++) {
+        height += length(sub(c->bottom[i], c->top[i])) / c->count;
+    }
+    if (height < 1) {
+        return false;
+    }
+    for (int i = 0; i < c->count; i++) {
+        along += i ? length(sub(c->top[i], c->top[i - 1])) / height : 0;
+        c->x[i] = along;
+        double own = length(sub(c->bottom[i], c->top[i]));
+        if (fabs(own - height) > 0.05 * height || (i && along - c->x[i - 1] < 1e-3)) {
+            return false;
+        }
+    }
+    *aspect = along;
+    return true;
+}
+
+/* The pieces cut where the board bends. */
+static void follow_curve(Layout *l, const Curve *c) {
+    Layout out;
+    memset(&out, 0, sizeof(out));
+    for (int i = 0; i < l->count; i++) {
+        Piece p = l->pieces[i];
+        double from = p.x0;
+        for (int k = 1; k < c->count; k++) {
+            bool last = k + 1 == c->count || c->x[k] > p.x1 - 1e-3;
+            if (c->x[k] < from + 1e-3 && !last) {
+                continue;
+            }
+            double to = last ? p.x1 : c->x[k];
+            int before = out.count;
+            double u0 = p.u0 + (p.u1 - p.u0) * (from - p.x0) / (p.x1 - p.x0);
+            double u1 = p.u0 + (p.u1 - p.u0) * (to - p.x0) / (p.x1 - p.x0);
+            piece(&out, from, to, p.y0, p.y1, p.textured, u0, u1, p.v0, p.v1);
+            if (out.count > before) {
+                out.pieces[before].cut_left = from > p.x0 + 1e-6;
+                out.pieces[before].cut_right = to < p.x1 - 1e-6;
+            }
+            from = to;
+            if (last) {
+                break;
+            }
+        }
+    }
+    *l = out;
 }
 
 /* Lay out one board of `object`: its faces are marked removed and the new
@@ -818,7 +982,7 @@ static bool lay_out_board(const uint8_t *data, Object *object, const WoJson *ent
         source[i] = number_at(source_json, (size_t)i);
     }
     Board b = {data, object, NULL, NULL, -1, -1, model, {0, 0, 0}, {0, 0, 0}, {0, 0, 0},
-               255, 0, 255, 0, 1, false, prims, count};
+               255, 0, 255, 0, 1, false, prims, count, NULL};
     if (!count || !model || source[2] <= 0 || source[3] <= 0) {
         return true;
     }
@@ -840,7 +1004,13 @@ static bool lay_out_board(const uint8_t *data, Object *object, const WoJson *ent
      * three-panel overhead boards), one face gives the picture's axes and all
      * faces' corners span the board's rectangle on that plane. */
     Mapping map;
-    bool fitted = fit_mapping(data, object, prims, count, &map);
+    Curve curve;
+    bool curved = wo_json_bool(entry, "curved", false);
+    if (curved && !read_curve(&b, &curve, &b.aspect)) {
+        return true;
+    }
+    b.curve = curved ? &curve : NULL;
+    bool fitted = !curved && fit_mapping(data, object, prims, count, &map);
     if (fitted) {
         double residual = 0;
         for (size_t f = 0; f < count; f++) {
@@ -856,7 +1026,9 @@ static bool lay_out_board(const uint8_t *data, Object *object, const WoJson *ent
         double span = fmax(length(map.eu) * (b.umax - b.umin), length(map.ev) * (b.vmax - b.vmin));
         fitted = residual <= 0.04 * span;
     }
-    if (fitted) {
+    if (curved) {
+        /* Its columns are its place. */
+    } else if (fitted) {
         b.aspect = length(map.eu) * (b.umax - b.umin) / (length(map.ev) * (b.vmax - b.vmin));
         b.origin = add(map.origin, add(scale(map.eu, b.umin), scale(map.ev, b.vmin)));
         b.sx = scale(map.eu, (b.umax - b.umin) / b.aspect);
@@ -892,7 +1064,7 @@ static bool lay_out_board(const uint8_t *data, Object *object, const WoJson *ent
             }
         }
         double width = smax - smin, height = tmax - tmin;
-        if (width <= 1e-4 || height <= 1e-4 || plane_err > 0.04 * height) {
+        if (width <= 1e-4 || height <= 1e-4 || plane_err > 0.10 * height) { /* (a banner may bulge a little) */
             return true;
         }
         b.aspect = width / height;
@@ -910,6 +1082,9 @@ static bool lay_out_board(const uint8_t *data, Object *object, const WoJson *ent
     lay_out(&layout, wo_json_str(entry, "mode", "fit"), b.aspect, source,
             (double)wo_json_int(entry, "stretch", 100) / 100,
             (double)wo_json_int(entry, "scale", 100) / 100, (int)wo_json_int(entry, "tiles", 0));
+    if (curved) {
+        follow_curve(&layout, &curve);
+    }
     uint8_t bar[3];
     bool coloured = parse_colour(wo_json_str(entry, "bars", NULL), bar);
     WoImage picture = {0}, shown_picture = {0};
@@ -921,6 +1096,7 @@ static bool lay_out_board(const uint8_t *data, Object *object, const WoJson *ent
         char key[16];
         snprintf(key, sizeof(key), "%u", number);
         const char *path = wo_json_as_str(wo_json_get(shown, key), NULL);
+        path = path ? path : shown_over(shown, frames, number, &picture);
         if (path && wo_png_read(path, WO_PIXELS_BGRA, &shown_picture, NULL)) {
             b.shown = &shown_picture;
         }
