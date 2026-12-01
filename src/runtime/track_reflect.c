@@ -571,6 +571,10 @@ static WORD rail_light_at(RtVec3 at, RtVec3 n) { /* 1 + its number, or 0 */
     return rail_place[slot].light;
 }
 /* What they are on it, as shown: a wide glint that goes by as the eye does. */
+#ifndef RAIL_ROUGH
+#define RAIL_ROUGH 0.17f
+#define RAIL_BRIGHT 0.52f
+#endif
 static void rail_glint(UINT number, RtVec3 n, RtVec3 look, float fade, float *out) {
     out[0] = out[1] = out[2] = 0;
     if (!number || !rail_light || number > rail_lights) return;
@@ -581,8 +585,8 @@ static void rail_glint(UINT number, RtVec3 n, RtVec3 look, float fade, float *ou
         float nl = rv3_dot(n, l->dir[k]);
         if (nl <= 0) continue;
         RtVec3 h = track_unit(rv3_sub(l->dir[k], look));
-        float nh = rv3_dot(n, h), d = nh > 0 ? nh * nh * (0.0576f - 1.0f) + 1.0f : 1.0f; /* GGX, 0.24 */
-        float s = 0.0576f / (d * d) * 0.26f * light_sqrt(nl) * fade;
+        float nh = rv3_dot(n, h), d = nh > 0 ? nh * nh * (RAIL_ROUGH - 1.0f) + 1.0f : 1.0f; /* GGX: rough metal, as the hulls */
+        float s = RAIL_ROUGH / (d * d) * RAIL_BRIGHT * light_sqrt(nl) * fade;
         for (UINT q = 0; q < 3; ++q) sum[q] += l->rgb[k][q] * s;
     }
     rgb_store(out, ship_shown_rgb(rgb_clamp(rgb_load(sum))));
@@ -731,11 +735,17 @@ static void ref_collect_own(void) {
         UINT slot = SHIP_SLOTS;
         ref_tile[f].slot = lb_valid && lb_tile(rt_ctx.faces + f * 20, &slot, ref_tile[f].uv) ? (BYTE)slot : 255;
         /* A rail is what is listed as one: the metal beside the road. A curb is not. */
-        ref_face[f].rail = FALSE;
+        ref_face[f].rail = FALSE; ref_face[f].light = 0;
         if (ref_tile[f].slot < SHIP_SLOTS && !((rt_ctx.faces + f * 20)[15] & 1) && ship_page_source[slot].known) {
             float u = 0, v = 0;
             for (UINT k = 0; k < 4; ++k) { u += 0.25f * ref_tile[f].uv[k][0]; v += 0.25f * ref_tile[f].uv[k][1]; }
             ref_face[f].rail = mat_at(track_page_slot(ship_page_source[slot].name), ship_page_source[slot].page, u, v) == MAT_RAIL;
+            if (ref_face[f].rail) { /* the lamps it sees */
+                const BYTE *t = rt_ctx.faces + f * 20;
+                RtVec3 mid = rv3(0, 0, 0);
+                for (UINT k = 0; k < 4; ++k) mid = rv3_add(mid, rv3_mul(rt_tr_verts[((const WORD *)t)[k]], 0.25f));
+                ref_face[f].light = rail_light_at(mid, track_face_normal(t));
+            }
         }
     }
 }
@@ -778,7 +788,7 @@ static void ref_bake(const SceneTrackProfile *p) {
         for (UINT i = 0; i < 2048; ++i) ref_encoded[i] = (BYTE)(light_pow((float)i / 2047.0f, 2.0f / 2.2f) * REF_HEADROOM * 255.0f + 0.5f);
         ref_exposure = p->rt_track_expose;
         ref_dry = light_clamp(1.0f - 2.0f * ref_wetness(p->rt_track_wet), 0, 1) * light_clamp((p->rt_track_dry - 0.6f) * 2.5f, 0, 1);
-        ref_black = 0.014f + (0.10f - 0.04f * ref_dry) * (1.0f - ref_wetness(p->rt_track_wet));
+        ref_black = 0.014f + (0.10f - 0.075f * ref_dry) * (1.0f - ref_wetness(p->rt_track_wet));
         ref_collect_own();
         ref_radial = 0.02f + 0.20f * p->rt_track_rough; ref_round = 0.004f + 0.016f * p->rt_track_rough + 0.028f * ref_dry; /* (dry, it is wider as well) */
         work_run(ref_sky_row, 0, REF_SKY_TALL, 1);
@@ -868,6 +878,10 @@ static void ref_rail(RefPoint *o, RtVec3 at, RtVec3 n, const RefFace *f) {
     ref_rough_uv((UINT)(f->second ? f->b : f->a), at, rv3_add(look, rv3_mul(n, 2.0f * facing)), o->u, o->v);
     o->c[0] = ref_rail_share(1.0f - facing, d2 * near_by);
     o->dull = 1.0f;
+    rail_glint(f->light, n, look, ref_profile->rt_track_rails * track_metal_share * (1.0f - light_smoothstep(REF_RAIL_FROM, REF_RAIL_FAR, d2 * near_by)), o->glint);
+    /* It is laid on the rail's own paint, which has its colour already: of the lamp's, some. */
+    float white = (o->glint[0] + o->glint[1] + o->glint[2]) * (1.0f / 3.0f);
+    for (UINT q = 0; q < 3; ++q) o->glint[q] = 0.90f * (white + (o->glint[q] - white) * 0.40f);
 }
 /* One point's share in its face's layers. `w`: how far it is the second picture's; `rain`:
  * how far out in the weather; both: does its face show both pictures? */
@@ -881,7 +895,8 @@ static float ref_textured(float dry) { return dry > 0.42f ? (dry - 0.42f) * (1.0
 /* Looked at along, what a dry road is made of and how dark it is painted matters less and
  * less: asphalt seen from low down throws a lamp back as a pale, soft streak, and from above
  * next to nothing. So it is on a track that is dry (rt_track_dry 1; below 0.6 none of it). */
-#define DRY_OPEN 0.92f  /* of what its material keeps back */
+#define DRY_OPEN 0.60f  /* of what its material keeps back: the rest is seen as its grain, */
+#define DRY_MADE_UP 0.42f /* and made up for, so it is as bright as a whole */
 #define DRY_CLEAR 0.75f /* and of what the clouds do */
 static float ref_open(float facing, float up, float own) { return ref_dry <= 0 ? 0 : ref_dry * light_smoothstep(0.50f, 0.92f, 1.0f - facing) * light_smoothstep(0.45f, 0.85f, up) * ref_textured(own); } /* (the road; not its walls, nor what is over it) */
 /* The share of light that is thrown back, by how much along it is looked at: next to nothing
@@ -891,7 +906,7 @@ static float ref_share(float graze, float track_wet, float wet, float dry) {
     float g2 = graze * graze, g5 = g2 * g2 * graze, rains = light_smoothstep(0.40f, 1.0f, track_wet);
     float damp = 0.016f + 0.38f * g5, stands = light_clamp(0.030f + 1.10f * g5, 0, 0.72f), water = damp + (stands - damp) * rains;
     float own = dry * (0.035f + 0.22f * g5);
-    own += (dry * (0.010f + 0.24f * g2 * g2) - own) * ref_dry;
+    own += (dry * (0.020f + 0.46f * g2 * graze) - own) * ref_dry;
     return own + (water - own) * wet;
 }
 /* As it multiplies a picture that holds REF_RANGE and is shown as the screen is. */
@@ -921,7 +936,7 @@ static void ref_point(RefPoint *o, RtVec3 at, RtVec3 n, const RefFace *f, float 
     RtVec3 r = rv3_add(look, rv3_mul(n, 2.0f * facing));
     float k = ref_share(1.0f - facing, p->rt_track_wet, wet, p->rt_track_dry);
     float fine = 1.0f - light_smoothstep(ref_fine_from, ref_fine_from + REF_FINE, dist), own = 1.0f - REF_DRY_SHARE * wet, open = ref_open(facing, n.y, own), dull = own * (1.0f - DRY_OPEN * open), shown = dull * ref_textured(own) * fine, clouds = 1.0f - DRY_CLEAR * open;
-    k = ref_mirrored(k) * (1.0f - (1.0f - fine) * clouds * cloud_keeps) * (1.0f - (dull - shown) * (1.0f - f->gloss)) * track_metal_share * (255.0f / REF_HEADROOM);
+    k = ref_mirrored(k) * (1.0f - (1.0f - fine) * clouds * cloud_keeps) * (1.0f - (dull - shown) * (1.0f - f->gloss)) * (1.0f + DRY_MADE_UP * open) * track_metal_share * (255.0f / REF_HEADROOM);
     float second = f->second ? 1.0f - w : w;
     second *= 1.0f - light_smoothstep(REF_ONE_NEAR, REF_ONE_FAR, dist);
     for (UINT i = 0; i < 2; ++i) {

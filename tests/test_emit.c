@@ -42,7 +42,7 @@ static void test_layers(void) {
     vertex_kinds_begin((const BYTE *)v,30);
     for(UINT i=0;i<10;++i){WORD one[4]={(WORD)(i*3),(WORD)(i*3+1),(WORD)(i*3+2),0};if(effect_triangle_kind((const BYTE *)one,(const BYTE *)v,30,FALSE)!=as[i])ExitProcess(707);}
     const BYTE *g=group_layers((const BYTE *)t,18,(const BYTE *)v,30);
-    static const WORD wanted[18]={4,13, 1,10, 2,11, 3,12, 5,14, 6,15, 7,16, 8,17, 9,18}; /* plain, mirrored, cloud, road, light, wet, dents, bumps, sheen; the first section's first */
+    static const WORD wanted[18]={4,13, 1,10, 2,11, 3,12, 5,14, 6,15, 9,18, 7,16, 8,17}; /* plain, mirrored, cloud, road, light, wet, sheen, dents, bumps; the first section's first */
     if(!g)ExitProcess(708);
     for(UINT i=0;i<18;++i)if(((const WORD *)(g+i*8))[3]!=wanted[i])ExitProcess(709);
     if(group_layers(g,18,(const BYTE *)v,30) || group_layers((const BYTE *)t,1,(const BYTE *)v,30))ExitProcess(710); /* so already */

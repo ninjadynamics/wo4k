@@ -29,14 +29,12 @@ static DWORD ui_hd_original_key=TRUE,ui_hd_original_test,ui_hd_original_ref,ui_h
 static BOOL ui_hd_extra_states;
 static const GUID ui_hd_texture_iid={0x2cdcd9e0,0x25a0,0x11cf,{0xa3,0x1a,0x00,0xaa,0x00,0xb9,0x33,0x56}};
 static const GUID ui_hd_device2_iid={0x93281501,0x8cf8,0x11d0,{0x89,0xab,0x00,0xa0,0xc9,0x05,0x41,0x29}};
-static BYTE ui_hd_instructions[1024*1024];
-static BYTE ui_hd_deferred[1024*1024];
 typedef struct UiHdDeferred {DWORD handle;UINT states[UI_HD_STATE_COUNT],count;} UiHdDeferred;
 static int ui_hd_last_slot;
 static int ui_hd_slot(DWORD handle) {
     if(!handle)return -1;
-    if(ui_hd_last_slot>=0 && ui_hd_last_slot<UI_HD_PAGE_COUNT && ui_hd_pages[ui_hd_last_slot].handle==handle)
-        return ui_hd_last_slot;
+    int last=*(volatile int *)&ui_hd_last_slot; /* (others may be asking) */
+    if(last>=0 && last<UI_HD_PAGE_COUNT && ui_hd_pages[last].handle==handle)return last;
     for(UINT i=0;i<UI_HD_PAGE_COUNT;++i)if(ui_hd_pages[i].handle==handle){ui_hd_last_slot=(int)i;return (int)i;}
     return -1;
 }
@@ -353,7 +351,8 @@ static BOOL ui_hd_panel(const BYTE *triangle,const TLVertex *vertices,UINT count
 }
 static BOOL ui_hd_defer(DWORD handle,const UINT *states,const BYTE *triangles,UINT count,
                         const TLVertex *vertices,UINT vertex_count,BOOL omit_panels,UINT *length) {
-    if(sizeof(UiHdDeferred)>sizeof(ui_hd_deferred)-*length)return FALSE;
+    UINT room=scratch_hd_room();
+    if(sizeof(UiHdDeferred)>room-*length)return FALSE;
     UiHdDeferred *record=(UiHdDeferred *)(ui_hd_deferred+*length);
     record->handle=handle;record->count=0;
     for(UINT i=0;i<UI_HD_STATE_COUNT;++i)record->states[i]=states[i];
@@ -361,7 +360,7 @@ static BOOL ui_hd_defer(DWORD handle,const UINT *states,const BYTE *triangles,UI
     for(UINT i=0;i<count;++i) {
         const BYTE *triangle=triangles+i*8;float z;
         if(omit_panels && ui_hd_panel(triangle,vertices,vertex_count,&z))continue;
-        if(bytes+8>sizeof(ui_hd_deferred)-*length)return FALSE;
+        if(bytes+8>room-*length)return FALSE;
         copy((BYTE *)record+bytes,triangle,8);bytes+=8;++record->count;
     }
     if(record->count)*length+=bytes;
@@ -451,7 +450,6 @@ static __attribute__((noinline)) UINT ui_hd_rewrite(const BYTE *input,UINT lengt
                 if(dyn_sat && !blended && count<=8192) {
                     /* Group opaque world triangles into at most 3 contiguous tier batches
                      * (mid / shade / sun) so texture binds drop from hundreds to <=2 per bucket. */
-                    static BYTE ui_hd_tri_tiers[8192];
                     UINT tc[3]={0,0,0};
                     const BYTE *src_tris=input+offset+4;
                     for(UINT j=0;j<count;++j) {
@@ -570,8 +568,6 @@ static __attribute__((noinline)) UINT ui_hd_rewrite(const BYTE *input,UINT lengt
     if(!ui_hd_flush(out,&written,capacity,effective,original,handle,deferred))return 0;
     return touched?written:0;
 }
-static BYTE ui_hd_source[1024*1024];
-static WORD ui_hd_vertex_map[65536];
 /* Clone only translucent UI vertices, preserving SD/shared vertices and fades. */
 static BOOL ui_hd_prepare(BYTE *instructions,UINT length,TLVertex *vertices,UINT *count,UINT capacity) {
     if(*count>65535 || *count>capacity)return FALSE;
@@ -603,22 +599,25 @@ static BOOL ui_hd_prepare(BYTE *instructions,UINT length,TLVertex *vertices,UINT
     }
     *count=used;return TRUE;
 }
-static void ui_hd_finish_buffer(BYTE *buffer) {
+static void ui_hd_finish_filled(Finishing *f) {
     BOOL any=FALSE;for(UINT i=0;i<UI_HD_PAGE_COUNT;++i)if(ui_hd_pages[i].handle){any=TRUE;break;}if(!any)return;
-    BYTE *start=*(BYTE **)(game+0x53f1a0),*end=*(BYTE **)(game+0x631d54);
-    UINT size=*(UINT *)(game+0xc8610);
+    BYTE *buffer=f->buffer,*start=f->start,*end=f->end;
+    UINT size=f->size;
     if(!buffer || !start || end<start || start<buffer || end>=buffer+size)return;
-    UINT capacity=(UINT)(buffer+size-start);if(capacity>sizeof(ui_hd_instructions))capacity=sizeof(ui_hd_instructions);
-    UINT count=*(UINT *)(game+0x631d50),length=(UINT)(end-start),vertex_capacity=(UINT)(start-buffer)/sizeof(TLVertex);
-    if(count>vertex_capacity || length>sizeof(ui_hd_source))return;
+    UINT capacity=(UINT)(buffer+size-start),room=scratch_hd_room();if(capacity>room)capacity=room;
+    UINT count=f->count,length=(UINT)(end-start),vertex_capacity=(UINT)(start-buffer)/sizeof(TLVertex);
+    if(count>vertex_capacity || length>room)return;
     copy(ui_hd_source,start,length);
     if(!ui_hd_prepare(ui_hd_source,length,(TLVertex *)buffer,&count,vertex_capacity)){wo_render_event("ui_hd_vertex_capacity",vertex_capacity);return;}
     UINT n=capacity>4?ui_hd_rewrite(ui_hd_source,length,ui_hd_instructions,capacity-4,(const TLVertex *)buffer,count):0;
-    if(n){copy(start,ui_hd_instructions,n);*(BYTE **)(game+0x631d54)=start+n;*(UINT *)(game+0x631d50)=count;}
+    if(n){copy(start,ui_hd_instructions,n);f->end=start+n;f->count=count;}
     if(buffer!=vertex_kind_of)for(UINT i=0;i<count;++i)if(((TLVertex *)buffer)[i].specular==UI_HD_LOGO_TAG)((TLVertex *)buffer)[i].specular=0; /* (never in the world's) */
 }
-static void ui_hd_finish(void){ui_hd_finish_buffer(*(BYTE **)(game+0x7c9690));}
-static void hd_world_finish(void){ui_hd_finish_buffer(*(BYTE **)(game+0x53f190));}
+static void ui_hd_finish(void) {
+    Finishing f={*(BYTE **)(game+0x7c9690),*(BYTE **)(game+0x53f1a0),*(BYTE **)(game+0x631d54),*(UINT *)(game+0xc8610),*(UINT *)(game+0x631d50)};
+    ui_hd_finish_filled(&f);
+    *(BYTE **)(game+0x631d54)=f.end;*(UINT *)(game+0x631d50)=f.count;
+}
 /* The loader always runs: the debanded pictures are not a setting. Install
  * HD artwork (WO2097_HD_ART) and Upscale textures (WO2097_UPSCALED) each
  * switch their own folder, on unless set to 0. */

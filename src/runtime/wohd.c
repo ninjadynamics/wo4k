@@ -63,6 +63,42 @@ static UINT appenddecimal(char *line,UINT n,DWORD value) {
     while(i) line[n++]=digits[--i];
     return n;
 }
+/* Lines are put together in memory and written by a thread of their own: each written by the
+ * one it comes from took up to a tenth of a millisecond of a frame. What has not been written
+ * is at a crash and at the end. */
+#define LOG_ROOM 32768u
+static char log_page[2][LOG_ROOM];
+static UINT log_used,log_at;
+static volatile LONG log_held,log_writing;
+static HANDLE log_wake;
+static BOOL log_take(volatile LONG *lock,BOOL must) { /* bounded: whoever has it may be gone */
+    for(UINT i=0;InterlockedExchange(lock,1);++i) {
+        if(!must && i>64)return FALSE;
+        if(must && i>2000)return TRUE;
+        Sleep(0);
+    }
+    return TRUE;
+}
+static void log_drain(BOOL must) {
+    DWORD written;
+    if(logfile==INVALID_HANDLE_VALUE || !log_take(&log_writing,must))return;
+    log_take(&log_held,TRUE);
+    UINT at=log_at,n=log_used;
+    log_at^=1;log_used=0;
+    InterlockedExchange(&log_held,0);
+    if(n)WriteFile(logfile,log_page[at],n,&written,0);
+    InterlockedExchange(&log_writing,0);
+}
+static DWORD WINAPI log_thread(void *unused) {
+    DWORD_PTR own=0,all=0;
+    (void)unused;
+    for(;;) {
+        if(GetProcessAffinityMask(GetCurrentProcess(),&own,&all) && own)SetThreadAffinityMask(GetCurrentThread(),own);
+        if(WaitForSingleObject(log_wake,INFINITE)!=WAIT_OBJECT_0)return 0;
+        Sleep(2); /* those of the same frame */
+        log_drain(TRUE);
+    }
+}
 static void logevent(const char *name,DWORD value) {
     char line[128]; DWORD n=0,written;
     while(*name && n<90) line[n++]=*name++;
@@ -71,7 +107,20 @@ static void logevent(const char *name,DWORD value) {
     line[n++]=' ';line[n++]='t';line[n++]='=';
     n=appenddecimal(line,n,logclock_ms());
     line[n++]='\r'; line[n++]='\n';
-    if(logfile!=INVALID_HANDLE_VALUE) WriteFile(logfile,line,n,&written,0);
+    if(logfile==INVALID_HANDLE_VALUE)return;
+    BOOL first=FALSE;
+    if(log_wake && log_take(&log_held,FALSE)) {
+        BOOL fits=log_used+n<=LOG_ROOM;
+        if(fits) {
+            first=!log_used;
+            for(UINT i=0;i<n;++i)log_page[log_at][log_used++]=line[i];
+        }
+        InterlockedExchange(&log_held,0);
+        if(fits){if(first)SetEvent(log_wake);return;}
+        log_drain(TRUE);
+    }
+    if(log_wake)log_drain(TRUE); /* in their order */
+    WriteFile(logfile,line,n,&written,0);
 }
 void wo_render_event(const char *name,DWORD value) {logevent(name,value);}
 #include "crash_diagnostics.c"
@@ -264,12 +313,15 @@ BOOL WINAPI DllMain(HINSTANCE instance,DWORD reason,LPVOID reserved) {
                 WriteFile(logfile,version,sizeof(version)-1,&written,0);
             }
             copyw(path+n,L"..\\logs\\game-crash.log");wo_crash_install(path);
+            log_wake=CreateEventW(0,FALSE,FALSE,0);
+            if(log_wake){HANDLE t=CreateThread(0,65536,log_thread,0,0,0);if(t)CloseHandle(t);else{CloseHandle(log_wake);log_wake=0;}}
             logevent("runtime_attached",1);
             logevent("clock_origin_utc_ms_of_day",log_clock_origin);
             prepare_game_folder();
         }
     } else if(reason==DLL_PROCESS_DETACH) {
         wo_crash_uninstall();
+        log_drain(TRUE);
         if(logfile!=INVALID_HANDLE_VALUE)CloseHandle(logfile);
     }
     return TRUE;

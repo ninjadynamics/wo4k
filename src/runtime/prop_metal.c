@@ -42,9 +42,9 @@ static BOOL prop_takes(const RtScnObjRef *ref, UINT slot, UINT sets, const LitVe
     }
     if (ship_page_holes(slot, lo[0], lo[1], hi[0], hi[1])) return FALSE;
     if (!ref) return TRUE;
-    if (rt_scn_emissive[ref->orig_offset + v[0]] && rt_scn_emissive[ref->orig_offset + v[1]] && rt_scn_emissive[ref->orig_offset + v[2]] && !ref->prop) return FALSE;
+    if (rt_scn_emissive[ref->orig_offset + v[0]] && rt_scn_emissive[ref->orig_offset + v[1]] && rt_scn_emissive[ref->orig_offset + v[2]] && !ref->prop && !ref->is_sign) return FALSE; /* (a sign is all its own light: what of it is metal is not) */
     UINT what = ship_page_source[slot].known ? mat_at(track_page_slot(ship_page_source[slot].name), ship_page_source[slot].page, u, w) : 0;
-    return what >= 1 && what <= 4;
+    return (what >= 1 && what <= 4) || what == MAT_RAIL; /* (pictures of rails are on cameras and the airship too) */
 }
 static BOOL prop_named(const char *name) {
     return rt_ci_has(name, "camera") || rt_ci_has(name, "zeppelin") || rt_ci_has(name, "train") || rt_ci_has(name, "agunit");
@@ -109,7 +109,8 @@ static int prop_metal_draw(int before, const BYTE *object, const RtScnObjRef *re
     }
     s.metal = p->rt_ship_metal;
     s.shine = p->rt_ship_shine;
-    s.relief = 0;
+    float near_by = d - (size < 1500.0f ? size : 1500.0f); /* (a train is long) */
+    s.relief = p->rt_ship_relief * (1.0f - light_smoothstep(2200.0f, 4200.0f, near_by));
     s.exhaust = 0;
     s.sun_dir = rt_ctx.sun_dir;
     s.sun_weight = night ? 0 : (p->rt_mode == SCENE_RT_DAY_PRESERVE ? 0.25f : 0.45f);
@@ -119,7 +120,7 @@ static int prop_metal_draw(int before, const BYTE *object, const RtScnObjRef *re
     copy(hull, entry, 96);
     *(UINT *)(hull + 0x40) = 0;
     *(int *)(game + 0x53f19c) = at + 1;
-    if (!ship_metal_submit(at, m, &s, d < 2400.0f)) { *(int *)(game + 0x53f19c) = at; return 0; }
+    if (!ship_metal_submit(at, m, &s, near_by < 2400.0f)) { *(int *)(game + 0x53f19c) = at; return 0; }
     static ShadowList none[32];
     *(const ShadowList **)(entry + 0x50) = m->rest ? m->rest_lists : none;
     ++prop_drawn;

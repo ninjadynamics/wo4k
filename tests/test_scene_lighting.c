@@ -55,7 +55,7 @@ static __attribute__((noinline)) void test_scene_lighting(BYTE *image,const WCHA
     const UINT wanted[]={5,10,5,0,105,110,105,100};
     for(UINT i=0;i<8;++i){
         observed_native_key=0;*(SHORT *)(image+0x66496a)=keys[i];
-        ((RefreshVoidFn)(image+0x283f0))();
+        ((RefreshVoidFn)(image+0x283f0))();setting_wait();
         const WCHAR *pref=i<4?L"ShadowLiftPercent":L"HighlightsPercent";
         UINT value=i<4?scene_shadow_lift:scene_highlights;
         if(value!=wanted[i] || *(SHORT *)(image+0x66496a)!=-1 || observed_native_key ||
@@ -125,6 +125,7 @@ static __attribute__((noinline)) void test_scene_lighting(BYTE *image,const WCHA
     if(!scene_light_classify(point,sizeof(point),4) || scene_light_usage[0] || scene_light_usage[1]!=2 || scene_light_usage[2]!=2 || scene_light_usage[3])ExitProcess(144);
     BYTE line[8]={2,4,1,0,0,0,3,0};
     if(!scene_light_classify(line,sizeof(line),4) || scene_light_usage[0]!=2 || scene_light_usage[3]!=2)ExitProcess(145);
+    setting_wait(); /* the keys' last */
     WritePrivateProfileStringW(L"Render",L"ShadowLiftPercent",L"999",settings);
     WritePrivateProfileStringW(L"Render",L"HighlightsPercent",L"999",settings);initialize_scene_lighting(settings);
     if(scene_shadow_lift || scene_highlights!=100)ExitProcess(138);
@@ -635,7 +636,7 @@ static __attribute__((noinline)) void test_scene_lighting(BYTE *image,const WCHA
                 if(metal_out[at]==8)for(UINT i=0;i<c;++i){DWORD s=*(DWORD *)(metal_out+at+4+i*8),val=*(DWORD *)(metal_out+at+8+i*8);if(s==1)tex=val;else if(s<48)st[s]=val;}
                 if(metal_out[at]==3){
                     ++seen;
-                    if(tex!=want || st[27]!=(k?1u:0u) || st[18]!=6 || st[29])ExitProcess(234);
+                    if(tex!=want || st[27]!=(k?1u:0u) || st[18]!=6 || st[29]!=(k==1?1u:0u))ExitProcess(234); /* its highlights' own colour is added */
                     if(k==0 && (st[19]!=2 || st[20]!=2 || st[14]!=1))ExitProcess(235);
                     if(k==1 && (st[19]!=2 || st[20]!=2))ExitProcess(236);
                     if(k==2 && (st[19]!=9 || st[20]!=2))ExitProcess(237);
@@ -1068,7 +1069,7 @@ static __attribute__((noinline)) void test_scene_lighting(BYTE *image,const WCHA
         scene_level_load_frame();
         *(BYTE ***)(image+0x6650fc)=bad_list;
         if(scene_light_racing() || rt_baked_valid || rt_scn_obj_count)ExitProcess(222);
-        scene_light_prepare_frame();scene_lighting_finish();
+        scene_light_prepare_frame();scene_lighting_wanted();
         *(LitVertex **)(ship_entries+0x48)=ship_v;*(int *)(image+0x53f19c)=1;rt_light_ship_entry(ship_obj,0);
         if(rt_baked_valid || *(LitVertex **)(ship_entries+0x48)!=ship_v)ExitProcess(223);
         *(BYTE ***)(image+0x6650fc)=saved_list;

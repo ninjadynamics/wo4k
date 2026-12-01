@@ -10,6 +10,7 @@
 #define TRAIL_KEEP 60.0f     /* between two remembered places */
 #define TRAIL_WAVE 560.0f    /* between two pulses */
 #define TRAIL_RATE 3.1f      /* pulses a second */
+#define TRAIL_SEEN 1.20f     /* how bright */
 typedef struct TrailPoint { RtVec3 at; float level; } TrailPoint; /* world, Y-down */
 typedef struct ShipTrail { TrailPoint point[TRAIL_POINTS]; UINT head, count; DWORD serial; } ShipTrail;
 static BOOL ship_trail_on = TRUE; /* F5: off, the classic trail (race_ui_patch.c) */
@@ -124,7 +125,7 @@ static void ship_trail_draw(int ship) {
         float seen = light_smoothstep(0.020f, 0.085f, cam[r].z), bright = burnt[r] * k * (0.25f + 0.75f * k) * ship_trail_pulse(s) * seen * 0.95f;
         for (UINT c = 0; c < TRAIL_COLUMNS; ++c) {
             LitVertex *q = v + r * TRAIL_COLUMNS + c;
-            float x = bright * soft[c], rgb[3] = {0.015f * x + 0.50f * x * x * x * x, 0.12f * x + 0.50f * x * x * x, 1.25f * x};
+            float x = bright * soft[c], rgb[3] = {TRAIL_SEEN * (0.015f * x + 0.50f * x * x * x * x), TRAIL_SEEN * (0.12f * x + 0.50f * x * x * x), TRAIL_SEEN * 1.25f * x};
             rt_zero(q, sizeof(*q));
             q->x = cam[r].x + side.x * width * across[c];
             q->y = cam[r].y + side.y * width * across[c];

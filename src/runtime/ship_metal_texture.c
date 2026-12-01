@@ -243,7 +243,8 @@ static void ship_metal_row(UINT row, void *arg) {
 }
 /* --- Relief --- how high a hull is at each texel of its paint. Nobody made a map of that;
  * the paint says it: thin dark lines are the joints between panels, thin light ones stand
- * up. Between them it is smooth: broad shapes are paint, and lie flat. */
+ * up. Between them it is flat but for a fine grit, as blasted metal has, which is seen where
+ * light glances off it, and nowhere else. */
 #define RELIEF_SIZE 512u
 #define RELIEF_THIN 3  /* texels each way: what is wider is no line */
 typedef struct ShipRelief { const BYTE *pixels; UINT width, page; float *in, *out; int sign, along; BYTE *done; const float *tall, *deep; } ShipRelief;
@@ -282,6 +283,12 @@ static void relief_spread(const float *in, float *out, float *by, int sign) {
     r.in = by; r.out = out; r.along = 0;
     work_run(relief_spread_row, &r, RELIEF_SIZE, 16);
 }
+#ifndef RELIEF_GRIT
+#define RELIEF_GRIT 0.16f
+#endif
+static float relief_grit(int x, int y) { /* a texel or two: anything broader reads as hide */
+    return RELIEF_GRIT * (0.60f * (ship_noise(x + 907, y + 211) - 0.5f) + 0.40f * (ship_smooth_noise(x + 19, y + 601, 2) - 0.5f));
+}
 static float relief_height(const float *tone, const float *tall, const float *deep, int x, int y) {
     UINT at = (UINT)y * RELIEF_SIZE + (UINT)x;
     /* By how much of the paint round it: a joint is as deep in black as in white. */
@@ -302,7 +309,7 @@ static void relief_write_row(UINT y_at, void *arg) {
             sum += w * relief_height(r->in, r->tall, r->deep, sx, sy); all += w;
         }
         const ShipPaint *p = ship_paint_at(r->page, ((float)x + 0.5f) / (float)RELIEF_SIZE, ((float)y + 0.5f) / (float)RELIEF_SIZE);
-        float h = p && ship_paint_canopy(p->id) ? 0.5f : sum / all; /* panes are flat */
+        float h = p && ship_paint_canopy(p->id) ? 0.5f : sum / all + relief_grit(x, (int)y_at); /* panes are flat */
         BYTE *d = r->done + (y_at * RELIEF_SIZE + (UINT)x) * 4u;
         d[0] = d[1] = d[2] = (BYTE)(light_clamp(h, 0.06f, 0.94f) * 255.0f + 0.5f);
         d[3] = 255;

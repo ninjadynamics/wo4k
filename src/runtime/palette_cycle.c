@@ -254,8 +254,10 @@ static BOOL palette_cycle_write(IDirectDrawSurface *surface,UINT scale,const DWO
 /* Once a frame at most, after it is presented: several steps may have turned
  * the palette since the last one. */
 static void palette_cycle_present(void) {
-    BOOL between=palette_cycle.live && motion_frame() && ui_present_serial-palette_cycle_seen<=2u; /* in sight: in every frame */
-    if(!palette_cycle.live || (!palette_cycle.turned && !between))return;
+    /* In sight, in every frame. Out of it, not at all: it took a third of a frame's drawing,
+     * anywhere on the track. What has not been painted is when it comes near the view. */
+    BOOL seen=ui_present_serial-palette_cycle_seen<=2u,between=palette_cycle.live && seen && motion_frame();
+    if(!palette_cycle.live || !seen || (!palette_cycle.turned && !between))return;
     palette_cycle.turned=FALSE;
     UiHdPage *page=ui_hd_pages+palette_cycle.slot,*opaque=ui_hd_opaque_pages+palette_cycle.slot;
     DWORD colours[PALETTE_CYCLE_COLOURS];

@@ -3,6 +3,7 @@
  * No process memory dump, paths, or raw stack contents are recorded. */
 #include "wo_version.h"
 static HANDLE wo_crash_file=INVALID_HANDLE_VALUE;
+static void log_drain(BOOL must);
 static LPTOP_LEVEL_EXCEPTION_FILTER wo_crash_previous;
 static volatile LONG wo_crash_busy,wo_crash_count;
 static DWORD wo_crash_started;
@@ -123,6 +124,7 @@ static void wo_crash_record(EXCEPTION_POINTERS *exception,BOOL unhandled) {
         wo_crash_value("process_virtual_total_bytes",memory.ullTotalVirtual,16);
         wo_crash_value("process_virtual_available_bytes",memory.ullAvailVirtual,16);
     }
+    log_drain(TRUE); /* what game.log has yet to get */
     if(wo_crash_file!=INVALID_HANDLE_VALUE)FlushFileBuffers(wo_crash_file);
     InterlockedExchange(&wo_crash_busy,0);
 }

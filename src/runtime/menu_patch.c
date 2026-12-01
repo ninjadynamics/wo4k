@@ -303,6 +303,7 @@ static void text5(Text5Fn original,const char *text,int x,int y,int size,int col
      * cannot identify them. Measure the whole glyph run in both cases. */
     BOOL notification=installed && !menu && (title || centered ||
         (hud_depth && ((x==120 && y==108) || (x==110 && y==120))));
+    if(!menu && hud_depth && autopilot_shown() && ((x==120 && y==108) || (x==110 && y==120)))return; /* AUTOPILOT, DISENGAGING */
     if(notification && (size==8 || size==16)) {
         float origin;
         const BYTE *font=game+(size==16?0x6e36c0:0x6e39f0);
@@ -336,6 +337,7 @@ static void __cdecl center_text2(const char *t,int x,int y,int s,int c) {text5(o
 static void number5(NumberFn original,int value,int x,int y,int size,int color) {
     if(installed && hud_depth && !menu_active() && x==160 && y==128 && value>=0) {
         /* Keep the autopilot countdown centered beneath its announcement. */
+        if(autopilot_shown())return;
         char text[12],reverse[12];UINT digits=0,length=0,n=(UINT)value;
         do {reverse[digits++]=(char)('0'+n%10);n/=10;}while(n);
         while(digits)text[length++]=reverse[--digits];text[length]=0;

@@ -291,6 +291,19 @@ laid:
         if(prop_sheet[1]!=(1u<<6|1u<<10) || prop_sheet[3] || !prop_page("menuhf.tga",1) || prop_page("menuhf.tga",2) || !prop_page("nrace01.tga",6) || prop_page("nrace01.tga",7) || prop_page("sky01.tga",6))ExitProcess(491);
         for(UINT i=0;i<SCENE_TRACK_SLOTS;++i)prop_sheet[i]=0;
         mat_rects=0;mat_read=FALSE;
+        /* The list that is shipped: what moves has its pages on every track with cameras, an airship, trains. */
+        WCHAR file[MAX_PATH];UINT at=GetEnvironmentVariableW(L"WO_TEST_GAME_ROOT",file,MAX_PATH);
+        if(at>=MAX_PATH-32)at=0;
+        const WCHAR *tail=L"\\..\\manifests\\materials.txt";while(*tail)file[at++]=*tail++;
+        file[at]=0;
+        if(GetFileAttributesW(file)!=INVALID_FILE_ATTRIBUTES) {
+            static const struct {UINT sheet;DWORD pages;} want[6]={{1,1u<<6},{2,1u<<6|1u<<7|1u<<10},{4,1u<<7|1u<<8},{5,1u<<4|1u<<8|1u<<9},{6,1u<<8|1u<<9},{7,1u<<5|1u<<6|1u<<8|1u<<10}};
+            mat_load_file(file);
+            if(mat_rects<200)ExitProcess(770);
+            for(UINT i=0;i<6;++i)if((prop_sheet[want[i].sheet]&want[i].pages)!=want[i].pages)ExitProcess(771);
+            for(UINT i=0;i<SCENE_TRACK_SLOTS;++i)prop_sheet[i]=0;
+            mat_rects=0;mat_read=FALSE;
+        }
     }
     {
         static BYTE row[CLOUD_SIZE*CLOUD_SIZE*4];UINT shine[3],dark[3];
@@ -525,20 +538,30 @@ laid:
         puddle_matrices(n,0,FALSE,mv,mp);for(UINT k=0;k<16;++k)if(mp[k]!=pm[k])ExitProcess(619);
         copy((BYTE *)vm,(BYTE *)keep_v,64);copy((BYTE *)pm,(BYTE *)keep_p,64);
     }
-    { /* A part of the screen: the whole page's points, what is wanted in it, and everything where it was. */
-        RECT from,to;float rect[4]={0.30f,0.60f,0.55f,0.90f},none[4]={2,-1,2,-1},all[4]={0,1,0,1};
-        if(water_step(640,4096)!=5 || water_step(480,2048)!=15 || water_step(1024,4096)!=1 || water_step(800,4096)!=25)ExitProcess(685);
-        if(water_part(none,640,480,4096,2048,&from,&to) || !water_part(all,640,480,4096,2048,&from,&to) || from.left || from.top || from.right!=640 || from.bottom!=480 || to.right!=4096 || to.bottom!=2048)ExitProcess(686);
-        if(!water_part(rect,640,480,4096,2048,&from,&to) || from.left%5 || from.right%5 || from.top%15 || from.bottom%15 || from.left>179 || from.right<397 || from.top>249 || from.bottom<446 || to.left*640!=from.left*4096 || to.bottom*480!=from.bottom*2048)ExitProcess(687);
-        D3DVIEWPORT whole={0},part;whole.dwWidth=640;whole.dwHeight=480;whole.dvScaleX=640;whole.dvScaleY=480;whole.dwX=8;whole.dwY=4;part=whole;
-        part.dwX=8+(DWORD)from.left;part.dwY=4+(DWORD)from.top;part.dwWidth=(DWORD)(from.right-from.left);part.dwHeight=(DWORD)(from.bottom-from.top);part.dvScaleX=(float)part.dwWidth;part.dvScaleY=(float)part.dwHeight;
-        float p0[16]={0.6618f,0,0,0,0,1.0f,0,0,0.1f,0.2f,1.0007f,1,0,0,-2.0013f,0},p1[16];
-        copy((BYTE *)p1,(const BYTE *)p0,64);water_project(p1,&whole,&part);
-        for(UINT i=0;i<20;++i){
-            float v[4]={same_random(-4,4),same_random(-3,3),same_random(2,30),1},a[4]={0,0,0,0},b[4]={0,0,0,0};
-            for(UINT k=0;k<4;++k)for(UINT j=0;j<4;++j){a[j]+=v[k]*p0[k*4+j];b[j]+=v[k]*p1[k*4+j];}
-            float x0=8+320+a[0]/a[3]*640,y0=4+240-a[1]/a[3]*480,x1=(float)part.dwX+0.5f*(float)part.dwWidth+b[0]/b[3]*part.dvScaleX,y1=(float)part.dwY+0.5f*(float)part.dwHeight-b[1]/b[3]*part.dvScaleY;
-            if(rt_fabs(x0-x1)>0.02f || rt_fabs(y0-y1)>0.02f || a[2]!=b[2] || a[3]!=b[3])ExitProcess(688);
+    { /* A part of the screen: whole points, drawn and kept; what is wanted is in it; and everything is where it was, at half the size. */
+        RECT from,drawn,to;float rect[4]={0.30f,0.60f,0.55f,0.90f},none[4]={2,-1,2,-1},all[4]={0,1,0,1};
+        D3DVIEWPORT whole={0};whole.dwWidth=640;whole.dwHeight=480;whole.dvScaleX=640;whole.dvScaleY=480;whole.dwX=8;whole.dwY=4;whole.dvMaxZ=1;
+        if(water_part(none,&whole,&from,&drawn,&to) || !water_part(all,&whole,&from,&drawn,&to) || from.left || from.top || from.right<640 || from.right>645 || from.bottom!=480 || drawn.right-drawn.left!=from.right/2)ExitProcess(685);
+        for(UINT pass=0;pass<3;++pass){
+            if(pass==1){rect[0]=0.02f;rect[1]=0.5f;}
+            if(pass==2){rect[0]=0.9f;rect[1]=1.0f;rect[2]=0.93f;rect[3]=1.0f;}
+            if(!water_part(rect,&whole,&from,&drawn,&to) || from.left%6 || from.right%6 || from.top%6 || from.bottom%6 || from.left>(LONG)(rect[0]*640) || from.right<(LONG)(rect[1]*640) || from.top>(LONG)(rect[2]*480) || from.bottom<(LONG)(rect[3]*480))ExitProcess(686);
+            if(drawn.right-drawn.left!=(from.right-from.left)/2 || drawn.bottom-drawn.top!=(from.bottom-from.top)/2 || to.left*3!=from.left || to.right*3!=from.right || to.top*3!=from.top || to.bottom*3!=from.bottom || drawn.left<8 || drawn.right>648 || drawn.top<4 || drawn.bottom>484)ExitProcess(687);
+            D3DVIEWPORT part=whole;
+            part.dwX=(DWORD)drawn.left;part.dwY=(DWORD)drawn.top;part.dwWidth=(DWORD)(drawn.right-drawn.left);part.dwHeight=(DWORD)(drawn.bottom-drawn.top);part.dvScaleX=(float)part.dwWidth;part.dvScaleY=(float)part.dwHeight;
+            float view[16]={27.2f,0,0,0,0,-32,0,0,0,0,48,0,0,0,0,1},p0[16]={0.6618f,0,0,0,0,1.0f,0,0,0,0,1.0007f,1,0,0,-2.0013f,0};
+            TlView v;tl_matrix(&v,view,p0);water_lens(&v,&whole,&part,&from);
+            copy((BYTE *)&water_now.full,(const BYTE *)&whole,sizeof(whole));copy((BYTE *)&water_now.part,(const BYTE *)&part,sizeof(part));water_now.to=to;
+            for(UINT n=0;n<20;++n){
+                float q[4]={same_random(-0.3f,0.3f),same_random(-0.2f,0.2f),same_random(0.2f,3),1},a[4]={0,0,0,0},b[4]={0,0,0,0},m[16];
+                for(UINT x=0;x<4;++x)for(UINT y=0;y<4;++y){m[x*4+y]=0;for(UINT z=0;z<4;++z)m[x*4+y]+=view[x*4+z]*p0[z*4+y];}
+                for(UINT x=0;x<4;++x)for(UINT y=0;y<4;++y){a[y]+=q[x]*m[x*4+y];b[y]+=q[x]*v.m[x*4+y];}
+                float x0=8+320+a[0]/a[3]*640,y0=4+240-a[1]/a[3]*480,x1=v.cx+b[0]/b[3]*v.sx,y1=v.cy-b[1]/b[3]*v.sy;
+                if(rt_fabs((float)drawn.left+(x0-8-(float)from.left)*0.5f-x1)>0.03f || rt_fabs((float)drawn.top+(y0-4-(float)from.top)*0.5f-y1)>0.03f || a[2]!=b[2] || a[3]!=b[3])ExitProcess(688);
+                /* inside the part, and nowhere else, it is not off the screen */
+                BOOL in=x1>=(float)drawn.left && x1<=(float)drawn.right && y1>=(float)drawn.top && y1<=(float)drawn.bottom;
+                TlClip c={b[0],b[1],b[2],b[3]};if(in!=!(tl_code(&v,&c)&15u) && rt_fabs(x1-(float)drawn.left)>0.1f && rt_fabs(x1-(float)drawn.right)>0.1f && rt_fabs(y1-(float)drawn.top)>0.1f && rt_fabs(y1-(float)drawn.bottom)>0.1f)ExitProcess(688);
+            }
         }
     }
     { /* The frame: first what stands over the water, upside down and copied; then all of it, by its own matrices. */
@@ -550,23 +573,28 @@ laid:
         static DWORD execute[8]={11,12,13,14,15,16,17,18},states[8]={1,1,1,1,1,2,2,2},*keep_execute=0,*keep_states=0;
         keep_execute=distance_execute;keep_states=distance_states;distance_execute=execute;distance_states=states;
         *(IDirectDrawSurface **)(image+0xabd24)=&surface;*(IDirect3DDevice **)(image+0xc8d10)=&d;*(int *)(image+0x8bba8)=0;
-        puddle_page.surface=&surface;puddle_page.handle=90;puddle_device=&d;puddle_failed=0;puddle_wide=4096;puddle_high=2048;
+        puddle_page.surface=&surface;puddle_page.handle=90;puddle_handle=90;puddle_device=&d;puddle_failed=0;puddle_wide=256;puddle_high=256;
         puddle_now.rect[0]=0.30f;puddle_now.rect[1]=0.60f;puddle_now.rect[2]=0.55f;puddle_now.rect[3]=0.90f;
-        for(UINT way=0;way<4;++way){ /* wanted; not; a flash; too many batches */
-            static const BYTE stage[5]={QUEUE_STAGE_SKY,QUEUE_STAGE_TRACK,QUEUE_STAGE_WATER,QUEUE_STAGE_SOLID,QUEUE_STAGE_EFFECTS};
-            queue_batches=0;for(UINT i=0;i<5;++i){queue_batch[i].stage=stage[i];queue_batch[i].view=100+i;queue_batch[i].projection=200+i;queue_batch[i].first=i;queue_batch[i].last=i+1;}
-            queue_batches=way==3?0xffffu:5u;puddle_wanted=way!=1;puddle_now.mirrors=TRUE;puddle_now.n[0]=puddle_now.n[2]=0;puddle_now.n[1]=-1;puddle_now.d=0.2f;*(int *)(image+0x8bba8)=way==2?255:0;
+        D3DVIEWPORT whole={0};whole.dwSize=sizeof(whole);whole.dwWidth=640;whole.dwHeight=480;whole.dvScaleX=640;whole.dvScaleY=480;whole.dvMaxZ=1;
+        for(UINT way=0;way<4;++way){ /* wanted; not; a flash; no plane */
+            puddle_wanted=way!=1;puddle_now.mirrors=way!=3;puddle_now.n[0]=puddle_now.n[2]=0;puddle_now.n[1]=-1;puddle_now.d=0.2f;*(int *)(image+0x8bba8)=way==2?255:0;
             for(UINT i=0;i<8;++i)puddle_test_calls[i]=0;
-            frame_begun=FALSE;
+            frame_begun=FALSE;tl_mirror[0].ready=tl_mirror[1].ready=FALSE;
+            water_begin(&whole);
+            if(water_now.on!=(way==0) || tl_mirror[0].ready!=(way==0) || tl_mirror[1].ready!=(way==0))ExitProcess(619);
+            /* Two of its own, and one of the game's between them. */
+            for(UINT i=0;i<3;++i){tl_drawn[i].buffer=(IDirect3DExecuteBuffer *)(UINT_PTR)(21+i);tl_drawn[i].flags=i==1?1:2;tl_drawn[i].own=i!=1;tl_drawn[i].stage=QUEUE_STAGE_SOLID;tl_drawn[i].view=100;tl_drawn[i].projection=200;}
+            tl_drawns=3;
             for(UINT i=0;i<8;++i)if(frame_execute(&d,(IDirect3DExecuteBuffer *)(UINT_PTR)(i+11),&port,states[i])!=(HRESULT)(i+11))ExitProcess(620);
-            static const UINT first[3]={11,14,15};
-            for(UINT i=0;i<3 && way==0;++i)if(puddle_test_order[i]!=first[i])ExitProcess(621);
+            for(UINT i=0;i<3 && way==0;++i)if(puddle_test_order[i]!=21+i)ExitProcess(621);
             for(UINT i=0;i<8;++i)if(puddle_test_order[(way?0:3)+i]!=11+i)ExitProcess(622);
-            if(puddle_test_calls[0]!=(way?8u:11u) || puddle_test_calls[1]!=(way?0u:2u) || puddle_test_calls[2]!=(way?0u:2u) || puddle_test_calls[3]!=(way?0u:12u) || puddle_test_calls[4]!=(way?0u:2u) || puddle_test_calls[5]!=(way?0u:2u) || puddle_test_calls[6]!=(way?0u:1u) || puddle_wanted)ExitProcess(623);
-            if(!way && (puddle_test_half<192+12 || puddle_test_half>192+40 || puddle_test_wide!=640 || !puddle_test_restored))ExitProcess(624); /* the part with water, and the whole again */
-            if(!way && (puddle_test_to.left%32 || puddle_test_to.right-puddle_test_to.left!=(LONG)(puddle_test_half*32/5) || puddle_test_to.top%64 || puddle_test_to.bottom>2048 || puddle_test_to.top>(LONG)(0.52f*2048) || puddle_test_to.bottom<(LONG)(0.93f*2048)))ExitProcess(684);
-            frame_presented();if(frame_begun || queue_batches)ExitProcess(625);
+            /* executes, scenes, matrices (the game's one: both, and back), copies */
+            if(puddle_test_calls[0]!=(way?8u:11u) || puddle_test_calls[1]!=(way?0u:2u) || puddle_test_calls[2]!=(way?0u:2u) || puddle_test_calls[3]!=(way?0u:4u) || puddle_test_calls[4]!=(way?0u:2u) || puddle_test_calls[5]!=(way?0u:2u))ExitProcess(623);
+            if(!way && (puddle_test_wide!=640 || !puddle_test_restored || puddle_test_half<96 || puddle_test_half>120))ExitProcess(624); /* the part with water, at half the size, and the whole again */
+            if(!way && (puddle_test_to.right-puddle_test_to.left!=(LONG)(puddle_test_half*2/3) || puddle_test_to.bottom>160 || puddle_test_to.top>(LONG)(0.52f*160)))ExitProcess(624);
+            frame_presented();if(frame_begun || water_now.on || tl_begun)ExitProcess(625);
         }
+        tl_drawns=0;tl_mirror[0].ready=tl_mirror[1].ready=FALSE;
         { /* What cannot be copied to is tried smaller, until there is nothing smaller; a new level starts again. */
             puddle_page.surface=0;puddle_page.handle=0;puddle_option=0;puddle_failed=0;puddle_error=0;
             for(UINT k=0;k<PUDDLE_OPTIONS;++k){if(puddle_failed || puddle_option!=k)ExitProcess(689);puddle_smaller((HRESULT)0x8007000e);}
@@ -588,14 +616,14 @@ laid:
         if(last<0.99f || ref_open(0.05f,0.2f,1)!=0 || ref_open(0.05f,-1,1)!=0 || ref_open(0.05f,1,0.36f)!=0)ExitProcess(647);
         float up=ref_share(0.2f,0,0,1),along=ref_share(0.95f,0,0,1),wet=ref_share(0.95f,1,1,1);
         ref_dry=0;
-        if(ref_open(0.05f,1,1)!=0 || rt_fabs(ref_share(0.2f,0,0,1)-(0.035f+0.22f*0.00032f))>1e-4f || up>ref_share(0.2f,0,0,1) || along<ref_share(0.95f,0,0,1)*0.95f || wet!=ref_share(0.95f,1,1,1) || up>0.02f)ExitProcess(648);
+        if(ref_open(0.05f,1,1)!=0 || rt_fabs(ref_share(0.2f,0,0,1)-(0.035f+0.22f*0.00032f))>1e-4f || up>ref_share(0.2f,0,0,1) || along<ref_share(0.95f,0,0,1)*0.95f || wet!=ref_share(0.95f,1,1,1) || up>0.03f)ExitProcess(648);
         ref_dry=keep_dry;
-        /* Seen in what a point shows: less kept back by the material and the clouds from low down. */
+        /* Seen in what a point shows: less kept back by the material and the clouds from low down (but some: its grain shines). */
         RefFace face;RefPoint far_off,close_by;rt_zero(&face,sizeof(face));face.gloss=0.3f;face.axis=1;
         float keep_wet=p->rt_track_wet,keep_ripple=p->rt_track_ripple;
         ref_profile=p;p->rt_track_wet=0;p->rt_track_ripple=0;track_eye=rv3(0,400,0);track_metal_share=1;ref_dry=1;
         ref_point(&far_off,rv3(0,0,6000),rv3(0,1,0),&face,0,0,1,FALSE,FALSE);ref_point(&close_by,rv3(0,0,250),rv3(0,1,0),&face,0,0,1,FALSE,FALSE);
-        if(far_off.dull>0.2f || close_by.dull<0.9f || far_off.mask>0.4f || close_by.mask<0.9f || far_off.c[0]<150 || far_off.c[0]<close_by.c[0]*1.5f)ExitProcess(649);
+        if(far_off.dull>0.45f || far_off.dull<0.25f || close_by.dull<0.9f || far_off.mask>0.4f || close_by.mask<0.9f || far_off.c[0]<150 || far_off.c[0]<close_by.c[0]*1.5f)ExitProcess(649);
         p->rt_track_wet=keep_wet;p->rt_track_ripple=keep_ripple;ref_dry=keep_dry;track_eye=rv3(0,600,-1500);
     }
     { /* The road's relief is seen by its light: none of it under light from all round, more under light from a side or in what is thrown back. */

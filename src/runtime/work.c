@@ -7,7 +7,11 @@
  * times as long to load. The game's own thread stays where it is, does its part and waits. */
 #define WORK_THREADS 16u
 typedef struct Work { void (*item)(UINT, void *); void *arg; UINT count, lot; volatile LONG next; } Work;
-static struct { HANDLE go[WORK_THREADS], done; Work *work; volatile LONG busy, left; UINT threads; BOOL made; } work_pool;
+/* The gate: how many are at the work, and whether more may come. One that wakes when all of it
+ * is taken finds it shut and sleeps on; nobody waits for it. */
+#define WORK_OPEN 0x40000000
+#define WORK_WAITED 0x20000000
+static struct { HANDLE go[WORK_THREADS], done; Work *work; volatile LONG busy, gate; UINT threads; BOOL made; } work_pool;
 static void work_do(Work *w) {
     for (;;) {
         UINT from = (UINT)InterlockedExchangeAdd(&w->next, (LONG)w->lot), to = from + w->lot;
@@ -22,8 +26,14 @@ static DWORD WINAPI work_thread(void *param) {
         /* Each time: DDrawCompat may have put all there are back since (it does as it starts). */
         DWORD_PTR own = 0, all = 0;
         if (GetProcessAffinityMask(GetCurrentProcess(), &own, &all) && own) SetThreadAffinityMask(GetCurrentThread(), own);
-        work_do(work_pool.work);
-        if (!InterlockedDecrement(&work_pool.left)) SetEvent(work_pool.done);
+        for (;;) {
+            LONG at = work_pool.gate;
+            if (!(at & WORK_OPEN)) break;
+            if (InterlockedCompareExchange(&work_pool.gate, at + 1, at) != at) continue;
+            work_do(work_pool.work);
+            if (InterlockedDecrement(&work_pool.gate) == WORK_WAITED) SetEvent(work_pool.done);
+            break;
+        }
     }
 }
 static void work_make(void) {
@@ -54,10 +64,13 @@ static void work_run_by(UINT most, void (*item)(UINT, void *), void *arg, UINT c
         n = n - 1u < work_pool.threads ? n - 1u : work_pool.threads;
         if (n) {
             work_pool.work = &w;
-            work_pool.left = (LONG)n;
+            InterlockedExchange(&work_pool.gate, WORK_OPEN);
             for (UINT i = 0; i < n; ++i) SetEvent(work_pool.go[i]);
             work_do(&w);
-            WaitForSingleObject(work_pool.done, INFINITE);
+            InterlockedExchangeAdd(&work_pool.gate, -WORK_OPEN);
+            for (UINT spin = 0; spin < 2000u && work_pool.gate; ++spin) _mm_pause(); /* what is left of it is short */
+            if (work_pool.gate && InterlockedExchangeAdd(&work_pool.gate, WORK_WAITED)) WaitForSingleObject(work_pool.done, INFINITE);
+            InterlockedExchange(&work_pool.gate, 0);
         }
         InterlockedExchange(&work_pool.busy, 0);
     }

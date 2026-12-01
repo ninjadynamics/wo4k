@@ -87,7 +87,6 @@ static BOOL scene_grade_active;
 static UINT scene_active_slot;
 static DWORD scene_built_gen;
 
-static BYTE scene_light_usage[65536];
 static WCHAR scene_light_settings[MAX_PATH];
 static DWORD scene_light_notice_until;
 static BOOL scene_light_notice;
@@ -231,7 +230,7 @@ static BOOL scene_light_key(SHORT key) {
     else scene_light_set(next<0?0:(UINT)next);
     scene_light_notice=TRUE;scene_light_notice_until=GetTickCount()+2500;
     WCHAR value[4];scene_light_number(value,highlights?scene_highlights:scene_shadow_lift);
-    WritePrivateProfileStringW(L"Render",highlights?L"HighlightsPercent":L"ShadowLiftPercent",value,scene_light_settings);
+    setting_write(L"Render",highlights?L"HighlightsPercent":L"ShadowLiftPercent",value,scene_light_settings);
     wo_render_event(highlights?"render_highlights_percent":"render_shadow_lift_percent",highlights?scene_highlights:scene_shadow_lift);
     return TRUE;
 }
@@ -600,12 +599,14 @@ static void scene_light_prepare_frame(void) {
         else {rt_prepare_track(slot);scene_light_apply_track(slot);rt_dyn_sat_active=p->rt_dynamic_sat!=0;}
     }
 }
-static void scene_lighting_finish(void) {
-    if(scene_light_capture==SCENE_CAPTURE_LIT || !scene_light_racing())return;
+static BOOL scene_lighting_wanted(void) { /* on the game's thread: whether a buffer is to be graded */
+    if(scene_light_capture==SCENE_CAPTURE_LIT || !scene_light_racing())return FALSE;
     scene_light_prepare_frame();
-    if(!scene_grade_active && !scene_light_capture)return;
-    BYTE *buffer=*(BYTE **)(game+0x53f190),*start=*(BYTE **)(game+0x53f1a0),*end=*(BYTE **)(game+0x631d54);
-    UINT size=*(UINT *)(game+0xc8610),count=*(UINT *)(game+0x631d50);
+    return scene_grade_active || scene_light_capture;
+}
+static void scene_lighting_grade(const Finishing *f) {
+    BYTE *buffer=f->buffer,*start=f->start,*end=f->end;
+    UINT size=f->size,count=f->count;
     if(!buffer || start<buffer || end<start || end>=buffer+size || count>(UINT)(start-buffer)/32)return;
     BOOL known=buffer==vertex_kind_of && count>=vertex_kind_count;
     /* Nothing but what the bake or the metal lit, and layers of light: none of it is graded here. */

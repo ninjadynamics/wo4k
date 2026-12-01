@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include "../src/runtime/crash_diagnostics.c"
+static void log_drain(BOOL must) {(void)must;wo_crash_value("log_drained",1,8);} /* wohd.c's */
 static WCHAR test_path[MAX_PATH],test_mode[16];
 static LONG CALLBACK recover(EXCEPTION_POINTERS *p) {
     return p->ExceptionRecord->ExceptionCode==EXCEPTION_ACCESS_VIOLATION?EXCEPTION_CONTINUE_EXECUTION:EXCEPTION_CONTINUE_SEARCH;

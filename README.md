@@ -210,6 +210,7 @@ Keyboard input remains available.
 | Backtick (`) | Toggle the bottom-center FPS counter |
 | F4 | Cycle exhaust trails: off / simple / full |
 | F5 | Switch exhaust trails: light / classic |
+| F6 | Autopilot on / off, for filming: the game flies your ship and shows no text for it |
 | Shift + PrintScreen | Save a screenshot |
 
 Full trails are the default. FPS visibility and trail selection are remembered.

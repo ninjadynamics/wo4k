@@ -45,6 +45,9 @@ static BOOL refresh_drawing; /* from the race's clock to the frame's end (frame_
 static const BYTE *motion_skeleton(const BYTE *skeleton);
 static BOOL motion_bird(const BYTE *p,float *x,float *y,float *depth);
 static void palette_cycle_drawn(const char *name);
+/* What the game's own thread is at, for profile_sampler.c: 0 the frame itself, 1 its buffers,
+ * 2 the water's, 3 its presentation, 4 the road's layers, 5 the queue, 6 a buffer's finishing, 7 its points. */
+static volatile UINT profile_phase;
 static double frame_execute_us,frame_mirror_us; /* what the buffers, and the water's, have taken since that was last asked for */
 static UINT screen_wide,screen_high; /* as it is, and not as the game has it (DDrawCompat) */
 static void ref_reserve(void);
@@ -105,13 +108,10 @@ static BOOL ship_slot_canopy(UINT slot,float u,float v);
 static BOOL ship_page_colour(UINT slot,float u,float v,float *rgb);
 static float ship_exhaust_level(int ship);
 #define PS1_ADD_VERTEX_TAG 0x574f4131u
-/* What each vertex of the buffer being finished is, by its tag, worked out once: the
- * kinds of effect_triangle_kind, then the bake's tones. Other buffers go by the tags. */
+/* The kinds of vertices there are. */
 enum { KIND_NONE=0, KIND_TRAIL=2, KIND_SKY=4, KIND_SPRITE=5, KIND_LIGHT=18, KIND_MIRROR=19, KIND_MIRROR2=20, KIND_CLOUD=21, KIND_GLOSS=22, KIND_DAMP=23, KIND_PUDDLE=24, KIND_PUDDLE_FRAME=25, KIND_SHEEN=26, KIND_LAMP=27, KIND_BUMP=28, KIND_DENT=29, KIND_RAIL=30, KIND_RING=31, KIND_RING_LIT=32, KIND_LAST_EFFECT=32, KIND_OVER=33, KIND_OVER_SUN=34, KIND_OVER_MID=35, KIND_SHADE=36, KIND_SUN=37, KIND_MID=38, KIND_OTHER=39 };
 #define KIND_BIT(kind) ((kind)==KIND_OTHER?2u:((kind)<32?1u<<(kind):0u)) /* in vertex_kind_mask */
-static BYTE vertex_kind[65536];
-static const void *vertex_kind_of;
-static UINT vertex_kind_count,vertex_kind_mask;
+#include "scratch.c"
 #define PS1_SUB_VERTEX_TAG 0x574f5332u
 static void fix_queued_matrix(int before,const BYTE *skeleton);
 static void initialize_sprites(void);
@@ -137,16 +137,24 @@ static void hud_layout_begin(BOOL fps);
 static void hud_layout_finish(void);
 static void apply_race_preferences(void);
 static void finish_race_ui_effects(void);
+static BOOL autopilot_shown(void);
+static void autopilot_frame(float seconds);
 static void ui_hd_finish(void);
 static void ui_hd_presented(void);
-static void hd_world_finish(void);
+static void ui_hd_finish_filled(Finishing *f);
 static void frame_presented(void);
+/* tl_patch.c */
+static BOOL tl_begun;
+static BYTE tl_stage;
+static DWORD *distance_execute,*distance_states; /* distance_patch.c: a frame's buffers, and how they are drawn */
+static void tl_prepare(void);
+static BOOL queue_batch(UINT first,UINT end,BOOL grouped); /* queue_jobs.c */
+static BOOL tl_defer(const Finishing *f,const FinishHow *how);
+static void tl_finished(UINT index);
+static void tl_flush(void);
+static void tl_forget(void);
 /* distance_patch.c: what a frame's batches are, in the order they are drawn, and how to get at them. */
 enum { QUEUE_STAGE_SKY, QUEUE_STAGE_TRACK, QUEUE_STAGE_WATER, QUEUE_STAGE_SOLID, QUEUE_STAGE_UNSEEN, QUEUE_STAGE_ON_TRACK, QUEUE_STAGE_ON_HULLS, QUEUE_STAGE_EFFECTS, QUEUE_STAGES };
-static UINT queue_batch_count(void);
-static void queue_batch_clear(void);
-static void queue_batch_at(UINT i,UINT *stage,DWORD *matrix,UINT *first,UINT *last);
-static void queue_buffer_at(UINT k,DWORD *buffer,DWORD *flags);
 static void queue_beside(int at); /* an entry that stands beside the road */
 static BOOL ui_hd_frame_page(UINT slot);
 static float credits_motion_y;
@@ -195,6 +203,7 @@ static void *hook(UINT rva,const BYTE *expected,UINT n,const void *replacement) 
 #include "hud_text.c"
 #include "menu_patch.c"
 #include "work.c"
+#include "settings_write.c"
 #include "view_cull.c"
 #include "scene_lighting.c"
 #include "shadow_patch.c"
@@ -225,6 +234,7 @@ static void profile_report(void);
 #include "scene_lightmap.c"
 #include "light_bake.c"
 #include "track_reflect.c"
+#include "tl_view.c"
 #include "track_puddles.c"
 #include "prop_metal.c"
 #include "credits_patch.c"
@@ -452,13 +462,13 @@ static BOOL view_cull_scenery; /* the scenery is being queued */
 static void __cdecl render_object(BYTE *object,int mode,BYTE *rgb) {
     update_projection();
     int before=*(int *)(game+0x53f19c);
-    if(object)palette_cycle_drawn((const char *)object);
     old_render_object(object,mode,rgb);
     BOOL is_backdrop = installed && __builtin_return_address(0)==game+0x2bb17;
     if(is_backdrop)capture_backdrop(before);
     if(installed && object) {
         fix_queued_matrix(before,*(BYTE **)(object+0x30));
         capture_ship_glow_matrix(object,before);
+        if(!view_cull_scenery || *(int *)(game+0x53f19c)!=before+1 || !view_misses_entry_by(render_entries+before*96,3))palette_cycle_drawn((const char *)object); /* in view, or soon */
         if(view_cull_scenery && *(int *)(game+0x53f19c)==before+1 && view_misses_entry(render_entries+before*96)) {
             *(int *)(game+0x53f19c)=before;return;
         }
@@ -585,4 +595,6 @@ void wo_render_initialize(BYTE *image,const WCHAR *root) {
 #include "profile_sampler.c"
 #include "distance_patch.c"
 #include "emit_patch.c"
+#include "tl_patch.c"
+#include "queue_jobs.c"
 #include "title_overlay.c"

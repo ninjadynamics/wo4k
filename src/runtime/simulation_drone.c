@@ -464,7 +464,8 @@ static void sim_drone_update(ShipData *ships, Object **shipShapes, short shipNo,
     ship->pitch = ang(ship->pitch);
     ship->roll = ang(ship->roll);
     if (ship->autopilotCount > 0) {
-        if (padPressed & 0x8000) {
+        BOOL held = wo_sim_autopilot_held && shipNo == ownShip;
+        if ((padPressed & 0x8000) && !held) {
             ship->update = UpdatePlayerShip;
             ship->vhdg = 0;
             ship->autopilotCount = 0;
@@ -472,7 +473,7 @@ static void sim_drone_update(ShipData *ships, Object **shipShapes, short shipNo,
                 PlayNote(46, 255, 15, 15, 256);
             }
         } else {
-            if(sim_legacy)ship->autopilotCount--;
+            if(sim_legacy && !held)ship->autopilotCount--;
             if (ship->autopilotCount == 0) {
                 if ((ship->roll > -50) && (ship->roll < 50)) {
                     ship->update = UpdatePlayerShip;

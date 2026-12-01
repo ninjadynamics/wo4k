@@ -73,13 +73,13 @@
 defaults:
   rt_frosting: true
   rt_ship_metal: 1.00
-  rt_ship_shine: 1.15
+  rt_ship_shine: 1.40
   rt_ship_relief: 1.00
   rt_ship_round: 0.60
   rt_ship_exhaust: 1.00
   rt_scene_light: 1.00
   rt_track_wet: 0.00
-  rt_track_dry: 1.00
+  rt_track_dry: 1.40
   rt_track_ice: 0.00
   rt_track_least: 0.45
   rt_track_expose: 1.40
@@ -152,6 +152,7 @@ tracks:
     rt_track_rough: 0.12
     rt_track_ripple: 0.00
     rt_track_wet: 0.90
+    rt_track_dry: 1.00
     rt_track_ice: 1.00
     rt_track_least: 0.30
     rt_mode: day_full

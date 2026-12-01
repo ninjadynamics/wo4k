@@ -13,27 +13,12 @@ static BYTE *distance_queue,*distance_primitives;
 static BYTE *distance_ordered;
 static BYTE distance_stage[DISTANCE_QUEUE_CAPACITY],distance_side[DISTANCE_QUEUE_CAPACITY]; /* what each entry of the queue is; those beside the road */
 static int distance_track[2]; /* the track's: from, to */
-/* The frame's batches, as they will be executed: what they are, the matrices they are drawn
- * by, and their buffers (track_puddles.c draws them again, mirrored). */
-typedef struct QueueBatch { BYTE stage; DWORD view,projection; UINT first,last; } QueueBatch;
-static QueueBatch queue_batch[96];
-static UINT queue_batches;
-static DWORD *distance_execute,*distance_states;
 static DWORD retained_matrices[DISTANCE_QUEUE_CAPACITY*3];
 static UINT retained_count;
 static BOOL have_matrices;
 static DWORD distance_batches,distance_sections;
 static DWORD track_sections_last,track_faces_last,track_vertices_last,track_incomplete_last;
 
-static UINT queue_batch_count(void) {return queue_batches<=sizeof(queue_batch)/sizeof(queue_batch[0])?queue_batches:0;}
-static void queue_batch_clear(void) {queue_batches=0;}
-static void queue_batch_at(UINT i,UINT *stage,DWORD *matrix,UINT *first,UINT *last) {
-    const QueueBatch *b=queue_batch+i;
-    *stage=b->stage;matrix[0]=b->view;matrix[1]=b->projection;*first=b->first;*last=b->last;
-}
-static void queue_buffer_at(UINT k,DWORD *buffer,DWORD *flags) {
-    *buffer=k<DISTANCE_EXECUTE_CAPACITY?distance_execute[k]:0;*flags=k<DISTANCE_EXECUTE_CAPACITY?distance_states[k]:0;
-}
 static void queue_beside(int at) {if(at>=0 && at<DISTANCE_QUEUE_CAPACITY)distance_side[at]=1;}
 static BOOL valid_refs(const OperandRef *refs,UINT n) {
     for(UINT i=0;i<n;++i)if(*(UINT *)(game+refs[i].rva)!=refs[i].expected)return FALSE;
@@ -173,12 +158,14 @@ static void order_render_effects(UINT total) {
 }
 static void __cdecl render_queue(void) {
     if(!distance_active) {old_render_queue();return;}
+    profile_phase=5;
     UINT total=*(UINT *)(game+0x53f19c),start=0;
     BOOL ordered=(exhaust_active || sprites_active) && total<=DISTANCE_QUEUE_CAPACITY;
     if(ordered)order_render_effects(total);
     DWORD fade_before=*(DWORD *)(game+0x8b2d0);
+    if(!tl_begun){tl_begun=TRUE;tl_prepare();} /* (the first of a frame's: the world's) */
     if(!total) {
-        retain_current_matrices();old_render_queue();have_matrices=TRUE;return;
+        retain_current_matrices();old_render_queue();have_matrices=TRUE;profile_phase=0;return;
     }
     while(start<total) {
         UINT end=start,vertices=0,billboard_vertices=0,triangles[32];
@@ -206,6 +193,9 @@ static void __cdecl render_queue(void) {
             wo_render_event("distance_model_exceeds_native_capacity",start);
             break;
         }
+        BOOL grouped=ordered && (distance_stage[start]==QUEUE_STAGE_TRACK || distance_stage[start]==QUEUE_STAGE_SOLID || distance_stage[start]==QUEUE_STAGE_UNSEEN);
+        tl_stage=ordered?distance_stage[start]:0xff;
+        if(ordered && queue_batch(start,end,grouped)) {++distance_batches;start=end;continue;}
         /* Destination precedes source, so forward copy is overlap-safe. All
          * entries after this batch remain intact for the next iteration. */
         if(start)copy(distance_queue,distance_queue+start*96,(end-start)*96);
@@ -213,17 +203,14 @@ static void __cdecl render_queue(void) {
         /* Native high-brightness fades skip alternate FRAMES. Every batch
          * must see the same prior-frame flag, rather than alternate batches. */
         *(DWORD *)(game+0x8b2d0)=fade_before;
-        UINT buffers=*(UINT *)(game+0x8f8dc);
-        layers_grouped=ordered && (distance_stage[start]==QUEUE_STAGE_TRACK || distance_stage[start]==QUEUE_STAGE_SOLID || distance_stage[start]==QUEUE_STAGE_UNSEEN);
+        layers_grouped=grouped;
         retain_current_matrices();old_render_queue();have_matrices=TRUE;
         layers_grouped=FALSE;
-        if(ordered && queue_batches<sizeof(queue_batch)/sizeof(queue_batch[0])) {
-            QueueBatch *b=queue_batch+queue_batches++;
-            b->stage=distance_stage[start];b->view=*(DWORD *)(game+0x53f1d4);b->projection=*(DWORD *)(game+0x53f1b0);
-            b->first=buffers;b->last=*(UINT *)(game+0x8f8dc);
-        } else queue_batches=0xffff; /* too many to know */
         ++distance_batches;start=end;
     }
+    profile_phase=7;
+    tl_flush(); /* all that was left open */
+    profile_phase=0;
     *(UINT *)(game+0x53f19c)=total;
 }
 static void __cdecl release_matrices(void) {

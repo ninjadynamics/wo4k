@@ -91,8 +91,8 @@ static const ModelBounds *view_bounds(const BYTE *entry) {
     b->r=light_sqrt(r)+wide;
     return b;
 }
-/* Is a queued model, at its queued matrix, wholly out of view? */
-static BOOL view_misses_entry(const BYTE *entry) {
+/* Is a queued model, at its queued matrix, wholly out of view? `wide`: were it so many times as large. */
+static BOOL view_misses_entry_by(const BYTE *entry,float wide) {
     if(!view_cull.valid)return FALSE;
     const ModelBounds *b=view_bounds(entry);
     if(!b)return FALSE;
@@ -103,8 +103,9 @@ static BOOL view_misses_entry(const BYTE *entry) {
         if(s>scale)scale=s;
     }
     return view_misses(b->at[0]*m[0]+b->at[1]*m[4]+b->at[2]*m[8]+m[12],b->at[0]*m[1]+b->at[1]*m[5]+b->at[2]*m[9]+m[13],
-                       b->at[0]*m[2]+b->at[1]*m[6]+b->at[2]*m[10]+m[14],b->r*light_sqrt(scale)*1.01f);
+                       b->at[0]*m[2]+b->at[1]*m[6]+b->at[2]*m[10]+m[14],b->r*light_sqrt(scale)*1.01f*wide);
 }
+static BOOL view_misses_entry(const BYTE *entry) {return view_misses_entry_by(entry,1);}
 
 /* --- Track sections --- */
 #define VIEW_SECTIONS 1024u

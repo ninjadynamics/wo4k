@@ -3,6 +3,7 @@
 #include <windows.h>
 #include "build/render_hooks.h"
 #include "simulation_api.h"
+BOOL wo_sim_autopilot_held;
 #include "simulation_dynamics.c"
 #include "simulation_drone.c"
 #include "simulation_player.c"

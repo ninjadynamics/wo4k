@@ -120,6 +120,17 @@ static float mat_gloss_of(UINT what, float r, float g, float b, float *rgb) { /*
     return k;
 }
 /* A page of the road as it was loaded: its gloss. */
+/* The stones in what a road is of shine one more than the next: the same that stand up in its
+ * relief (track_relief_write). About 1. */
+#ifndef MAT_GRAIN
+#define MAT_GRAIN 1.0f
+#endif
+#define TRACK_RELIEF 1024u
+static float mat_grain(UINT what, UINT x, UINT y) {
+    if (!(what >= 5 && what <= 8) && !(what >= 11 && what <= 13) && what != 19) return 1.0f;
+    float g = (ship_smooth_noise((int)x + 13, (int)y + 57, 3) - 0.5f) * 1.10f + (ship_smooth_noise((int)x + 13, (int)y + 57, 2) - 0.5f) * 0.70f + (ship_noise((int)x, (int)y) - 0.5f) * 0.45f;
+    return light_clamp(1.0f + MAT_GRAIN * g, 0.25f, 2.0f);
+}
 static void mat_gloss_build(UINT slot, const char *name, UINT page, const BYTE *pixels, UINT width) {
     UINT sheet = mat_sheet_of(name);
     if (slot >= SHIP_SLOTS) return;
@@ -129,6 +140,9 @@ static void mat_gloss_build(UINT slot, const char *name, UINT page, const BYTE *
     UINT size = width < MAT_GLOSS_SIZE ? width : MAT_GLOSS_SIZE, step = width / size;
     BYTE *out = (BYTE *)rt_valloc(size * size * 4u);
     if (!out) return;
+    const SceneTrackProfile *profile = scene_profiles + sheet;
+    BOOL grainy = scene_yaml_loaded && profile->rt_track_dry >= 0.6f && profile->rt_track_ice <= 0 && profile->rt_track_relief > 0;
+    ship_tables();
     static BYTE what[256 * 256];
     for (UINT i = 0; i < sizeof(what); ++i) what[i] = 0;
     for (UINT i = 0; i < mat_rects; ++i) {
@@ -148,6 +162,7 @@ static void mat_gloss_build(UINT slot, const char *name, UINT page, const BYTE *
         float rgb[3], k = 1.0f / (255.0f * (float)n);
         UINT w = what[(y * 256 / size) * 256 + x * 256 / size];
         mat_gloss_of(w ? w : 5, (float)sum[0] * k, (float)sum[1] * k, (float)sum[2] * k, rgb);
+        if (grainy) { float g = mat_grain(w ? w : 5, x * TRACK_RELIEF / size, y * TRACK_RELIEF / size); for (UINT q = 0; q < 3; ++q) rgb[q] *= g; }
         BYTE *d = out + (y * size + x) * 4u;
         for (UINT q = 0; q < 3; ++q) d[2 - q] = (BYTE)(255.5f - light_clamp(rgb[q], 0, 1) * 255.0f);
         d[3] = 255;
@@ -275,7 +290,6 @@ static void cloud_bake(const SceneTrackProfile *p) {
 }
 /* --- Relief --- how high the road is at each texel of its tiles: what is drawn fine on them
  * (a joint, a crack, a plate's edge) is cut into them, and what they are made of has a grain. */
-#define TRACK_RELIEF 1024u
 typedef struct TrackRelief { const BYTE *pixels; UINT width; float *tone, *soft, *by; BYTE *done; const BYTE *what; BOOL across; } TrackRelief;
 static void track_relief_tone(UINT y, void *arg) {
     const TrackRelief *r = (const TrackRelief *)arg;
@@ -319,8 +333,8 @@ static void track_relief_write(UINT y, void *arg) {
         /* Its picture's own detail, held between bounds; the grain of stones in tar, of plates, of wood. */
         drawn = d / (1.0f + 1.3f * rt_fabs(d));
         if (w == 10) grain = (ship_smooth_noise((int)x / 3 + 7, (int)y + 31, 2) - 0.5f) * 0.10f;
-        else if (metal) grain = (ship_smooth_noise((int)x + 91, (int)y + 17, 9) - 0.5f) * 0.10f;
-        else grain = (ship_smooth_noise((int)x + 13, (int)y + 57, 3) - 0.5f) * 0.18f + (ship_smooth_noise((int)x + 5, (int)y + 3, 11) - 0.5f) * 0.20f;
+        else if (metal) grain = (ship_smooth_noise((int)x + 91, (int)y + 17, 9) - 0.5f) * 0.10f + (ship_smooth_noise((int)x + 19, (int)y + 601, 2) - 0.5f) * 0.08f + (ship_noise((int)x + 907, (int)y + 211) - 0.5f) * 0.07f; /* blasted, as the hulls */
+        else grain = (ship_smooth_noise((int)x + 13, (int)y + 57, 3) - 0.5f) * 0.20f + (ship_smooth_noise((int)x + 13, (int)y + 57, 2) - 0.5f) * 0.10f + (ship_smooth_noise((int)x + 5, (int)y + 3, 11) - 0.5f) * 0.20f + (ship_noise((int)x, (int)y) - 0.5f) * 0.035f;
         float h = smooth ? 0.5f + 0.20f * drawn : 0.5f + (metal ? 0.70f : 0.50f) * drawn + grain;
         BYTE *o = r->done + at * 4u;
         o[0] = o[1] = o[2] = (BYTE)(light_clamp(h, 0.06f, 0.94f) * 255.0f + 0.5f);

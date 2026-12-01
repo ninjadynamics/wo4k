@@ -133,6 +133,17 @@ static void fixture_write_code(DWORD *operand,DWORD value){
     *operand=value;VirtualProtect(operand,sizeof(*operand),protection,&ignored);
     FlushInstructionCache(GetCurrentProcess(),operand,sizeof(*operand));
 }
+static void setting_wait(void) { /* until all settings are written: another thread does it */
+    while (setting_state == 2) {
+        BOOL left;
+        setting_take();
+        left = setting_busy;
+        for (UINT i = 0; i < SETTING_SLOTS; ++i) if (setting_slot[i].dirty) left = TRUE;
+        setting_give();
+        if (!left) return;
+        Sleep(1);
+    }
+}
 #include "test_menu_frame.c"
 #include "test_menu_art_alignment.c"
 #include "test_hud_layout.c"
@@ -160,6 +171,9 @@ static void test_track_reflect(BYTE *image);
 #include "test_profile_sampler.c"
 #include "test_video_memory.c"
 #include "test_emit.c"
+#include "test_autopilot.c"
+#include "test_tl.c"
+#include "test_queue.c"
 void wo_render_event(const char *name,DWORD value){
     const char *wanted="render_race_ui_clock";while(*name && *name==*wanted){++name;++wanted;}if(!*name && !*wanted)race_ui_event=value;
 }
@@ -172,6 +186,7 @@ void wo_audio_save(UINT m,UINT e,UINT t){(void)m;(void)e;(void)t;}
 void wo_audio_flush(BOOL force){(void)force;}
 BOOL wo_sim_initialize(BYTE *image){(void)image;return FALSE;}
 void wo_sim_reset(void){}BOOL wo_sim_half_tick(void){return FALSE;}BOOL wo_sim_wants_half_tick(void){return FALSE;}
+BOOL wo_sim_autopilot_held;
 void wo_sim_latch_input(void){}void wo_sim_restore_input(void){}DWORD wo_sim_extra_serial(void){return 0;}
 void wo_sim_trail_shift(int ship,float *out){(void)ship;out[0]=out[1]=out[2]=0;}
 static LONG WINAPI fixture_exception(EXCEPTION_POINTERS *fault){
@@ -299,15 +314,15 @@ void __stdcall test_entry(void){
     if(!GetEnvironmentVariableW(L"WO_TEST_SETTINGS",race_ui_settings,MAX_PATH))ExitProcess(16);
     test_startup_launch(image,race_ui_settings);
     old_detail_keys=fixture_detail_keys;refresh_show_fps=TRUE;
-    *(SHORT *)(image+0x66496a)=0x29;((RefreshVoidFn)(image+0x283f0))();
+    *(SHORT *)(image+0x66496a)=0x29;((RefreshVoidFn)(image+0x283f0))();setting_wait();
     if(refresh_show_fps || *(SHORT *)(image+0x66496a)!=-1 || GetPrivateProfileIntW(L"Render",L"ShowFPS",99,race_ui_settings)!=0)ExitProcess(17);
     *(SHORT *)(image+0x66496a)=0x3b;((RefreshVoidFn)(image+0x283f0))();
     if(observed_native_key!=0x3b || refresh_show_fps)ExitProcess(18);
     /* F5 switches the trails: remembered, and not for the game to see. */
     observed_native_key=0;
-    *(SHORT *)(image+0x66496a)=0x3f;((RefreshVoidFn)(image+0x283f0))();
+    *(SHORT *)(image+0x66496a)=0x3f;((RefreshVoidFn)(image+0x283f0))();setting_wait();
     if(ship_trail_on || *(SHORT *)(image+0x66496a)!=-1 || observed_native_key || GetPrivateProfileIntW(L"Render",L"LightTrails",99,race_ui_settings)!=0)ExitProcess(320);
-    *(SHORT *)(image+0x66496a)=0x3f;((RefreshVoidFn)(image+0x283f0))();
+    *(SHORT *)(image+0x66496a)=0x3f;((RefreshVoidFn)(image+0x283f0))();setting_wait();
     if(!ship_trail_on || observed_native_key || GetPrivateProfileIntW(L"Render",L"LightTrails",99,race_ui_settings)!=1)ExitProcess(321);
     test_scene_lighting(image,race_ui_settings);
     test_keyboard_focus(image);
@@ -323,6 +338,9 @@ void __stdcall test_entry(void){
     test_video_memory();
     test_emit(image);
     test_layers();
+    test_autopilot(image);
+    test_tl(image);
+    test_queue(image);
     test_board_adverts(image);
     test_ps1_native_emitters(image);
     /* Follow the actual patched race CALL target; emulate each native win.

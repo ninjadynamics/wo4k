@@ -10,19 +10,63 @@ static void apply_race_preferences(void) {
     if(config)config[0x19]=(BYTE)race_trail_detail;
     wo_render_event("render_engine_trails",race_trail_detail);
 }
+/* F6: the game's own autopilot (the pickup, 223f2), for as long as it is wanted: for films.
+ * The ship is handed to what drives the others; the game's words for it, and its count, do
+ * not show. The engine is seen and heard to burn, which with the pickup stays as it was. */
+static BOOL autopilot_on;
+#define AUTOPILOT_COUNT 120
+static BOOL autopilot_shown(void) {return autopilot_on && refresh_race;} /* its words are left out */
+static void autopilot_frame(float seconds) {
+    BYTE *ships=*(BYTE **)(game+0x518030);int own=*(SHORT *)(game+0x664820);
+    wo_sim_autopilot_held=FALSE;
+    if(!autopilot_on || !ships || own<0 || own>=15 || *(DWORD *)(game+0x89cb0))return;
+    BYTE *ship=ships+own*240;SHORT *count=(SHORT *)(ship+0xc0);
+    const BYTE *update=*(const BYTE **)(ship+0xec);
+    if(update==game+0x63680 && !(*(WORD *)(ship+0xac)&4)) { /* in the player's hands, and whole: as the pickup does it */
+        *count=AUTOPILOT_COUNT;
+        *(BYTE **)(ship+0xec)=game+0x59450;
+        typedef void (__cdecl *BeginFn)(void *,int);
+        ((BeginFn)(game+0x5aec0))(ships,own);
+        update=game+0x59450;
+        wo_render_event("autopilot_taken",1);
+    }
+    if(update!=game+0x59450 || *count<=0)return; /* the start, a rescue, the race's end: not its own */
+    *count=AUTOPILOT_COUNT;
+    wo_sim_autopilot_held=TRUE;
+    SHORT *thrust=(SHORT *)(ship+0x98);float most=(float)*(SHORT *)(ship+0x9a);
+    float ease=seconds>0 && seconds<0.25f?seconds*1.6f:0;
+    if(*thrust<most){float to=(float)*thrust+most*ease;*thrust=(SHORT)(to>most?most:to);}
+}
+static void autopilot_toggle(void) {
+    autopilot_on=!autopilot_on;
+    wo_render_event("autopilot",autopilot_on);
+    if(autopilot_on)return;
+    /* Given back at once, as by the button. */
+    BYTE *ships=*(BYTE **)(game+0x518030);int own=*(SHORT *)(game+0x664820);
+    wo_sim_autopilot_held=FALSE;
+    if(!ships || own<0 || own>=15)return;
+    BYTE *ship=ships+own*240;
+    if(*(BYTE **)(ship+0xec)==game+0x59450 && *(SHORT *)(ship+0xc0)>0) {
+        *(BYTE **)(ship+0xec)=game+0x63680;*(SHORT *)(ship+0x76)=0;*(SHORT *)(ship+0xc0)=0;
+    }
+}
 static void __cdecl detail_keys(void) {
     SHORT *key=(SHORT *)(game+0x66496a);SHORT pressed=*key;
     if(scene_light_key(pressed)){*key=-1;return;}
     if(pressed==0x29) { /* DirectInput grave/backtick; FPS only. */
         refresh_show_fps=!refresh_show_fps;*key=-1;
         wo_render_event("render_fps_visible",refresh_show_fps);
-        WritePrivateProfileStringW(L"Render",L"ShowFPS",refresh_show_fps?L"1":L"0",race_ui_settings);
+        setting_write(L"Render",L"ShowFPS",refresh_show_fps?L"1":L"0",race_ui_settings);
+        return;
+    }
+    if(pressed==0x40) { /* F6: the autopilot. */
+        autopilot_toggle();*key=-1;
         return;
     }
     if(pressed==0x3f) { /* F5 switches the trails: of light, or the game's own. */
         ship_trail_on=!ship_trail_on;*key=-1;
         wo_render_event("render_light_trails",ship_trail_on);
-        WritePrivateProfileStringW(L"Render",L"LightTrails",ship_trail_on?L"1":L"0",race_ui_settings);
+        setting_write(L"Render",L"LightTrails",ship_trail_on?L"1":L"0",race_ui_settings);
         return;
     }
     old_detail_keys();
@@ -31,7 +75,7 @@ static void __cdecl detail_keys(void) {
         if(config && config[0x19]<=2) {
             race_trail_detail=config[0x19];
             const WCHAR *value=race_trail_detail==2?L"2":(race_trail_detail?L"1":L"0");
-            WritePrivateProfileStringW(L"Render",L"EngineTrails",value,race_ui_settings);
+            setting_write(L"Render",L"EngineTrails",value,race_ui_settings);
         }
     }
 }

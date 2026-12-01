@@ -63,9 +63,11 @@ typedef struct RefFace { /* its two pictures, the second's share and the weather
     WORD a, b;
     float w[4], rain[4], level[4], gloss; /* what of the rain stays on it, as steep as it is; its material's gloss on the whole */
     BYTE shiny, axis, second, rail; /* which way the clouds lie on it; whether it is more the second's; beside the road */
+    WORD light; /* a rail: its lamps (rail_light_at) */
 } RefFace;
-typedef struct RefPoint { float u[2], v[2], c[2], tint, cu, cv, mask, dull, damp, rest, lean[2], cut; } RefPoint; /* where the light leans along its page, and how deep its relief is */
+typedef struct RefPoint { float u[2], v[2], c[2], tint, cu, cv, mask, dull, damp, rest, lean[2], cut, glint[3]; } RefPoint; /* where the light leans along its page, and how deep its relief is */
 static RefFace *ref_face;
+static float ref_dry; /* how far the track is a dry one */
 static BOOL ref_frame(void);
 static float ref_wetness(float wet);
 static float ref_stays(float up);
@@ -543,6 +545,9 @@ static TrackPlan track_plan;
 static const BYTE track_plan_order[9] = {0, 1, 2, 3, 5, 4, 6, 7, 8}; /* four under, five over */
 #define TRACK_SHINES 65u /* 1 | 64 */
 #define TRACK_RELIEF_STEP (1.90f / 1024.0f) /* of its page */
+#ifndef TRACK_DRY_GRAIN
+#define TRACK_DRY_GRAIN 1.8f /* how much more of a dry road's shine is in its relief */
+#endif
 #define TRACK_RELIEF_NEAR 3200.0f
 #define TRACK_RELIEF_FAR 9000.0f
 static BOOL track_under_room(void) { int at = *(int *)(game + 0x53f19c); return at >= 1 && at + 8 < 4096; }
@@ -656,6 +661,7 @@ static void track_plan_put(const TrackPlan *p, UINT q, UINT i, const LitVertex *
         } else if (k == 6) {
             v->reserved = TRACK_RAIL_TAG;
             v->color = track_grey(r->c[0]);
+            v->specular = game[0x519290] ? 0 : track_colour(r->glint) & 0xffffffu; /* its lamps; not in a screen fade */
             v->u = r->u[0]; v->v = r->v[0];
         } else if (k < 2) {
             float c = r->c[k] + 0.5f;
@@ -1070,6 +1076,8 @@ static BOOL track_metal_section(BYTE *entry, UINT face_start, UINT face_count) {
                 float fu = (float)(i % wide) / (float)cells[q], fv = (float)(i / wide) / (float)cells[q], w0 = (1 - fu) * (1 - fv), w1 = fu * (1 - fv), w2 = fu * fv, w3 = (1 - fu) * fv;
                 if (!shines) rt_zero(shine + i, sizeof(shine[0]));
                 float thrown = shines ? (shine[i].c[0] + shine[i].c[1]) * (0.55f / 255.0f) : 0;
+                /* A dry road is seen to shine by its grain, and a rail by its own. */
+                if (shines) thrown = ref_face[f].rail ? thrown + (shine[i].glint[0] + shine[i].glint[1] + shine[i].glint[2]) * 0.25f : thrown * (1.0f + TRACK_DRY_GRAIN * ref_dry);
                 if (lean) track_relief_point(carve + i, track_grid + i, lean[0][0] * w0 + lean[1][0] * w1 + lean[2][0] * w2 + lean[3][0] * w3, lean[0][1] * w0 + lean[1][1] * w1 + lean[2][1] * w2 + lean[3][1] * w3, thrown, tu, tv);
                 else rt_zero(carve + i, sizeof(carve[0]));
             }

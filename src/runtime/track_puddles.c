@@ -38,25 +38,28 @@ static UiHdPage puddle_page;   /* the mirror image */
 static struct { RtVec3 at, n; float area, size; } *puddle_middle; /* of each face's water */
 static void *puddle_device;
 static UINT puddle_wide, puddle_high; /* of its page */
-/* Measured at 4K (640x480 drawn 6 times as large, 4 samples): DDrawCompat keeps what is copied to
- * a page as large as it drew it, so that a page of 1024 shows what the screen would, and one of
- * 4096 that is drawn to is 16384 wide. What each takes: addresses in all, then a frame's time.
- *   2048, plain  419 MB  0.15 ms      1024, plain  137 MB  0.1 ms
- *   1024, drawn to 28 MB  0.5 ms      (4096, drawn to: 344 MB, 1.7 ms; 2048: 209 MB, 1.7 ms)
- * so: the first that leaves room enough. */
-#define PUDDLE_OPTIONS 4u
-static const struct { UINT wide; DWORD caps; UINT free_mb; } puddle_options[PUDDLE_OPTIONS] = {{2048, 0, 900}, {1024, 0, 400}, {1024, DDSCAPS_3DDEVICE, 0}, {1024, 0, 0}};
+/* The mirror image is drawn at half the size, each way, and kept at a third: water's is soft,
+ * and a page is sampled as smoothly as it is stretched. DDrawCompat keeps what is copied to a
+ * page as many times larger as it draws the game's 640x480, so that a third is a third of the
+ * screen's own. */
+#define PUDDLE_PER 3u   /* of the game's points to one of the page's */
+#define PUDDLE_STEP 6u  /* its part begins and ends at such: whole ones, drawn and kept */
+#define PUDDLE_OPTIONS 2u
+static const struct { DWORD caps; } puddle_options[PUDDLE_OPTIONS] = {{0}, {DDSCAPS_3DDEVICE}};
+static D3DVIEWPORT puddle_full;        /* the whole view */
+static float puddle_share[2];          /* of the page that it has */
 static UINT puddle_option;             /* the one it is, or will be */
 static HRESULT puddle_error;           /* the last there was */
 static UINT puddle_frames[2];          /* with water in sight: with the mirror image, and with the pictures for it */
 static UINT puddle_failed;
 static PuddleView puddle_now;
 static BOOL puddle_wanted, frame_begun;
+static UINT frame_at;
 static UINT puddle_mirror_us;  /* the dearest there was */
 
 static void rain_forget(void);
 static void puddle_release(void);
-static void puddle_forget(void) { rain_forget(); puddle_release(); puddle_option = 0; puddle_cut = FALSE; puddle_points = puddle_triangles = puddle_failed = 0; puddle_now.serial = 0; puddle_now.mirrors = puddle_wanted = FALSE; }
+static void puddle_forget(void) { rain_forget(); puddle_release(); tl_forget(); puddle_option = 0; puddle_cut = FALSE; puddle_points = puddle_triangles = puddle_failed = 0; puddle_now.serial = 0; puddle_now.mirrors = puddle_wanted = FALSE; }
 static BOOL puddle_rains(void) { return ref_profile->rt_track_rain > 0 && ref_profile->rt_track_wet > 0 && ref_profile->rt_track_ice <= 0 && ref_profile->rt_track_pools > 0; }
 static float puddle_noise(float u, float v, UINT cells, UINT seed) { /* 0..1, tiling at 1 */
     float fx = u * (float)cells, fy = v * (float)cells;
@@ -242,14 +245,14 @@ static BOOL puddle_ready(IDirectDrawSurface *target) {
     of.dwSize = desc.dwSize = sizeof(desc);
     if (target->lpVtbl->GetSurfaceDesc(target, &of) < 0) { ++puddle_failed; return FALSE; }
     desc.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_PIXELFORMAT;
-    /* Whatever cannot be made, or be copied to, the next is tried, down to the smallest. */
-    MEMORYSTATUSEX memory;
-    memory.dwLength = sizeof(memory);
-    UINT room = GlobalMemoryStatusEx(&memory) ? (UINT)(memory.ullAvailVirtual >> 20) : 0, most = screen_wide > 1920u ? 2048u : 1024u;
+    /* Whatever cannot be made, or be copied to, the next is tried. */
+    UINT wide = 64, high = 64;
+    while (wide * PUDDLE_PER < puddle_full.dwWidth) wide *= 2;
+    while (high * PUDDLE_PER < puddle_full.dwHeight) high *= 2;
+    if (wide > 2048u || high > 2048u) { puddle_failed = 4; return FALSE; }
     HRESULT hr = E_FAIL;
     for (; puddle_option < PUDDLE_OPTIONS; ++puddle_option) {
-        desc.dwWidth = puddle_options[puddle_option].wide; desc.dwHeight = desc.dwWidth / 2u;
-        if (desc.dwWidth > most || puddle_options[puddle_option].free_mb > room) continue;
+        desc.dwWidth = wide; desc.dwHeight = high;
         desc.ddsCaps.dwCaps = DDSCAPS_TEXTURE | DDSCAPS_VIDEOMEMORY | puddle_options[puddle_option].caps;
         desc.ddpfPixelFormat = of.ddpfPixelFormat; /* a copy changes no format */
         hr = dd->lpVtbl->CreateSurface(dd, &desc, &puddle_page.surface, 0);
@@ -260,7 +263,7 @@ static BOOL puddle_ready(IDirectDrawSurface *target) {
         ui_hd_release(&puddle_page);
     }
     if (puddle_option >= PUDDLE_OPTIONS) { puddle_failed = 4; return FALSE; }
-    puddle_wide = desc.dwWidth; puddle_high = desc.dwHeight;
+    puddle_wide = wide; puddle_high = high;
     puddle_device = device; puddle_handle = puddle_page.handle; puddle_page.width = puddle_wide;
     wo_render_event("puddle_mirror_page", puddle_wide);
     return TRUE;
@@ -284,82 +287,106 @@ static void puddle_matrices(const float *n, float d, BOOL cut, float *view, floa
     for (UINT i = 0; i < 4; ++i) projection[i * 4 + 2] = c[i] / of;
 }
 static BOOL water_mirrored(UINT stage) { return stage == QUEUE_STAGE_SKY || stage == QUEUE_STAGE_SOLID || stage == QUEUE_STAGE_ON_HULLS || stage == QUEUE_STAGE_EFFECTS; }
-static UINT water_step(UINT points, UINT page) { /* so many of the game's points are whole ones of the page */
-    UINT a = points, b = page;
-    while (b) { UINT c = a % b; a = b; b = c; }
-    return a ? points / a : points;
-}
-/* The part of the screen with what the water shows; nothing else is drawn for it. */
-static BOOL water_part(const float *rect, UINT wide, UINT high, UINT page_wide, UINT page_high, RECT *from, RECT *to) {
-    UINT sx = water_step(wide, page_wide), sy = water_step(high, page_high);
+/* The part of the screen with what the water shows; nothing else is drawn for it. `drawn`: where,
+ * at half the size; `to`: on the page. */
+static BOOL water_part(const float *rect, const D3DVIEWPORT *full, RECT *from, RECT *drawn, RECT *to) {
+    UINT wide = full->dwWidth, high = full->dwHeight, s = PUDDLE_STEP;
     float lo[2] = {light_clamp(rect[0] - 0.02f, 0, 1), light_clamp(rect[2] - 0.03f, 0, 1)}, hi[2] = {light_clamp(rect[1] + 0.02f, 0, 1), light_clamp(rect[3] + 0.03f, 0, 1)};
     if (hi[0] <= lo[0] || hi[1] <= lo[1]) return FALSE;
-    UINT x0 = (UINT)(lo[0] * (float)wide) / sx * sx, y0 = (UINT)(lo[1] * (float)high) / sy * sy;
-    UINT x1 = ((UINT)(hi[0] * (float)wide) / sx + 1u) * sx, y1 = ((UINT)(hi[1] * (float)high) / sy + 1u) * sy;
-    if (x1 > wide) x1 = wide;
-    if (y1 > high) y1 = high;
+    UINT x0 = (UINT)(lo[0] * (float)wide) / s * s, y0 = (UINT)(lo[1] * (float)high) / s * s;
+    UINT x1 = ((UINT)(hi[0] * (float)wide) / s + 1u) * s, y1 = ((UINT)(hi[1] * (float)high) / s + 1u) * s;
+    if (x1 > (wide + s - 1u) / s * s) x1 = (wide + s - 1u) / s * s; /* (past the edge by less than a step: it is drawn at half the size) */
+    if (y1 > (high + s - 1u) / s * s) y1 = (high + s - 1u) / s * s;
     if (x1 <= x0 || y1 <= y0) return FALSE;
     from->left = (LONG)x0; from->top = (LONG)y0; from->right = (LONG)x1; from->bottom = (LONG)y1;
-    to->left = (LONG)(x0 * page_wide / wide); to->top = (LONG)(y0 * page_high / high); to->right = (LONG)(x1 * page_wide / wide); to->bottom = (LONG)(y1 * page_high / high);
+    /* In the corner it is nearest to: it must fit, whole. */
+    drawn->left = (LONG)(full->dwX + (x0 + (x1 - x0) / 2u <= wide ? x0 : 0)); drawn->top = (LONG)(full->dwY + (y0 + (y1 - y0) / 2u <= high ? y0 : 0));
+    drawn->right = drawn->left + (LONG)((x1 - x0) / 2u); drawn->bottom = drawn->top + (LONG)((y1 - y0) / 2u);
+    to->left = (LONG)(x0 / PUDDLE_PER); to->top = (LONG)(y0 / PUDDLE_PER); to->right = (LONG)(x1 / PUDDLE_PER); to->bottom = (LONG)(y1 / PUDDLE_PER);
     return TRUE;
 }
-/* A projection for the whole view, as it is for that part: each thing where it was. */
-static void water_project(float *p, const D3DVIEWPORT *full, const D3DVIEWPORT *part) {
-    float kx = (float)full->dwWidth / (float)part->dwWidth, ky = (float)full->dwHeight / (float)part->dwHeight;
-    float cx = ((float)full->dwX + 0.5f * (float)full->dwWidth - (float)part->dwX - 0.5f * (float)part->dwWidth) / part->dvScaleX;
-    float cy = ((float)part->dwY + 0.5f * (float)part->dwHeight - (float)full->dwY - 0.5f * (float)full->dwHeight) / part->dvScaleY;
-    for (UINT i = 0; i < 4; ++i) { p[i * 4] = p[i * 4] * kx + p[i * 4 + 3] * cx; p[i * 4 + 1] = p[i * 4 + 1] * ky + p[i * 4 + 3] * cy; }
+static struct { BOOL on; D3DVIEWPORT full, part; RECT drawn, to; } water_now; /* this frame's */
+/* Where a point of the whole view is in that part, at half the size: the clip space moved over. */
+static void water_lens(TlView *v, const D3DVIEWPORT *full, const D3DVIEWPORT *part, const RECT *from) {
+    float s[2] = {full->dvScaleX * 0.5f, full->dvScaleY * 0.5f};
+    float mid[2] = {(float)part->dwX + 0.5f * ((float)full->dwWidth) * 0.5f - 0.5f * (float)from->left, (float)part->dwY + 0.5f * ((float)full->dwHeight) * 0.5f - 0.5f * (float)from->top};
+    float own[2] = {(float)part->dwX + 0.5f * (float)part->dwWidth, (float)part->dwY + 0.5f * (float)part->dwHeight};
+    for (UINT i = 0; i < 4; ++i) {
+        v->m[i * 4] += v->m[i * 4 + 3] * (mid[0] - own[0]) / s[0];
+        v->m[i * 4 + 1] -= v->m[i * 4 + 3] * (mid[1] - own[1]) / s[1];
+    }
+    v->cx = own[0]; v->cy = own[1]; v->sx = s[0]; v->sy = s[1];
+    v->wide = 0.5f * (float)part->dwWidth / s[0]; v->high = 0.5f * (float)part->dwHeight / s[1];
+    v->guard = 1.0f; /* nothing beside it */
+}
+/* Before a frame's batches are made: is there water in it, and what of the screen? */
+static void water_begin(const D3DVIEWPORT *full) {
+    IDirectDrawSurface *target = *(IDirectDrawSurface **)(game + 0xabd24);
+    RECT from;
+    water_now.on = FALSE;
+    copy((BYTE *)&puddle_full, (const BYTE *)full, sizeof(puddle_full));
+    if (!puddle_wanted || !puddle_now.mirrors || !target || puddle_failed > 3 || *(int *)(game + 0x8bba8) > 180 || full->dwWidth < 64 || full->dwHeight < 64 || !puddle_ready(target)) return; /* (a flash is drawn over all: native) */
+    if (!water_part(puddle_now.rect, full, &from, &water_now.drawn, &water_now.to)) return;
+    copy((BYTE *)&water_now.full, (const BYTE *)full, sizeof(*full));
+    copy((BYTE *)&water_now.part, (const BYTE *)full, sizeof(*full));
+    D3DVIEWPORT *p = &water_now.part;
+    p->dwX = (DWORD)water_now.drawn.left; p->dwY = (DWORD)water_now.drawn.top;
+    p->dwWidth = (DWORD)(water_now.drawn.right - water_now.drawn.left); p->dwHeight = (DWORD)(water_now.drawn.bottom - water_now.drawn.top);
+    p->dvScaleX = full->dvScaleX * (float)p->dwWidth / (float)full->dwWidth; p->dvScaleY = full->dvScaleY * (float)p->dwHeight / (float)full->dwHeight;
+    for (UINT k = 0; k < 2; ++k) {
+        float view[16], projection[16];
+        puddle_matrices(puddle_now.n, k ? 0 : puddle_now.d, !k, view, projection);
+        tl_matrix(tl_mirror + k, view, projection);
+        water_lens(tl_mirror + k, full, p, &from);
+        tl_mirror[k].ready = TRUE;
+    }
+    water_now.on = TRUE;
+}
+/* By the mirror's matrices, for what is left to Direct3D: the same, as it takes them. */
+static void water_matrices(UINT stage, float *view, float *projection) {
+    const D3DVIEWPORT *full = &water_now.full, *part = &water_now.part;
+    puddle_matrices(puddle_now.n, stage == QUEUE_STAGE_SKY ? 0 : puddle_now.d, stage != QUEUE_STAGE_SKY, view, projection);
+    TlView v;
+    RECT from = {water_now.to.left * (LONG)PUDDLE_PER, water_now.to.top * (LONG)PUDDLE_PER, 0, 0};
+    for (UINT i = 0; i < 16; ++i) v.m[i] = projection[i];
+    water_lens(&v, full, part, &from);
+    float kx = v.sx / part->dvScaleX, ky = v.sy / part->dvScaleY;
+    for (UINT i = 0; i < 4; ++i) { projection[i * 4] = v.m[i * 4] * kx; projection[i * 4 + 1] = v.m[i * 4 + 1] * ky; }
 }
 static void water_mirror(IDirect3DDevice *device, IDirect3DViewport *viewport) {
     IDirectDrawSurface *target = *(IDirectDrawSurface **)(game + 0xabd24);
-    BOOL wanted = puddle_wanted && puddle_now.mirrors;
-    puddle_wanted = FALSE;
-    if (!wanted || !target || !device || !viewport || puddle_failed > 3 || queue_batch_count() == 0 || *(int *)(game + 0x8bba8) > 180 || !puddle_ready(target)) return; /* (a flash is drawn over all: native) */
-    D3DVIEWPORT full = {0}, part;
-    full.dwSize = sizeof(full);
-    if (viewport->lpVtbl->GetViewport(viewport, &full) < 0 || full.dwWidth < 64 || full.dwHeight < 64) return;
-    RECT from, to;
-    if (!water_part(puddle_now.rect, full.dwWidth, full.dwHeight, puddle_wide, puddle_high, &from, &to)) return;
-    copy((BYTE *)&part, (const BYTE *)&full, sizeof(full));
-    part.dwX = full.dwX + (DWORD)from.left; part.dwY = full.dwY + (DWORD)from.top;
-    part.dwWidth = (DWORD)(from.right - from.left); part.dwHeight = (DWORD)(from.bottom - from.top);
-    part.dvScaleX = full.dvScaleX * (float)part.dwWidth / (float)full.dwWidth; part.dvScaleY = full.dvScaleY * (float)part.dwHeight / (float)full.dwHeight;
+    BOOL wanted = water_now.on && puddle_wanted && puddle_page.handle && puddle_handle == puddle_page.handle;
+    puddle_wanted = water_now.on = FALSE;
+    if (!wanted || !target || !device || !viewport) return;
     LARGE_INTEGER begin, end, each;
     QueryPerformanceCounter(&begin);
     if (device->lpVtbl->EndScene(device) < 0) return;
     D3DRECT drawn;
-    drawn.x1 = (LONG)part.dwX; drawn.y1 = (LONG)part.dwY; drawn.x2 = drawn.x1 + (LONG)part.dwWidth; drawn.y2 = drawn.y1 + (LONG)part.dwHeight;
-    HRESULT hr = viewport->lpVtbl->SetViewport(viewport, &part);
+    drawn.x1 = water_now.drawn.left; drawn.y1 = water_now.drawn.top; drawn.x2 = water_now.drawn.right; drawn.y2 = water_now.drawn.bottom;
+    HRESULT hr = viewport->lpVtbl->SetViewport(viewport, &water_now.part);
     viewport->lpVtbl->Clear(viewport, 1, &drawn, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER);
-    float view[16], projection[16];
     if (hr >= 0 && device->lpVtbl->BeginScene(device) >= 0) {
-        for (UINT pass = 0; pass < 2; ++pass) for (UINT i = 0; i < queue_batch_count(); ++i) { /* and then their own again */
-            UINT stage, first, last;
-            DWORD matrix[2];
-            queue_batch_at(i, &stage, matrix, &first, &last);
-            if (!water_mirrored(stage)) continue;
-            if (pass) {
-                device->lpVtbl->SetMatrix(device, matrix[0], (D3DMATRIX *)(game + 0x8b210));
-                device->lpVtbl->SetMatrix(device, matrix[1], (D3DMATRIX *)(game + 0x8b190));
-                continue;
+        for (UINT i = 0; i < tl_drawns; ++i) {
+            const TlDrawn *d = tl_drawn + i;
+            if (!d->buffer) continue;
+            if (!d->own) {
+                float view[16], projection[16];
+                water_matrices(d->stage, view, projection);
+                device->lpVtbl->SetMatrix(device, d->view, (D3DMATRIX *)view);
+                device->lpVtbl->SetMatrix(device, d->projection, (D3DMATRIX *)projection);
             }
-            puddle_matrices(puddle_now.n, stage == QUEUE_STAGE_SKY ? 0 : puddle_now.d, stage != QUEUE_STAGE_SKY, view, projection);
-            water_project(projection, &full, &part);
-            device->lpVtbl->SetMatrix(device, matrix[0], (D3DMATRIX *)view);
-            device->lpVtbl->SetMatrix(device, matrix[1], (D3DMATRIX *)projection);
-            for (UINT k = first; k < last; ++k) {
-                DWORD buffer, flags;
-                queue_buffer_at(k, &buffer, &flags);
-                if (buffer) device->lpVtbl->Execute(device, (IDirect3DExecuteBuffer *)(UINT_PTR)buffer, viewport, flags);
-            }
+            device->lpVtbl->Execute(device, d->buffer, viewport, d->flags);
+        }
+        for (UINT i = 0; i < tl_drawns; ++i) if (!tl_drawn[i].own) { /* and then their own again */
+            device->lpVtbl->SetMatrix(device, tl_drawn[i].view, (D3DMATRIX *)(game + 0x8b210));
+            device->lpVtbl->SetMatrix(device, tl_drawn[i].projection, (D3DMATRIX *)(game + 0x8b190));
         }
         device->lpVtbl->EndScene(device);
-        from.left = drawn.x1; from.top = drawn.y1; from.right = drawn.x2; from.bottom = drawn.y2;
-        hr = puddle_page.surface->lpVtbl->Blt(puddle_page.surface, &to, target, &from, DDBLT_WAIT, 0);
+        hr = puddle_page.surface->lpVtbl->Blt(puddle_page.surface, &water_now.to, target, &water_now.drawn, DDBLT_WAIT, 0);
         if (hr == DDERR_SURFACELOST) puddle_page.surface->lpVtbl->Restore(puddle_page.surface); /* after Alt+Tab: the next one */
         else if (hr < 0) puddle_smaller(hr);
     }
-    viewport->lpVtbl->SetViewport(viewport, &full);
+    viewport->lpVtbl->SetViewport(viewport, &water_now.full);
     viewport->lpVtbl->Clear(viewport, 1, &drawn, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER);
     device->lpVtbl->BeginScene(device);
     QueryPerformanceCounter(&end); QueryPerformanceFrequency(&each);
@@ -376,15 +403,23 @@ static double frame_us(LARGE_INTEGER a, LARGE_INTEGER b) {
 }
 static HRESULT __stdcall frame_execute(IDirect3DDevice *device, IDirect3DExecuteBuffer *buffer, IDirect3DViewport *viewport, DWORD flags) {
     LARGE_INTEGER begin, mirrored, end;
+    UINT was = profile_phase;
+    profile_phase = 2;
     QueryPerformanceCounter(&begin);
     mirrored = begin;
     if (!frame_begun) { frame_begun = TRUE; water_mirror(device, viewport); QueryPerformanceCounter(&mirrored); frame_mirror_us += frame_us(begin, mirrored); }
-    HRESULT hr = device->lpVtbl->Execute(device, buffer, viewport, flags);
+    profile_phase = 1;
+    UINT at = frame_at; /* the game's loop goes from the first of them to the last */
+    if (at >= 256 || distance_execute[at] != (DWORD)(UINT_PTR)buffer) for (at = 0; at < 256 && distance_execute[at] != (DWORD)(UINT_PTR)buffer; ++at) {}
+    frame_at = at + 1u;
+    if (at < 256 && queue_drawn[at]) buffer = queue_drawn[at];
+    HRESULT hr = flags ? device->lpVtbl->Execute(device, buffer, viewport, flags) : DD_OK; /* none: nothing of it is seen (tl_patch.c) */
     QueryPerformanceCounter(&end);
     frame_execute_us += frame_us(mirrored, end);
+    profile_phase = was;
     return hr;
 }
-static void frame_presented(void) { frame_begun = puddle_wanted = FALSE; queue_batch_clear(); }
+static void frame_presented(void) { frame_at = 0; for (UINT i = 0; i < 256; ++i) queue_drawn[i] = 0; frame_begun = puddle_wanted = tl_begun = water_now.on = FALSE; }
 #define RVA_frame_execute 0x5c445
 static const BYTE entry_frame_execute[6] = {0x8b, 0x18, 0x47, 0xff, 0x53, 0x20}; /* mov ebx,[eax]; inc edi; call [ebx+20h] */
 static BOOL frame_patched;
@@ -488,6 +523,13 @@ static BOOL puddle_frame(const BYTE *entry, RtVec3 moved) {
             for (UINT j = 0; j < 3; ++j) puddle_now.n[j] = n[0] * puddle_now.m[j] + n[1] * puddle_now.m[4 + j] + n[2] * puddle_now.m[8 + j];
             puddle_now.d = rv3_dot(up, rv3_sub(moved, puddle_now.at)) * (1.0f / 4096.0f) - (puddle_now.n[0] * puddle_now.m[12] + puddle_now.n[1] * puddle_now.m[13] + puddle_now.n[2] * puddle_now.m[14]);
         }
+        if (puddle_now.mirrors) {
+            UINT wide = 64, high = 64;
+            if (puddle_full.dwWidth < 64) { puddle_full.dwWidth = 640; puddle_full.dwHeight = 480; } /* (the first frame's: as it is) */
+            while (wide * PUDDLE_PER < puddle_full.dwWidth) wide *= 2;
+            while (high * PUDDLE_PER < puddle_full.dwHeight) high *= 2;
+            puddle_share[0] = (float)puddle_full.dwWidth / (float)(wide * PUDDLE_PER); puddle_share[1] = (float)puddle_full.dwHeight / (float)(high * PUDDLE_PER);
+        }
         puddle_wanted = FALSE;
         ++puddle_frames[puddle_now.mirrors ? 0 : 1];
         if (puddle_frames[0] + puddle_frames[1] >= 1000u) { wo_render_event("puddle_frames_mirrored", puddle_frames[0]); wo_render_event("puddle_page_wide", puddle_handle ? puddle_wide : 0); if (puddle_error < 0) wo_render_event("puddle_last_error", (DWORD)puddle_error); puddle_frames[0] = puddle_frames[1] = 0; } /* of a thousand */
@@ -541,7 +583,7 @@ static void puddle_queue(const BYTE *entry, const PuddleBatch *b, RtVec3 moved) 
                     if (t > rect[3]) rect[3] = t;
                 }
                 v->reserved = PUDDLE_FRAME_TAG;
-                v->u = light_clamp(u, 0.001f, 0.999f); v->v = light_clamp(t, 0.001f, 0.999f);
+                v->u = light_clamp(u, 0.004f, 0.996f) * puddle_share[0]; v->v = light_clamp(t, 0.004f, 0.996f) * puddle_share[1];
                 v->color = kills | (track_grey(shows * 255.0f) & 0xffffffu);
                 continue;
             }

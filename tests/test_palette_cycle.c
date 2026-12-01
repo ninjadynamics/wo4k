@@ -209,7 +209,14 @@ static void __attribute__((noinline)) test_palette_cycle(BYTE *image){
     UiHdPage saved_page=ui_hd_pages[5],saved_opaque=ui_hd_opaque_pages[5];
     ui_hd_pages[5]=(UiHdPage){.surface=(IDirectDrawSurface *)&keyed,.width=512};
     ui_hd_opaque_pages[5]=(UiHdPage){.surface=(IDirectDrawSurface *)&opaque,.width=512};
+    palette_cycle_seen=ui_present_serial;
     palette_cycle_present();if(cycle_locks)ExitProcess(284);
+    { /* Out of sight it is left: what was turned is painted when it is seen again. */
+        DWORD seen=palette_cycle_seen;BOOL turned=palette_cycle.turned;
+        palette_cycle.turned=TRUE;palette_cycle_seen=ui_present_serial-10u;
+        palette_cycle_present();if(cycle_locks || !palette_cycle.turned)ExitProcess(754);
+        palette_cycle.turned=turned;palette_cycle_seen=seen;
+    }
     palette_cycle_turn();palette_cycle_turn();palette_cycle_present();
     if(cycle_turns!=2 || cycle_locks!=2 || cycle_unlocks!=2 || cycle_lock_order[0]!=0 || cycle_lock_order[1]!=1)ExitProcess(286);
     for(UINT i=0;i<2;++i)if(cycle_lock_rect[i].left!=128 || cycle_lock_rect[i].top!=256 || cycle_lock_rect[i].right!=144 || cycle_lock_rect[i].bottom!=260)ExitProcess(286);

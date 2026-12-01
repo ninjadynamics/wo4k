@@ -18,8 +18,8 @@ static float shadow_expansion=0.12f;
 static LitVertex shadow_vertices[SHADOW_MAX_VERTICES*SHADOW_LAYERS];
 static ShadowTriangle shadow_triangles[23][30*SHADOW_LAYERS];
 static ShadowList shadow_lists[23];
-static BYTE shadow_instructions[131072];
-static DWORD shadow_draws,shadow_material_batches;
+static DWORD shadow_draws;
+static volatile LONG shadow_material_batches;
 static BYTE shadow_render_ships[15*240];
 
 static BOOL soften_shadow(void **vertices,int *count,void **triangles) {
@@ -216,12 +216,11 @@ static BOOL ship_filter(BYTE *out,UINT *written,UINT capacity,UINT filter,BOOL h
     if(*written>capacity || capacity-*written<4+states*8)return FALSE;
     BYTE *p=out+*written;p[0]=8;p[1]=8;*(WORD *)(p+2)=(WORD)states;
     *(DWORD *)(p+4)=18;*(DWORD *)(p+8)=filter;
-    /* SPECULARENABLE, which the game leaves off: the track's light layer only. */
+    /* SPECULARENABLE, which the game leaves off: the track's light layer and the hulls'. */
     if(hull){*(DWORD *)(p+12)=29;*(DWORD *)(p+16)=sheen;}
     *written+=4+states*8;return TRUE;
 }
 static const UINT ps1_invert_values[6]={1,10,1,2,0,1};
-static WORD ps1_white_indices[16384];
 static UINT ps1_white_vertices(BYTE *buffer,UINT count,UINT capacity,WORD *indices){
     if(count>16384 || capacity>65535 || count>capacity)return 0;
     if(buffer==vertex_kind_of && !(vertex_kind_mask&1u<<8))return count; /* none */
@@ -256,8 +255,8 @@ static BOOL emit_world_reset(BYTE *output,UINT *written,UINT capacity) {
 }
 /* A rewrite that cannot complete leaves the buffer native: its effect
  * triangles then draw with the game's opaque state. Counted per second. */
-static DWORD effect_rewrite_failures;
-static UINT effect_rewrite_failed(void){++effect_rewrite_failures;return 0;}
+static volatile LONG effect_rewrite_failures;
+static UINT effect_rewrite_failed(void){InterlockedIncrement(&effect_rewrite_failures);return 0;}
 /* A list of the game's is a page's triangles, one entry after another, and an entry's layers
  * are entries: road mirrored, road, light, and the next section's the same. Drawn as they come
  * that is a draw, half a dozen states and two pages for every one of them, eighteen hundred
@@ -265,16 +264,14 @@ static UINT effect_rewrite_failed(void){++effect_rewrite_failures;return 0;}
  * what is solid may go by layers instead: what lies on a surface is drawn only where that is
  * the nearest there is, whether the others were drawn before it or after. Within a layer the
  * triangles keep their order; a list with anything else in it keeps it whole. */
-static BOOL layers_grouped;            /* the batch is of such: distance_patch.c */
 #define LAYER_RANKS 13u
 static const BYTE layer_rank[KIND_OVER+1]={ /* from 1; 0: of no known order */
     [KIND_NONE]=1,[KIND_MIRROR]=2,[KIND_MIRROR2]=3,[KIND_CLOUD]=4,[KIND_GLOSS]=5,[KIND_OVER]=6,
-    [KIND_LIGHT]=7,[KIND_DAMP]=8,[KIND_DENT]=9,[KIND_BUMP]=10,[KIND_SHEEN]=11,[KIND_LAMP]=12,[KIND_RAIL]=13};
-static BYTE layer_triangles[65536*8],layer_kind[65536];
+    [KIND_LIGHT]=7,[KIND_DAMP]=8,[KIND_SHEEN]=9,[KIND_LAMP]=10,[KIND_RAIL]=11,[KIND_DENT]=12,[KIND_BUMP]=13}; /* as they are queued: track_plan_order, and scenery after it */
 /* The list by layers, or 0 when it is so already, or must not be. */
 static const BYTE *group_layers(const BYTE *triangles,UINT n,const BYTE *vertices,UINT count) {
     UINT at[LAYER_RANKS+1],last=0;BOOL turns=FALSE;
-    if(n<2 || n>65535)return 0;
+    if(n<2 || n>LAYER_MOST)return 0;
     for(UINT i=0;i<=LAYER_RANKS;++i)at[i]=0;
     for(UINT i=0;i<n;++i) {
         UINT kind=effect_triangle_kind(triangles+i*8,vertices,count,FALSE),rank=kind<=KIND_OVER?layer_rank[kind]:0;
@@ -395,12 +392,12 @@ static UINT rewrite_effect_material_ps1(const BYTE *input,UINT length,BYTE *outp
                     UINT run=(last-first)*8;DWORD own=kind==KIND_LIGHT?lm_handle:(kind==KIND_CLOUD || kind==KIND_DAMP?cloud_handle:(kind>=KIND_RING?ring_handle:(kind==KIND_RAIL?rough_handle:(kind==KIND_PUDDLE?water_handle:(kind==KIND_PUDDLE_FRAME?puddle_handle:(kind==KIND_GLOSS?mat_gloss_handle(texture):(kind==KIND_LAMP?mat_lamp_handle(texture):(kind>=KIND_BUMP?ship_relief_handle(texture):ref_handle))))))));
                     static const UINT *const layer[15]={scene_light_values,mirror_values,mirror2_values,mirror_cloud_values,mirror_gloss_values,mirror_gloss_values,puddle_values,puddle_frame_values,light_screen_values,light_screen_values,ship_mirror_values,mirror_gloss_values,ship_mirror_values,mirror_gloss_values,light_screen_values};
                     if(own){
-                        if(!ps1_texture_state(output,&written,capacity,own) || !ship_filter(output,&written,capacity,kind>=KIND_CLOUD && kind!=KIND_SHEEN && kind!=KIND_PUDDLE && kind!=KIND_PUDDLE_FRAME && kind!=KIND_RAIL?6:2,FALSE,FALSE) ||
+                        if(!ps1_texture_state(output,&written,capacity,own) || !ship_filter(output,&written,capacity,kind>=KIND_CLOUD && kind!=KIND_SHEEN && kind!=KIND_PUDDLE && kind!=KIND_PUDDLE_FRAME && kind!=KIND_RAIL?6:2,kind==KIND_RAIL,kind==KIND_RAIL) ||
                            !emit_material(output,&written,capacity,effective,layer[kind-KIND_LIGHT]) ||
                            written+4+run>capacity)return effect_rewrite_failed();
                         output[written]=3;output[written+1]=8;*(WORD *)(output+written+2)=(WORD)(last-first);
                         copy(output+written+4,triangle,run);written+=4+run;
-                        if(!ship_filter(output,&written,capacity,filter,FALSE,FALSE) ||
+                        if(!ship_filter(output,&written,capacity,filter,kind==KIND_RAIL,FALSE) ||
                            !ps1_texture_state(output,&written,capacity,texture))return effect_rewrite_failed();
                     }
                     touched=TRUE;first=last;continue;
@@ -410,12 +407,12 @@ static UINT rewrite_effect_material_ps1(const BYTE *input,UINT length,BYTE *outp
                     DWORD own=kind==9?ship_sky_handle:(kind==17?ship_studio_handle:(kind>=15?ship_icon_handle:(kind==13?ship_glass_handle(texture):ship_metal_handle(texture))));
                     if(own){
                         UINT run=(last-first)*8;
-                        if(!ps1_texture_state(output,&written,capacity,own) || !ship_filter(output,&written,capacity,6,FALSE,FALSE) ||
+                        if(!ps1_texture_state(output,&written,capacity,own) || !ship_filter(output,&written,capacity,6,kind==10,kind==10) ||
                            !emit_material(output,&written,capacity,effective,kind==9?ship_mirror_values:(kind==10 || kind==13 || kind>=16?ps1_add_values:ship_hull_values)) ||
                            written+4+run>capacity)return effect_rewrite_failed();
                         output[written]=3;output[written+1]=8;*(WORD *)(output+written+2)=(WORD)(last-first);
                         copy(output+written+4,triangle,run);written+=4+run;
-                        if(!ship_filter(output,&written,capacity,filter,FALSE,FALSE) ||
+                        if(!ship_filter(output,&written,capacity,filter,kind==10,FALSE) ||
                            !ps1_texture_state(output,&written,capacity,texture))return effect_rewrite_failed();
                     }
                     touched=TRUE;first=last;continue;
@@ -470,42 +467,54 @@ static void flash_vertices(BYTE *vertices,UINT count) {
         for(UINT q=0;q<3;++q)c[q]=(BYTE)(v[q]<0?0:(v[q]>255?255:v[q]));
     }
 }
-static void __cdecl finish_transform(void) {
-    BYTE fading=game[0x519290];BOOL flashed=FALSE;
-    {
-        BYTE *start=*(BYTE **)(game+0x53f1a0),*end=*(BYTE **)(game+0x631d54);
-        BYTE *buffer=*(BYTE **)(game+0x53f190);
-        UINT size=*(UINT *)(game+0xc8610);
-        UINT count=*(UINT *)(game+0x631d50);
-        if(buffer && start && end>=start && start>=buffer && end<buffer+size && count<=(UINT)(start-buffer)/32) {
-            UINT capacity=(UINT)(buffer+size-start);
-            if(capacity>sizeof(shadow_instructions))capacity=sizeof(shadow_instructions);
-            /* Leave the native epilogue four bytes for D3DOP_EXIT. */
-            vertex_kinds_begin(buffer,count);
-            UINT augmented=ps1_white_vertices(buffer,count,(UINT)(start-buffer)/32,ps1_white_indices);
-            UINT rewritten=capacity>4?rewrite_effect_material_ps1(start,(UINT)(end-start),shadow_instructions,capacity-4,
-                shadows_active?((DWORD *)(game+0xc7910))[15]:0,shadows_active?((DWORD *)(game+0xc7910))[16]:0,
-                buffer,count,FALSE,augmented>count?ps1_white_indices:0):0;
-            if(rewritten) {
-                copy(start,shadow_instructions,rewritten);
-                *(BYTE **)(game+0x631d54)=start+rewritten;
-                if(augmented>count) { /* the white ones have no tags */
-                    for(UINT i=count;i<augmented;++i)vertex_kind[i]=KIND_NONE;
-                    count=augmented;*(UINT *)(game+0x631d50)=count;
-                }
-                if(!(shadow_material_batches++%60000))wo_render_event("render_soft_shadow_batches",shadow_material_batches);
-            }
-            /* Classify the final material states, before effect tags are cleared. */
-            scene_lighting_finish();
-            if(fading && *(DWORD *)(game+0x8ace0)){flash_vertices(buffer,count);flashed=TRUE;}
-            hd_world_finish();
-            if(vertex_kind_of)vertex_kinds_clear(buffer);
-            else {clear_effect_tags(buffer,count,FALSE);rt_clear_baked_tags(buffer,count);}
+/* All that is done to a world buffer before it is drawn. Of nothing but the buffer, and what
+ * stays as it is while a frame is made: whoever's thread it is on (tl_patch.c). */
+static void finish_chain(Finishing *f,const FinishHow *how) {
+    UINT capacity=(UINT)(f->buffer+f->size-f->start);
+    if(capacity>sizeof(shadow_instructions))capacity=sizeof(shadow_instructions);
+    layers_grouped=how->grouped;
+    /* Leave the native epilogue four bytes for D3DOP_EXIT. */
+    vertex_kinds_begin(f->buffer,f->count);
+    UINT augmented=ps1_white_vertices(f->buffer,f->count,(UINT)(f->start-f->buffer)/32,ps1_white_indices);
+    UINT rewritten=capacity>4?rewrite_effect_material_ps1(f->start,(UINT)(f->end-f->start),shadow_instructions,capacity-4,
+        how->handle15,how->handle16,f->buffer,f->count,FALSE,augmented>f->count?ps1_white_indices:0):0;
+    layers_grouped=FALSE;
+    if(rewritten) {
+        copy(f->start,shadow_instructions,rewritten);
+        f->end=f->start+rewritten;
+        if(augmented>f->count) { /* the white ones have no tags */
+            for(UINT i=f->count;i<augmented;++i)vertex_kind[i]=KIND_NONE;
+            f->count=augmented;
         }
+        if(!((InterlockedIncrement(&shadow_material_batches)-1)%60000))wo_render_event("render_soft_shadow_batches",(DWORD)shadow_material_batches);
     }
+    /* Classify the final material states, before effect tags are cleared. */
+    if(how->graded)scene_lighting_grade(f);
+    if(how->flash)flash_vertices(f->buffer,f->count);
+    ui_hd_finish_filled(f);
+    if(vertex_kind_of)vertex_kinds_clear(f->buffer);
+    else {clear_effect_tags(f->buffer,f->count,FALSE);rt_clear_baked_tags(f->buffer,f->count);}
+}
+static void __cdecl finish_transform(void) {
+    BYTE fading=game[0x519290];BOOL flashed=FALSE;UINT was=profile_phase;
+    UINT index=*(UINT *)(game+0x8f8dc);
+    Finishing f={*(BYTE **)(game+0x53f190),*(BYTE **)(game+0x53f1a0),*(BYTE **)(game+0x631d54),*(UINT *)(game+0xc8610),*(UINT *)(game+0x631d50)};
+    profile_phase=6;
+    if(f.buffer && f.start && f.end>=f.start && f.start>=f.buffer && f.end<f.buffer+f.size && f.count<=(UINT)(f.start-f.buffer)/32) {
+        FinishHow how={shadows_active?((DWORD *)(game+0xc7910))[15]:0,shadows_active?((DWORD *)(game+0xc7910))[16]:0,
+            scene_lighting_wanted(),fading && *(DWORD *)(game+0x8ace0),layers_grouped};
+        /* (the game's own sums, of a fade, are done to what it transforms) */
+        if((!fading || how.flash) && tl_defer(&f,&how)){profile_phase=was;return;}
+        finish_chain(&f,&how);
+        layers_grouped=how.grouped;
+        *(BYTE **)(game+0x631d54)=f.end;*(UINT *)(game+0x631d50)=f.count;
+        flashed=how.flash;
+    }
+    profile_phase=was;
     if(flashed)game[0x519290]=0;
     old_finish_transform();
     if(flashed)game[0x519290]=fading;
+    tl_finished(index);
 }
 static void initialize_shadows(const WCHAR *settings) {
     if(!equal(game+RVA_finish_transform,entry_finish_transform,sizeof(entry_finish_transform)))return;

@@ -12,6 +12,8 @@ WritePrivateProfileStringW@16
 GetEnvironmentVariableW@12
 VirtualAlloc@16
 VirtualFree@12
+TlsAlloc@0
+TlsSetValue@8
 ReadFile@20
 GetFileSizeEx@8
 VirtualProtect@16

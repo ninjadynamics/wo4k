@@ -14,10 +14,10 @@ static void test_profile_sampler(void) {
     DWORD kind;
     profile.own=profile_base((const void *)profile_run,&kind);
     DWORD at=(DWORD)(UINT_PTR)profile_test_spin;
-    profile_add(at);profile_add(at);profile_add((DWORD)(UINT_PTR)GetProcAddress(GetModuleHandleW(L"kernel32.dll"),"Sleep"));
+    profile_add(at,0);profile_add(at,0);profile_add(at,3);profile_add((DWORD)(UINT_PTR)GetProcAddress(GetModuleHandleW(L"kernel32.dll"),"Sleep"),0);
     UINT mine=0,others=0,places=0;
-    for(UINT i=0;i<PROFILE_SLOTS;++i)if(profile.slot[i].hits){++places;if(profile.slot[i].key==((at&~63u)|1u))mine+=profile.slot[i].hits;else if(!(profile.slot[i].key&1))others+=profile.slot[i].hits;}
-    if(places!=2 || mine!=2 || others!=1)ExitProcess(694);
+    for(UINT i=0;i<PROFILE_SLOTS;++i)if(profile.slot[i].hits){++places;if(profile.slot[i].key==((at&~63u)|1u))mine+=profile.slot[i].hits;else if(profile.slot[i].key==((at&~63u)|7u)){if(profile.slot[i].hits!=1)ExitProcess(694);}else if(!(profile.slot[i].key&1))others+=profile.slot[i].hits;}
+    if(places!=3 || mine!=2 || others!=1)ExitProcess(694);
     for(UINT i=0;i<PROFILE_SLOTS;++i)profile.slot[i].key=profile.slot[i].hits=0;
     (void)profile_test_spin;
 }

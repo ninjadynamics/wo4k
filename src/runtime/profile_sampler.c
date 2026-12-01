@@ -2,9 +2,10 @@
  * where it is. For finding what a frame's time goes to; nothing of it runs, or is made, unless
  * there is a file profile.txt in the game's folder. Every ten seconds of racing the places it
  * was at most are logged, by the sixteenth of a kilobyte for the game and for this mod (the
- * addresses are looked up in wohr.map), and by the module for the others. */
+ * addresses are looked up in wohr.map), and by the module for the others; and by what the frame
+ * is at (profile_phase). */
 #define PROFILE_SLOTS 2048u
-#define PROFILE_SHOWN 48u
+#define PROFILE_SHOWN 96u
 typedef struct ProfileSlot { DWORD key, hits; } ProfileSlot; /* key: the address's module, or in it */
 static struct {
     HANDLE thread, timer;
@@ -25,10 +26,11 @@ static BYTE *profile_base(const void *at, DWORD *kind) {
     *kind = m.Type;
     return (BYTE *)m.AllocationBase;
 }
-static void profile_add(DWORD at) {
+static void profile_add(DWORD at, UINT phase) {
     DWORD kind;
     BYTE *base = profile_base((const void *)(UINT_PTR)at, &kind);
     DWORD key = base == game || base == profile.own ? (at & ~63u) | 1u : (DWORD)(UINT_PTR)base;
+    key |= (phase & 7u) << 1;
     for (UINT n = 0, i = (key >> 6) * 2654435761u >> 21; n < PROFILE_SLOTS; ++n, i = (i + 1) % PROFILE_SLOTS) {
         if (profile.slot[i].key != key && profile.slot[i].hits) continue;
         profile.slot[i].key = key;
@@ -48,8 +50,9 @@ static DWORD WINAPI profile_run(void *unused) {
         context.ContextFlags = CONTEXT_CONTROL;
         if (profile.suspend(profile.thread) == (DWORD)-1) return 0;
         BOOL known = profile.context(profile.thread, &context);
+        UINT phase = profile_phase;
         profile.resume(profile.thread);
-        if (known && !profile.held) { ++profile.samples; profile_add(context.Eip); }
+        if (known && !profile.held) { ++profile.samples; profile_add(context.Eip, phase); }
     }
 }
 static void profile_start(void) {
@@ -105,6 +108,7 @@ static void profile_report(void) {
         char name[48], *out = name;
         const char *as = "profile_at_";
         while (*as) *out++ = *as++;
+        *out++ = (char)('0' + (key >> 1 & 7u)); *out++ = '_';
         if (key & 1) {
             DWORD of_mod = at - (DWORD)(UINT_PTR)profile.own, of_game = at - (DWORD)(UINT_PTR)game;
             BOOL mine = of_mod < of_game;
@@ -113,7 +117,7 @@ static void profile_report(void) {
             while (*as) *out++ = *as++;
             for (int s = 20; s >= 0; s -= 4) *out++ = "0123456789abcdef"[rva >> s & 15];
             *out = 0;
-        } else if (key) profile_name((const BYTE *)(UINT_PTR)key, out);
+        } else if (at) profile_name((const BYTE *)(UINT_PTR)at, out);
         else { *out++ = '-'; *out = 0; }
         wo_render_event(name, profile.slot[best].hits);
         profile.slot[best].hits = 0;

@@ -245,7 +245,9 @@ static int __cdecl refresh_present(void) {
     }
     title_overlay_present();
     if(race && !*(UINT *)(game+0x8f8dc))++pacing_empty;
+    profile_phase=3;
     int result=old_refresh_present();QueryPerformanceCounter(&end);
+    profile_phase=0;
     frame_presented();
     ui_hd_presented();
     screenshot_poll();
@@ -521,6 +523,7 @@ static int __cdecl __attribute__((noinline)) refresh_clock(int unused) {
     LARGE_INTEGER now;QueryPerformanceCounter(&now);
     double delta=(double)(now.QuadPart-refresh_last_time.QuadPart)/(double)refresh_frequency.QuadPart;
     refresh_last_time=now;
+    autopilot_frame((float)delta);
     if(scene_light_capture)delta=0; /* held still: no step is scheduled */
     /* The loop has consumed the steps scheduled LAST time. Its completed
      * poses therefore belong to the previous clock phase. Advancing the clock

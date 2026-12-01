@@ -1838,7 +1838,7 @@ static void rt_light_ship_entry(const BYTE *object, int before) {
     int scn_i = rt_scn_find(object);
     if (scn_i >= 0) {
         scn_ref = rt_scn_objs + scn_i;
-        if (scn_ref->is_translucent || !skel || (scn_ref->is_sign && !scn_ref->prop)) return;
+        if (scn_ref->is_translucent || !skel) return;
         BOOL still = !scn_ref->has_super && equal(scn_ref->baked_skel, skel, 18) && equal(scn_ref->baked_skel + 18, skel + 0x14, 12), child = FALSE;
         if (!still) {
             if (!rt_skeleton_matrix(obj_m, skel, 0)) return;
@@ -1853,6 +1853,7 @@ static void rt_light_ship_entry(const BYTE *object, int before) {
                 child = diff < 1e-4f; /* unmoved child-skeleton scenery */
             }
         }
+        if (scn_ref->is_sign && !scn_ref->prop && (still || child)) return; /* (one that turns has a frame of metal) */
         /* What moves, or is there to, is metal as the ships are; a sign's boards stay their own light. */
         int metal = scn_ref->prop || (!still && !child) ? prop_metal_draw(before, object, scn_ref, skel, src_v, vc) : 0;
         if (metal == 1 || scn_ref->is_sign) return;
