@@ -894,8 +894,8 @@ static BOOL ship_shade_point(ShipShade *s, const ShipMesh *m, UINT v, LitVertex 
         lit = _mm_add_ps(lit, _mm_mul_ps(rgb, _mm_set1_ps(spec)));
         from_light = rv3_add(from_light, rv3_mul(to, k->rgb[1] * e * (k->sun ? 1.0f : 0.7f)));
         if (glass) { /* a pane's own: small and bright */
-            float g2 = 1.0f - nh * nh * (1.0f - 0.0035f);
-            float shine = ndl * (0.0035f * 0.318310f / (g2 * g2)) * 0.0030f * e * s->shine;
+            float g2 = 1.0f - nh * nh * (1.0f - 0.03f); /* (broad enough that the panels' points all see it come and go together: no flicker) */
+            float shine = ndl * (0.03f * 0.318310f / (g2 * g2)) * 0.0055f * e * s->shine;
             pane = _mm_add_ps(pane, _mm_mul_ps(rgb, _mm_set1_ps(shine)));
         }
     }
@@ -985,11 +985,11 @@ static BOOL ship_shade_point(ShipShade *s, const ShipMesh *m, UINT v, LitVertex 
         mirror->v = 0.5f + 0.5f * light_clamp(R.z, -1, 1);
     }
     if (glass) {
-        float sky[3], g = 1.0f - ndv, fresnel = 0.10f + 0.90f * g * g * g * g, up = light_smoothstep(-0.25f, 0.35f, R.y);
+        float sky[3], g = 1.0f - ndv, fresnel = 0.18f + 0.82f * g * g * g * g, up = light_smoothstep(-0.25f, 0.35f, R.y);
         ship_sky_at(R.x, R.z, sky);
-        __m128 there = _mm_add_ps(_mm_mul_ps(_mm_mul_ps(_mm_mul_ps(rgb_load(sky), tint), _mm_set1_ps(up)), _mm_set1_ps(0.36f)), _mm_mul_ps(env, _mm_set1_ps(0.09f)));
+        __m128 there = _mm_add_ps(_mm_mul_ps(_mm_mul_ps(_mm_mul_ps(rgb_load(sky), tint), _mm_set1_ps(up)), _mm_set1_ps(0.54f)), _mm_mul_ps(env, _mm_set1_ps(0.10f))); /* glass: more of the sky than paint gives back; of the track rushing by, little, or it flickers */
         over = _mm_sub_ps(ship_shown_rgb(_mm_add_ps(_mm_mul_ps(_mm_set1_ps(fresnel), there), pane)), _mm_set1_ps(0.05f));
-        over = _mm_min_ps(_mm_max_ps(over, _mm_setzero_ps()), _mm_set1_ps(0.85f));
+        over = _mm_min_ps(_mm_max_ps(over, _mm_setzero_ps()), _mm_set1_ps(0.95f));
         *glass = *hull;
         glass->specular = 0;
         glass->reserved = SHIP_GLASS_TAG;

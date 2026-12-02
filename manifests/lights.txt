@@ -84,6 +84,12 @@ lamp S22 19.2 190
 photo 1
 
 [nrace04] phenitia_park
+round 1
+shade 0.90 0.96 1.14
+outside 0.20
+darker 0.25
+lighter 0.15
+cone 0.012
 form 0.80
 tint 0.20
 dim 0.14

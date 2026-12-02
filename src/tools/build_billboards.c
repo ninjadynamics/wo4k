@@ -675,7 +675,7 @@ static WoJson *board_record(const Track *track, const Object *object, int object
 
 /* The boards among one object's faces drawn with one picture. */
 static bool object_boards(const Track *track, const Object *object, int object_index, int texture,
-                          Pictures *pictures, const char *assets, const char *output,
+                          int split, Pictures *pictures, const char *assets, const char *output,
                           WoJson *boards, WoError *error) {
     int faces[64];
     int count = 0;
@@ -773,6 +773,36 @@ static bool object_boards(const Track *track, const Object *object, int object_i
             sizes[i] = 1;
         }
         group_count = count;
+    }
+    if (!group_count && split && count <= 16) {
+        /* Several boards in one object (front and back, upper and lower panels) whose picture
+         * is a board elsewhere on the track: each face showing the whole picture is a board
+         * (those showing a part of it are left). A wall tiled with a picture that is nowhere
+         * a board is not asked. */
+        /* In their order, a face at a time, until together they show the whole picture: a
+         * board cut into panels, the next board after it. */
+        double area = 0;
+        int open = -1;
+        for (int i = 0; i < count; i++) {
+            const Face *face = &object->faces[faces[i]];
+            int fu0 = 255, fu1 = 0, fv0 = 255, fv1 = 0;
+            for (int c = 0; c < face->corners; c++) {
+                fu0 = face->u[c] < fu0 ? face->u[c] : fu0; fu1 = face->u[c] > fu1 ? face->u[c] : fu1;
+                fv0 = face->v[c] < fv0 ? face->v[c] : fv0; fv1 = face->v[c] > fv1 ? face->v[c] : fv1;
+            }
+            if (open < 0) { open = group_count++; sizes[open] = 0; area = 0; }
+            groups[open][sizes[open]++] = faces[i];
+            area += (double)(fu1 - fu0 + 1) * (fv1 - fv0 + 1);
+            if (area >= 0.97 * picture->width * picture->height) open = -1; /* (the panels of one board add up to all of it) */
+        }
+        if (open >= 0) --group_count; /* (a part of one, left) */
+        bool named = (object->name[0] | 32) == 'b' && (object->name[1] | 32) == 'o' && (object->name[2] | 32) == 'a' && (object->name[3] | 32) == 'r' && (object->name[4] | 32) == 'd';
+        if (split == 2 && !named) group_count = 0; /* (a picture laid out nowhere: only on what its makers named a board) */
+        if (split == 2) { /* of a picture not laid out anywhere: only boards cut into panels, never a wall's tiles */
+            int kept = 0;
+            for (int g = 0; g < group_count; g++) if (sizes[g] > 1) { memmove(groups[kept], groups[g], sizeof(groups[g])); sizes[kept++] = sizes[g]; }
+            group_count = kept <= 3 ? kept : 0; /* (a few boards in one object; more is a wall) */
+        }
     }
     for (int g = 0; g < group_count; g++) {
         Mapping map;
@@ -1034,6 +1064,8 @@ bool build_billboards(const char *game, const char *output, const char *assets, 
         wo_json_put_str(tracks, TRACK_NAMES[t][0], TRACK_NAMES[t][1]);
         snprintf(track.sheet, sizeof(track.sheet), "nrace%02u.tga", (unsigned)(t + 1));
         WoJson *found = wo_json_new_array();
+        static bool board_picture[4096];
+        memset(board_picture, 0, sizeof(board_picture));
         ok = found != NULL;
         for (int o = 0; ok && o < track.scene.count; o++) {
             const Object *object = &track.scene.objects[o];
@@ -1052,8 +1084,49 @@ bool build_billboards(const char *game, const char *output, const char *assets, 
                     continue;
                 }
                 seen[seen_count++] = texture;
-                ok = object_boards(&track, object, o, texture, &pictures, assets, output, found,
+                ok = object_boards(&track, object, o, texture, 0, &pictures, assets, output, found,
                                    error);
+            }
+        }
+        /* The pictures of boards laid out already: where one of them shows elsewhere, it is
+         * to be laid out there too. */
+        {
+            WoJson *chosen = NULL;
+            if (wo_is_file("manifests/billboard-layout.json") &&
+                wo_read_json("manifests/billboard-layout.json", 16u << 20, &chosen, NULL)) {
+                const WoJson *entries = wo_json_get(wo_json_get(chosen, "tracks"), TRACK_NAMES[t][0]);
+                for (size_t k = 0; k < wo_json_length(entries); k++) {
+                    const WoJson *entry = wo_json_at(entries, k);
+                    int oi = (int)wo_json_int(entry, "object", -1), fi = wo_json_as_int(wo_json_at(wo_json_get(entry, "faces"), 0), -1);
+                    if (oi >= 0 && oi < track.scene.count && fi >= 0 && fi < track.scene.objects[oi].face_count) {
+                        int tx = track.scene.objects[oi].faces[fi].texture;
+                        if (tx >= 0 && tx < 4096) board_picture[tx] = true;
+                    }
+                }
+            }
+            wo_json_free(chosen);
+        }
+        /* Then the objects whose faces show such a picture over and over, board by board. */
+        for (int o = 0; ok && o < track.scene.count; o++) {
+            const Object *object = &track.scene.objects[o];
+            int seen[512];
+            int seen_count = 0;
+            for (int f = 0; ok && f < object->face_count; f++) {
+                int texture = object->faces[f].texture;
+                bool done = texture < 0 || texture >= 4096;
+                for (int i = 0; !done && i < seen_count; i++) {
+                    done = seen[i] == texture;
+                }
+                if (done || seen_count == 512) {
+                    continue;
+                }
+                seen[seen_count++] = texture;
+                WoJson *more = wo_json_new_array();
+                ok = more && object_boards(&track, object, o, texture, 0, &pictures, assets, output, more, error);
+                if (ok && wo_json_length(more) == 0) {
+                    ok = object_boards(&track, object, o, texture, board_picture[texture] ? 1 : 2, &pictures, assets, output, found, error);
+                }
+                wo_json_free(more);
             }
         }
         merge_into(boards, found);

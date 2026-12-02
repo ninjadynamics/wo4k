@@ -325,6 +325,7 @@ static void lm_agree(void) {
 /* Corners that meet share their normal, unless they meet at an edge, and their sky. */
 static float lm_round; /* 0..1 how far what nature made is round, whatever its faces are: rock, stone, snow */
 enum { LM_GROUND = 1, LM_BENT = 2 }; /* what nature made; boards bent round a curve */
+static BOOL lb_green(const LmFace *f); /* light_bake.c */
 static BYTE lm_natural(const LmFace *f) {
     if (lm_round <= 0 || f->object == 0xffff || f->slot >= SHIP_SLOTS || !ship_page_source[f->slot].known) return 0;
     float u = 0, v = 0;
@@ -332,7 +333,8 @@ static BYTE lm_natural(const LmFace *f) {
     const char *name = materials[mat_at(track_page_slot(ship_page_source[f->slot].name), ship_page_source[f->slot].page, u, v)].name;
     if ((name[0] == 'r' && name[1] == 'o') || (name[0] == 's' && (name[1] == 'n' || (name[1] == 't' && name[2] == 'o'))) || (name[0] == 'a' && name[2] == 'h')) return LM_GROUND; /* rock*, snow, stone, ash */
     if (name[0] == 'f' && name[1] == 'o') return LM_GROUND; /* foliage without holes: grass */
-    return name[0] == 'w' && name[1] == 'o' ? LM_BENT : 0;
+    if (name[0] == 'w' && name[1] == 'o') return LM_BENT;
+    return lb_green(f) ? LM_GROUND : 0; /* grass, however its picture is listed: a mound of it is ground */
 }
 /* A flat face of a round thing that itself turns away from the sun is in its own way, however far
  * round it the thing still faces the sun: a big one, at the top of a ridge, was one black wedge.

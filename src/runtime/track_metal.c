@@ -18,7 +18,8 @@
 #define TRACK_LIGHT_FAR 60000.0f
 #endif
 #define TRACK_DAY_SKY 0.48f
-#define TRACK_FLARE_REACH 1500.0f /* how far a ship's exhaust lights the track */
+#define TRACK_FLARE_MORE 1.25f /* an exhaust's light on what is round it: so much further and stronger (the glow itself is as it was) */
+#define TRACK_FLARE_REACH (1500.0f * TRACK_FLARE_MORE) /* how far a ship's exhaust lights the track */
 #define TRACK_SECTIONS 1024u
 #define TRACK_NO_SECTION 0xffffu
 #define TRACK_GRID 9u
@@ -283,7 +284,7 @@ static BOOL track_metal_begin(void) {
         level *= 1.0f - light_smoothstep(9000.0f, 14000.0f, far_off);
         if (level < 0.01f || track_flares >= 6) continue;
         track_flare[track_flares].at = p;
-        track_flare[track_flares++].level = level;
+        track_flare[track_flares++].level = level * TRACK_FLARE_MORE;
     }
     return track_metal_frame = TRUE;
 }
@@ -418,7 +419,7 @@ static __attribute__((flatten)) void track_shade(TrackPoint *t, const TrackLight
         RtVec3 H = track_unit(rv3_add(to, V));
         float nl = 0.25f + 0.75f * light_clamp((rv3_dot(N, to) + 0.30f) / 1.30f, 0, 1), nh = rv3_dot(N, H);
         if (nh < 0) nh = 0;
-        float e1 = 1.0f - nh * nh * (1.0f - 0.08f), near_by = edge * edge / (1.0f + f2 * (1.0f / (330.0f * 330.0f)));
+        float e1 = 1.0f - nh * nh * (1.0f - 0.08f), near_by = edge * edge / (1.0f + f2 * (1.0f / (330.0f * 330.0f * TRACK_FLARE_MORE * TRACK_FLARE_MORE)));
         float k = track_flare[i].level * near_by * nl, s = track_flare[i].level * near_by * 0.08f / (e1 * e1) * fresnel * 0.35f;
         for (UINT q = 0; q < 3; ++q) {
             l[q] += ship_exhaust_rgb[q] * k * 2.2f; /* on the paint, as any light */
@@ -757,7 +758,7 @@ static void track_far_layers(BYTE *entry, UINT face_start, UINT face_count, RtVe
  * patches of their own over the road's points, close together under the nozzle, so it has
  * a shape however coarse the road is cut. They lie a hair nearer the eye, which is where
  * the points' own space begins. */
-#define TRACK_POOL_REACH 1150.0f
+#define TRACK_POOL_REACH (1150.0f * TRACK_FLARE_MORE)
 #define TRACK_POOL_CELLS 10u  /* on the face it is over; */
 #define TRACK_POOL_AROUND 6u  /* on those beside that */
 static RtVec3 track_surface(const RtVec3 *c, const float (*t)[2], UINT n, float u, float v, float *uv) { /* of a face as it is drawn: cut n by n, each cell along its a-c */
@@ -831,7 +832,7 @@ static void track_flare_patches(const BYTE *entry, UINT face_start, UINT face_co
             float d2 = rv3_dot(to, to), edge = 1.0f - d2 * (1.0f / (TRACK_POOL_REACH * TRACK_POOL_REACH)), paint[3], gloss[3];
             edge = edge > 0 ? edge : 0;
             RtVec3 L = rv3_mul(to, track_rsqrt(d2 > 1.0f ? d2 : 1.0f)), E = track_unit(V);
-            float nl = light_clamp((rv3_dot(N, L) + 0.30f) / 1.30f, 0, 1), near_by = edge * edge / (1.0f + d2 * (1.0f / (260.0f * 260.0f)));
+            float nl = light_clamp((rv3_dot(N, L) + 0.30f) / 1.30f, 0, 1), near_by = edge * edge / (1.0f + d2 * (1.0f / (260.0f * 260.0f * TRACK_FLARE_MORE * TRACK_FLARE_MORE)));
             float k = flare->level * near_by * (0.25f + 0.75f * nl) * 2.2f;
             /* Where the road mirrors it: long towards the eye, narrow across, the more so the wetter. */
             RtVec3 H = track_unit(rv3_add(L, E)), T = rv3_sub(E, rv3_mul(N, rv3_dot(E, N)));

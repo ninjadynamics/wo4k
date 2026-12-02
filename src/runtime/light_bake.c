@@ -14,7 +14,7 @@
 #define LB_WHITE 3.2f         /* light without end is shown this bright, in linear light */
 #define LB_FAR 60000.0f
 typedef struct LbSource { BYTE sheet, kind, number, how, lo, own, keeps; float power, rgb[3]; char name[16]; } LbSource; /* how: 0 lamp, 1 the whole picture, 2 no picture, 3 lit windows, 4 no light: a picture with some drawn on it, shown no brighter than that */
-typedef struct LbTrack { float sky[3], horizon[3], sun[3], fill[3], hang, flood, bounce, lift, follow, raise, paint, least, pale, halo, deep, reach, neon, form, tint, key, hung, within, dim, indoors, cone, outside, shade[3], edge[3], spark, middle, round, photo; BOOL listed; } LbTrack;
+typedef struct LbTrack { float sky[3], horizon[3], sun[3], fill[3], hang, flood, bounce, lift, follow, raise, paint, least, pale, halo, deep, reach, neon, form, tint, key, hung, within, dim, indoors, cone, outside, shade[3], edge[3], spark, middle, round, photo, darker, lighter; BOOL listed; } LbTrack;
 typedef struct LbLight { RtVec3 at, n; float rgb[3], size, omni, weight; BYTE hung, keeps; } LbLight; /* hung: 1 over the road; 2 before a wall */
 static LbSource lb_source[LB_SOURCES];
 static LbTrack lb_track[SCENE_TRACK_SLOTS];
@@ -70,6 +70,8 @@ static void lb_parse(const char *t, UINT length) {
             float *three = lb_is(w, "sky") ? k->sky : (lb_is(w, "horizon") ? k->horizon : (lb_is(w, "sun") || lb_is(w, "moon") ? k->sun : (lb_is(w, "fill") ? k->fill : (lb_is(w, "shade") ? k->shade : (lb_is(w, "edge") ? k->edge : 0)))));
             if (three) for (UINT q = 0; q < 3; ++q) lb_number(t, &i, end, three + q);
             else if (lb_is(w, "hang")) lb_number(t, &i, end, &k->hang);
+            else if (lb_is(w, "darker")) lb_number(t, &i, end, &k->darker);
+            else if (lb_is(w, "lighter")) lb_number(t, &i, end, &k->lighter);
             else if (lb_is(w, "flood")) lb_number(t, &i, end, &k->flood);
             else if (lb_is(w, "lift")) lb_number(t, &i, end, &k->lift);
             else if (lb_is(w, "least")) lb_number(t, &i, end, &k->least);
@@ -154,6 +156,20 @@ static const float *lb_texel(UINT slot, float u, float v, const BYTE **bgra) {
     UINT x = (UINT)(light_clamp(u, 0, 0.9999f) * 256.0f), y = (UINT)(light_clamp(v, 0, 0.9999f) * 256.0f);
     *bgra = lb_page[slot] + (y * 256u + x) * 4u;
     return lb_linear;
+}
+/* Is its picture grass: solid all over, and plainly green? */
+static BOOL lb_green(const LmFace *f) {
+    float sum[3] = {0, 0, 0};
+    UINT n = 0;
+    for (UINT i = 0; i < 4; ++i) for (UINT j = 0; i + j < 4; ++j) {
+        float a = ((float)i + 0.33f) / 4.0f, b = ((float)j + 0.33f) / 4.0f, w[3] = {1.0f - a - b, a, b}, u = 0, v = 0;
+        for (UINT k = 0; k < 3; ++k) { const LitVertex *p = rt_scn_objs[f->object].verts + f->v[k]; u += p->u * w[k]; v += p->v * w[k]; }
+        const BYTE *c;
+        if (!lb_texel(f->slot, u, v, &c)) return FALSE;
+        if (!c[3]) return FALSE;
+        sum[0] += c[2]; sum[1] += c[1]; sum[2] += c[0]; ++n;
+    }
+    return n && sum[1] > 40.0f * (float)n && sum[1] > 1.15f * sum[0] && sum[1] > 1.25f * sum[2];
 }
 static const MatRect *lb_picture(UINT slot, float u, float v) {
     if (slot >= SHIP_SLOTS || !ship_page_source[slot].known) return 0;
@@ -1644,6 +1660,10 @@ static void lb_outdoors(float *c, float open, float most, UINT board, float art)
         if (board) tint = 1.0f + (tint - 1.0f) * 0.25f;
         c[q] = (board ? (c[q] / top + (1.0f - c[q] / top) * 0.65f) * to : c[q] * to / top) * tint; /* (a board in its own colours) */
     }
+    if (!board && (lb_now->darker > 0 || lb_now->lighter > 0)) { /* the shade so much the deeper, and what the sun is on so much the brighter, out of doors */
+        float k = (1.0f - light_clamp(lb_now->darker, 0, 0.9f) * (1.0f - lit) * open) * (1.0f + light_clamp(lb_now->lighter, 0, 1) * lit * open);
+        for (UINT q = 0; q < 3; ++q) c[q] *= k;
+    }
 }
 /* A board has a clear coat (track_reflect.c), under which its colours are deep and full: a step
  * brighter than a wall is. `top`: how bright it is lit. */
@@ -3079,8 +3099,8 @@ static BOOL lb_bake(const SceneTrackProfile *p, UINT slot, UINT sets) {
     lb_own_light(sets);
     lm_round = light_clamp(lb_now->round, 0, 1);
     if (p->rt_board_gloss > 0) lb_boards_meet(sets);
-    if (!lm_layout(sets)) return FALSE;
     for (UINT i = 0; i < SHIP_SLOTS; ++i) if (!lb_page[i] && ship_page_source[i].known && track_page_slot(ship_page_source[i].name) == slot) lb_page[i] = hd_native_page(ship_page_source[i].name, ship_page_source[i].page, ship_page_source[i].pages, 256);
+    if (!lm_layout(sets)) return FALSE; /* (the pages first: lm_natural looks at them) */
     if (p->rt_board_gloss > 0) lb_bars_corner(sets);
     lb_collect_road();
     lb_road_natural();

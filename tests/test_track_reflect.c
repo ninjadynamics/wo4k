@@ -238,7 +238,7 @@ laid:
                 if(k<1.0005f || k>1.05f || gx<-1402 || gx>1402 || gz<-2 || gz>1802)ExitProcess(505);
                 if(v[i].reserved==TRACK_GLEAM_TAG)paint+=(v[i].color&0xff)>8;else if(v[i].reserved==SHIP_HALO_TAG)gloss+=(v[i].color&0xff)>2;else ExitProcess(506);
                 RtVec3 d=rv3_sub(rv3(gx,0,gz),rv3(200,0,700));near_by+=rv3_dot(d,d)<350*350;
-                if(v[i].reserved==TRACK_GLEAM_TAG && rv3_dot(d,d)>1250.0f*1250.0f && (v[i].color&0xffffff))ExitProcess(507);
+                if(v[i].reserved==TRACK_GLEAM_TAG && rv3_dot(d,d)>1250.0f*1250.0f*TRACK_FLARE_MORE*TRACK_FLARE_MORE && (v[i].color&0xffffff))ExitProcess(507);
             }
             if(paint<20 || !gloss || near_by<24)ExitProcess(508);
             TrackPoint pt;TrackLight li;rt_zero(&pt,sizeof(pt));rt_zero(&li,sizeof(li));float lit[2];
