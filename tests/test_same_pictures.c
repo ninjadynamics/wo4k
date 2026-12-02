@@ -104,7 +104,9 @@ static void test_same_pictures(void) {
     page[0]=20;page[1]=20;page[2]=120;page[3]=255;
     for(UINT pass=0;pass<2;++pass) {
         float sat=pass?1.6f:0.82f;
-        ui_hd_scale_saturation(page,out,16,sat);
+        UiHdShade row={page,out,16,{sat,0,0}};
+        if(pass)work_run(ui_hd_shade_row,&row,16,64);
+        else {ui_sat_curve=ui_sat_hold=0;ui_hd_saturate(page,out,16,16,UI_SAT_SHADE);} /* without the curve: the same for all colours */
         for(UINT i=0;i<256;++i) {
             const BYTE *c=page+i*4;
             float r=c[2],g=c[1],b=c[0],y=0.299f*r+0.587f*g+0.114f*b,n[3]={y+sat*(b-y),y+sat*(g-y),y+sat*(r-y)};

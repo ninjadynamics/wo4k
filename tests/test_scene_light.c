@@ -125,7 +125,7 @@ static void test_scene_light(BYTE *image){
     }
     /* Easing weighs the four turns of the rays alike. */
     {
-        LmFace f={0};f.w=9;f.h=7;f.at=0;
+        static LmFace f;rt_zero(&f,sizeof(f));f.w=9;f.h=7;f.at=0;
         lm_work=(float *)rt_valloc(9*7*8*sizeof(float));
         for(UINT y=0;y<7;++y)for(UINT x=0;x<9;++x)lm_work[(y*9+x)*8+4]=(x&1u)+2.0f*(y&1u)==3.0f?4.0f:0.0f;
         lm_ease(&f,lm_work,8,4,5,1,1);

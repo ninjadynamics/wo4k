@@ -53,20 +53,35 @@ glow S13 1.2
 glow S14 1.2
 
 [nrace02] sagarmatha
+round 1
+middle 0.8
+edge 1.10 1.00 0.97
+shade 0.627 0.913 1.461
+outside 0.62
+cone 0.008
 reach 520
-sky 0.85 1.02 1.32
-horizon 1.10 1.18 1.30
-sun 5.00 4.75 4.20
+sky 0.349 0.594 1.239
+horizon 0.394 0.594 1.072
+sun 10.117 8.773 7.500
 lift 5.0
 lamp R13 54 190 1.0 0.84 0.55
 
 [nrace03] valparaiso
-sky 0.80 0.96 1.36
-horizon 0.74 1.00 0.78
-sun 5.40 4.90 3.90
+glow S23 1.5
+round 1
+middle 0.4
+spark 0.6
+edge 1.10 0.99 0.94
+shade 0.680 0.943 1.350
+outside 0.32
+cone 0.008
+sky 0.748 1.458 2.693
+horizon 0.646 1.244 1.589
+sun 10.5 9.7 8.6
 lift 4.2
 lamp R12 9.6 220 1.0 0.50 0.12
 lamp S22 19.2 190
+photo 1
 
 [nrace04] phenitia_park
 form 0.80

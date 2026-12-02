@@ -17,3 +17,12 @@ TranslateMessage@4
 DispatchMessageA@4
 PostQuitMessage@4
 ShowWindow@8
+IsIconic@4
+RegisterClassW@4
+CreateWindowExW@48
+DefWindowProcW@16
+GetMessageW@16
+DispatchMessageW@4
+PostMessageW@16
+RegisterRawInputDevices@12
+GetRawInputData@20

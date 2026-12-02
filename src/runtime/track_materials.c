@@ -11,7 +11,10 @@ static const Material materials[] = {
     {"paint", 0.80f, 0.20f, 0.10f}, {"pad", 0.90f, 0.40f, 0.08f},     {"wood", 0.24f, 0.30f, 0.10f},      {"rock", 0.16f, 0.10f, 0.10f},
     {"stone", 0.14f, 0.30f, 0.10f}, {"brick", 0.12f, 0.20f, 0.10f},   {"ash", 0.05f, 0.10f, 0.10f},       {"ice", 0.85f, 0.15f, 0.55f},
     {"snow", 0.10f, 0.00f, 0.50f},  {"rock_snow", 0.10f, 0.00f, 0.10f}, {"rock_lamps", 0.12f, 0.10f, 0.10f}, {"kerb", 0.78f, 0.20f, 0.10f},
-    {"board", 0.45f, 0.10f, 0.30f}, {"lamp", 0, 0, 0},                {"foliage", 0, 0, 0},               {"crowd", 0, 0, 0}, {"water", 0.90f, 0, 0.6f},     {"wall_lamps", 0.50f, 0.10f, 0.12f}, {"rail", 0.95f, 0.50f, 0.14f}};
+    {"board", 0.45f, 0.10f, 0.30f}, {"lamp", 0, 0, 0},                {"foliage", 0, 0, 0},               {"crowd", 0, 0, 0}, {"water", 0.90f, 0, 0.6f},     {"wall_lamps", 0.50f, 0.10f, 0.12f}, {"rail", 0.95f, 0.50f, 0.14f},
+    {"rust", 0.40f, 0.60f, 0.04f}};
+#define MAT_BOARD 20u
+#define MAT_RUST 27u /* signs of painted plate, rusted: rough, and no coat over it */
 #define MAT_WALL_LAMPS 25u
 #define MAT_RAIL 26u /* of metal: guard rails, pipes, the barriers beside a road; not its curbs */
 #define MAT_COUNT (sizeof(materials) / sizeof(materials[0]))
@@ -101,6 +104,52 @@ static UINT mat_at(UINT sheet, UINT page, float u, float v) {
         if (r->sheet == sheet && r->page == page && x >= r->x && x < (UINT)r->x + r->w && y >= r->y && y < (UINT)r->y + r->h) return r->what;
     }
     return 0;
+}
+/* A board's own colour has a grain, as vinyl and painted tin do, all over it, its bars as well (which
+ * are a texel of its picture): a page that tiles, over the board, twice which is the board. */
+#define GRAIN_SIZE 256u
+#define GRAIN_UNITS 640.0f /* of the track, for one of it */
+static UiHdPage grain_page;
+static void *grain_device;
+static float grain_made;
+static float mat_noise(UINT x, UINT y) { UINT h = x * 374761393u + y * 668265263u; h = (h ^ h >> 13) * 1274126177u; return (float)((h ^ h >> 16) & 0xffffu) * (2.0f / 65535.0f) - 1.0f; }
+static float mat_soft_noise(UINT x, UINT y, UINT step, UINT of) { /* that tiles: GRAIN_SIZE a multiple of `step` */
+    UINT n = GRAIN_SIZE / step, i = x / step, j = y / step, k = (i + 1u) % n, l = (j + 1u) % n;
+    float a = (float)(x % step) / (float)step, b = (float)(y % step) / (float)step;
+    a = a * a * (3.0f - 2.0f * a); b = b * b * (3.0f - 2.0f * b);
+    float top = mat_noise(i + of, j) + (mat_noise(k + of, j) - mat_noise(i + of, j)) * a, low = mat_noise(i + of, l) + (mat_noise(k + of, l) - mat_noise(i + of, l)) * a;
+    return top + (low - top) * b;
+}
+/* The light in a clear coat: long streaks with crisp sides, and nothing between them. It tiles. */
+static UiHdPage coat_page;
+static float coat_streak(float p, float at, float half, float edge) { float d = rt_fabs(p - at); if (d > 0.5f) d = 1.0f - d; return 1.0f - light_smoothstep(half - edge, half + edge, d); }
+static float coat_at(UINT x, UINT y) {
+    float p = (float)((x * 3u + y) % GRAIN_SIZE) / (float)GRAIN_SIZE, cloud = 0.72f + 0.28f * mat_soft_noise(x, y, 64, 811), wave = p + 0.012f * mat_soft_noise(x, y, 128, 2203);
+    wave -= wave >= 1.0f ? 1.0f : wave < 0 ? -1.0f : 0;
+    return light_clamp((coat_streak(wave, 0.22f, 0.085f, 0.020f) + 0.65f * coat_streak(wave, 0.365f, 0.020f, 0.010f) + 0.30f * coat_streak(wave, 0.70f, 0.050f, 0.030f)) * cloud, 0, 1);
+}
+static void coat_make(void) {
+    BYTE *out = (BYTE *)rt_valloc(GRAIN_SIZE * GRAIN_SIZE * 4u);
+    coat_handle = 0;
+    if (!out) return;
+    for (UINT y = 0; y < GRAIN_SIZE; ++y) for (UINT x = 0; x < GRAIN_SIZE; ++x) { BYTE *o = out + (y * GRAIN_SIZE + x) * 4u; o[0] = o[1] = o[2] = (BYTE)(coat_at(x, y) * 255.0f + 0.5f); o[3] = 255; }
+    if (ship_upload_as(out, GRAIN_SIZE, 6, &coat_page, TRUE)) coat_handle = coat_page.handle;
+    VirtualFree(out, 0, MEM_RELEASE);
+}
+static void grain_ready(float much) {
+    void *device = *(void **)(game + 0xc8d10);
+    if (grain_page.handle && grain_device == device && grain_made == much) { grain_handle = grain_page.handle; coat_handle = coat_page.handle; return; }
+    grain_handle = coat_handle = 0;
+    BYTE *out = much > 0 && device ? (BYTE *)rt_valloc(GRAIN_SIZE * GRAIN_SIZE * 4u) : 0;
+    if (!out) return;
+    for (UINT y = 0; y < GRAIN_SIZE; ++y) for (UINT x = 0; x < GRAIN_SIZE; ++x) {
+        float g = 0.008f * mat_noise(x, y) + 0.012f * mat_soft_noise(x, y, 4, 977) + 0.009f * mat_soft_noise(x, y, 32, 5003);
+        BYTE *o = out + (y * GRAIN_SIZE + x) * 4u;
+        o[0] = o[1] = o[2] = (BYTE)(light_clamp(127.5f * (1.0f + g * much), 0, 255.0f) + 0.5f);
+        o[3] = 255;
+    }
+    if (ship_upload_as(out, GRAIN_SIZE, 6, &grain_page, TRUE)) { grain_handle = grain_page.handle; grain_device = device; grain_made = much; coat_make(); }
+    VirtualFree(out, 0, MEM_RELEASE);
 }
 /* Does scenery of it mirror, by itself? Metal and glass do; boards and lamps are their own light. */
 static BOOL mat_mirrors(UINT what) { return (what >= 1 && what <= 4) || what == 9 || what == 15 || what == 24 || what == MAT_RAIL; }
@@ -335,6 +384,12 @@ static void track_relief_write(UINT y, void *arg) {
         if (w == 10) grain = (ship_smooth_noise((int)x / 3 + 7, (int)y + 31, 2) - 0.5f) * 0.10f;
         else if (metal) grain = (ship_smooth_noise((int)x + 91, (int)y + 17, 9) - 0.5f) * 0.10f + (ship_smooth_noise((int)x + 19, (int)y + 601, 2) - 0.5f) * 0.08f + (ship_noise((int)x + 907, (int)y + 211) - 0.5f) * 0.07f; /* blasted, as the hulls */
         else grain = (ship_smooth_noise((int)x + 13, (int)y + 57, 3) - 0.5f) * 0.20f + (ship_smooth_noise((int)x + 13, (int)y + 57, 2) - 0.5f) * 0.10f + (ship_smooth_noise((int)x + 5, (int)y + 3, 11) - 0.5f) * 0.20f + (ship_noise((int)x, (int)y) - 0.5f) * 0.035f;
+        if (w == MAT_RUST) { /* flakes of paint over pitted steel */
+            float pits = ship_smooth_noise((int)x + 211, (int)y + 97, 4), fine = ship_smooth_noise((int)x + 3, (int)y + 409, 2) - 0.5f;
+            grain = fine * 0.22f + (pits < 0.30f ? (pits - 0.30f) * 1.1f : 0);
+            drawn *= 0.42f; /* (what is written on it is paint) */
+            metal = TRUE;
+        }
         float h = smooth ? 0.5f + 0.20f * drawn : 0.5f + (metal ? 0.70f : 0.50f) * drawn + grain;
         BYTE *o = r->done + at * 4u;
         o[0] = o[1] = o[2] = (BYTE)(light_clamp(h, 0.06f, 0.94f) * 255.0f + 0.5f);
@@ -343,9 +398,11 @@ static void track_relief_write(UINT y, void *arg) {
 }
 static void track_relief_build(UINT slot, const char *name, UINT page, const BYTE *pixels, UINT width) {
     UINT sheet = mat_sheet_of(name), n = TRACK_RELIEF * TRACK_RELIEF;
-    if (slot >= SHIP_SLOTS || !sheet || page > 3 || !pixels || width < 256 || !scene_yaml_loaded || scene_profiles[sheet].rt_track_relief <= 0) return;
+    if (slot >= SHIP_SLOTS || !sheet || !pixels || width < 256 || !scene_yaml_loaded) return;
     mat_load();
-    if (!mat_rects) return;
+    BOOL rust = FALSE; /* (and a plate of the scenery's) */
+    for (UINT i = 0; i < mat_rects && !rust; ++i) rust = mat_rect[i].sheet == sheet && mat_rect[i].page == page && mat_rect[i].what == MAT_RUST && scene_profiles[sheet].rt_board_gloss > 0;
+    if (!mat_rects || (!rust && (page > 3 || scene_profiles[sheet].rt_track_relief <= 0))) return;
     ship_tables();
     float *work = (float *)rt_valloc(n * 3u * sizeof(float));
     BYTE *done = (BYTE *)rt_valloc(n * 4u);

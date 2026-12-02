@@ -361,14 +361,14 @@
           11,
           12
         ],
-        "mode": "stretch",
+        "mode": "fit",
         "source": [
           0,
           0,
           63,
           62
         ],
-        "stretch": 150,
+        "stretch": 100,
         "scale": 100,
         "tiles": 0,
         "bars": "#e6ac18"

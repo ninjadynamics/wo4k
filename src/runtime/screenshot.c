@@ -21,7 +21,7 @@ static const GUID shot_iid_output1={0x00cddea8,0x939b,0x4b83,{0xa3,0x40,0xa6,0x8
 static const GUID shot_iid_texture={0x6f15aaf2,0xd208,0x4e89,{0x9a,0xb4,0x48,0x95,0x35,0xd3,0x4f,0x9c}};
 static const GUID shot_container_png={0x1b7cfaf4,0x713f,0x473c,{0xbb,0xcd,0x61,0x37,0x42,0x5f,0xae,0xaf}};
 static const GUID shot_format_bgr24={0x6fddc324,0x4e03,0x4bfe,{0xb1,0x85,0x3d,0x77,0x76,0x8d,0xc9,0x0c}};
-enum {SHOT_FIELDS=6,SHOT_TEXT=160};
+enum {SHOT_FIELDS=6,SHOT_TEXT=240};
 static const WCHAR *const shot_field_paths[SHOT_FIELDS]={
     L"/[0]tEXt/{str=Description}",L"/[1]tEXt/{str=Track}",L"/[2]tEXt/{str=Ship}",
     L"/[3]tEXt/{str=Mode}",L"/[4]tEXt/{str=Position}",L"/[5]tEXt/{str=Software}"};
@@ -68,6 +68,10 @@ static void shot_describe(Screenshot *shot) {
     shot_text(mode,modes[kind<4?kind:3]);
     shot_vector(position,"ship",(const LONG *)(ships+own*240+0x40));
     if(camera){shot_text(position,"; ");shot_vector(position,"camera",(const LONG *)(camera+0x14));}
+    if(free_camera_on) {
+        int heading,pitch;free_camera_look(&heading,&pitch);
+        shot_text(position,"; free camera, heading ");shot_number(position,heading);shot_text(position,", up ");shot_number(position,pitch);
+    }
     shot_text(all,track);shot_text(all,"; ");shot_text(all,ship);shot_text(all,"; ");shot_text(all,mode);
     shot_text(all,"; ");shot_text(all,position);
 }

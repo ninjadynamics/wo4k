@@ -231,6 +231,7 @@ static void play_game_movie(UINT movie) {
                 TranslateMessage(&message);DispatchMessageA(&message);
             }
             if(player)movie_frames_present(player);
+            recorder_poll();
         }
         movie_frames_close();
         DWORD result=1;GetExitCodeProcess(child.hProcess,&result);wo_render_event("video_exit_code",result);

@@ -34,6 +34,10 @@
  *                    (common/wo_video_frames.h), and the game presents it
  *                    itself. Exclusive fullscreen shows no other window.
  *
+ *   wo4k-video.exe --record ...
+ *
+ * is another program in the same file: src/record/record_program.c.
+ *
  * Exit codes: 0 finished, skipped or probe passed; 1 playback failed (or the
  * probe did not pass); 2 invalid command line; 3 no movie file found.
  *
@@ -48,6 +52,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "record/record_program.h"
 #include "video/video_backend.h"
 #include "video/video_core.h"
 #include "video/video_crt.h"
@@ -760,9 +765,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous,
     if (argv == NULL) {
         return VIDEO_EXIT_USAGE;
     }
-    static VideoApp app;
-    app.instance = instance;
-    int code = video_main(&app, argc, argv);
+    int code;
+    if (argc > 1 && wcscmp(argv[1], L"--record") == 0) {
+        code = record_program(argc - 1, argv + 1);
+    } else {
+        static VideoApp app;
+        app.instance = instance;
+        code = video_main(&app, argc, argv);
+    }
     LocalFree(argv);
     return code;
 }

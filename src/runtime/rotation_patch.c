@@ -41,6 +41,19 @@ static void record_rotation(const BYTE *skeleton,UINT order,SHORT a,SHORT b,SHOR
     copy((BYTE *)chosen->native,skeleton,18);
     rotation_float(chosen->rotation,order,a,b,c);
 }
+/* A rotation the game has no angles for: it is the skeleton's, for the game and the drawing. */
+static void record_rotation_matrix(BYTE *skeleton,const float *rotation) {
+    SHORT *native=(SHORT *)skeleton;
+    for(UINT i=0;i<9;++i)native[i]=(SHORT)(rotation[i]*4096.0f+(rotation[i]<0?-0.5f:0.5f));
+    *(WORD *)(skeleton+0x40)=1;
+    if(!rotations_active)return;
+    record_rotation(skeleton,0,0,0,0);
+    UINT start=rotation_hash(skeleton);
+    for(UINT i=0;i<8;++i) {
+        RotationCache *entry=rotation_cache+((start+i)&2047);
+        if(entry->skeleton==skeleton){for(UINT k=0;k<9;++k)entry->rotation[k]=rotation[k];return;}
+    }
+}
 static const float *cached_rotation(const BYTE *skeleton) {
     if(!rotations_active)return 0;
     UINT start=rotation_hash(skeleton);

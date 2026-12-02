@@ -46,8 +46,15 @@ static const BYTE *motion_skeleton(const BYTE *skeleton);
 static BOOL motion_bird(const BYTE *p,float *x,float *y,float *depth);
 static void palette_cycle_drawn(const char *name);
 /* What the game's own thread is at, for profile_sampler.c: 0 the frame itself, 1 its buffers,
- * 2 the water's, 3 its presentation, 4 the road's layers, 5 the queue, 6 a buffer's finishing, 7 its points. */
+ * 2 the water's, 3 its presentation, 4 the closing of its buffers, 5 the queue, 6 a buffer's finishing, 7 its points. */
 static volatile UINT profile_phase;
+static LONGLONG profile_in[8],profile_since; /* what each has taken of this frame, in ticks of the clock; since when it is at this one */
+static BOOL profile_timed;
+static UINT profile_into(UINT phase) { /* what it was at */
+    UINT was=profile_phase;
+    if(profile_timed){LARGE_INTEGER now;QueryPerformanceCounter(&now);profile_in[was&7u]+=now.QuadPart-profile_since;profile_since=now.QuadPart;}
+    profile_phase=phase;return was;
+}
 static double frame_execute_us,frame_mirror_us; /* what the buffers, and the water's, have taken since that was last asked for */
 static UINT screen_wide,screen_high; /* as it is, and not as the game has it (DDrawCompat) */
 static void ref_reserve(void);
@@ -88,13 +95,15 @@ static BYTE *refresh_camera(void);
 #define RING_TAG 0x574f5461u         /* a drop's rings on the water: the sides that turn from the light, */
 #define RING_LIT_TAG 0x574f5462u     /* and to it */
 #define SCENE_LAMP_TAG 0x574f545fu   /* the lamps in a wall's picture: they are their own light */
+#define SCENE_COAT_TAG 0x574f5464u  /* and the light in its clear coat */
+#define SCENE_GRAIN_TAG 0x574f5463u /* a board's own grain */
 #define SCENE_MIRROR_TAG 0x574f545cu /* what is metal or glass beside it, over its own picture */
 #define RT_OVER_SHADE_TAG 0x574f4f53u /* ... and its picture over them, in the bake's three tones */
 #define RT_OVER_MID_TAG 0x574f4f4du
 #define RT_OVER_SUN_TAG 0x574f4f48u
 /* ship_metal_texture.c: pages by the game's texture handle or slot, 0 where there is none. */
 static DWORD ship_sky_handle,ship_icon_handle,ship_studio_handle;
-static DWORD lm_handle,ref_handle,cloud_handle,puddle_handle,water_handle,rough_handle,ring_handle; /* scene_lightmap.c, track_reflect.c, track_materials.c, track_puddles.c */
+static DWORD lm_handle,ref_handle,cloud_handle,puddle_handle,water_handle,rough_handle,ring_handle,grain_handle,coat_handle; /* scene_lightmap.c, track_reflect.c, track_materials.c, track_puddles.c */
 static DWORD mat_gloss_handle(DWORD texture),mat_lamp_handle(DWORD texture);
 static void ship_sky_load(void);
 static void ship_sky_at(float x,float z,float *rgb);
@@ -108,9 +117,11 @@ static BOOL ship_slot_canopy(UINT slot,float u,float v);
 static BOOL ship_page_colour(UINT slot,float u,float v,float *rgb);
 static float ship_exhaust_level(int ship);
 #define PS1_ADD_VERTEX_TAG 0x574f4131u
+#define SCENE_PAST_TAG 0x574f4171u /* what a corner's light is past full: as that is added, but it does not glow */
 /* The kinds of vertices there are. */
-enum { KIND_NONE=0, KIND_TRAIL=2, KIND_SKY=4, KIND_SPRITE=5, KIND_LIGHT=18, KIND_MIRROR=19, KIND_MIRROR2=20, KIND_CLOUD=21, KIND_GLOSS=22, KIND_DAMP=23, KIND_PUDDLE=24, KIND_PUDDLE_FRAME=25, KIND_SHEEN=26, KIND_LAMP=27, KIND_BUMP=28, KIND_DENT=29, KIND_RAIL=30, KIND_RING=31, KIND_RING_LIT=32, KIND_LAST_EFFECT=32, KIND_OVER=33, KIND_OVER_SUN=34, KIND_OVER_MID=35, KIND_SHADE=36, KIND_SUN=37, KIND_MID=38, KIND_OTHER=39 };
+enum { KIND_NONE=0, KIND_TRAIL=2, KIND_COAT=3 /* (the screen's flares are 3 too: they have no other) */, KIND_SKY=4, KIND_SPRITE=5, KIND_GRAIN=6, KIND_LIGHT=18, KIND_MIRROR=19, KIND_MIRROR2=20, KIND_CLOUD=21, KIND_GLOSS=22, KIND_DAMP=23, KIND_PUDDLE=24, KIND_PUDDLE_FRAME=25, KIND_SHEEN=26, KIND_LAMP=27, KIND_BUMP=28, KIND_DENT=29, KIND_RAIL=30, KIND_RING=31, KIND_RING_LIT=32, KIND_LAST_EFFECT=32, KIND_OVER=33, KIND_OVER_SUN=34, KIND_OVER_MID=35, KIND_SHADE=36, KIND_SUN=37, KIND_MID=38, KIND_OTHER=39 };
 #define KIND_BIT(kind) ((kind)==KIND_OTHER?2u:((kind)<32?1u<<(kind):0u)) /* in vertex_kind_mask */
+void wo_render_event(const char *name,DWORD value);
 #include "scratch.c"
 #define PS1_SUB_VERTEX_TAG 0x574f5332u
 static void fix_queued_matrix(int before,const BYTE *skeleton);
@@ -130,6 +141,11 @@ static void movie_frames_present(DWORD player);
 static void movie_frames_close(void);
 static void startup_present(void);
 static void screenshot_poll(void);
+static void recorder_poll(void);
+static BOOL free_camera_on;
+static double free_camera_frame(double seconds);
+static BOOL free_camera_matrix(float *matrix,const BYTE *skeleton,BOOL track);
+static void free_camera_look(int *heading,int *pitch);
 static void initialize_controller(void);
 static void initialize_credits(void);
 static void initialize_race_ui(const WCHAR *settings);
@@ -214,6 +230,9 @@ static void *hook(UINT rva,const BYTE *expected,UINT n,const void *replacement) 
 #include "exhaust_patch.c"
 static void profile_frame(BOOL race);
 static void profile_report(void);
+static void frame_submit(void);
+static void quick_frame(BOOL race);
+static void profile_frame_was(double work,double execute,double mirror,double present,double interval,UINT buffers);
 #include "refresh_patch.c"
 #include "race_ui_patch.c"
 #include "menu_model_motion.c"
@@ -221,21 +240,29 @@ static void profile_report(void);
 #include "keyboard_focus.c"
 #include "movies_patch.c"
 #include "title_patch.c"
+#include "quick_race.c"
 #include "train_route.c"
+#include "fan_turn.c"
 #include "audio_menu_patch.c"
 #include "png_art.c"
 #include "startup_art.c"
 #include "screenshot.c"
+#include "recorder.c"
 #include "movie_frames.c"
 #include "dx_error.c"
+#include "page_warm.c"
 #include "ui_hd.c"
 #include "ship_metal_texture.c"
 #include "track_materials.c"
 #include "scene_lightmap.c"
 #include "light_bake.c"
+#include "ground.c"
+#include "pads.c"
 #include "track_reflect.c"
 #include "tl_view.c"
+#include "early_submit.c"
 #include "track_puddles.c"
+#include "bloom.c"
 #include "prop_metal.c"
 #include "credits_patch.c"
 #include "sprite_patch.c"
@@ -255,11 +282,19 @@ static void adjust(TLVertex *v) {
     v->y=v->y*ui_y+height*anchor_y*(1-ui_y);
     hud_layout_vertex(v);
 }
+/* The game's screen points are the same ones frame after frame, and its flat
+ * and shaded fills leave their texture coordinates (and all of them their
+ * specular) as the last owner had them. A flare's mark left there made the
+ * menu's START band, after a race, light over the frame: purple. */
+static void vertex_unmark(TLVertex *v) {
+    if(*(DWORD *)&v->u==FLARE_VERTEX_TAG)v->u=0;
+    if(v->specular==UI_HD_LOGO_TAG)v->specular=0;
+}
 static void __cdecl vertex(TLVertex *v,int x,int y,float z,UINT r,UINT g,UINT b) {
-    old_vertex(v,x,y,z,r,g,b);adjust(v);
+    vertex_unmark(v);old_vertex(v,x,y,z,r,g,b);adjust(v);
 }
 static void __cdecl scaled_vertex(TLVertex *v,int x,int y,float z,UINT r,UINT g,UINT b) {
-    old_scaled_vertex(v,x,y,z,r,g,b);adjust(v);
+    vertex_unmark(v);old_scaled_vertex(v,x,y,z,r,g,b);adjust(v);
 }
 static void draw_quad(QuadFn original,float z,const BYTE *p,int blend,float basis,BOOL always_ui) {
     float previous_motion=menu_motion_dx;menu_motion_dx=panel_motion(p,basis);
@@ -303,6 +338,7 @@ static void __cdecl quad(float z,const BYTE *p,int blend) {
     } else draw_quad(old_quad,z,p,blend,320,FALSE);
 }
 static void __cdecl scaled_quad(float z,const BYTE *p,int blend) {
+    if(free_camera_on)return; /* (the weapon's box is no part of the HUD) */
     if(ui_hd_draw_logo(z,p,blend))return;
     BYTE positioned[40];p=audio_layout_quad(p,positioned);
     if(menu_stat_gauge(p)) {
@@ -323,6 +359,7 @@ static void __cdecl gouraud_quad(float z,const BYTE *p,int blend) {
 }
 static void __cdecl gradient_quad(float z,const BYTE *p,int blend) {draw_quad(old_gradient_quad,z,p,blend,320,FALSE);}
 static void __cdecl hud(void *ships,int choice,void *config,void *score) {
+    if(free_camera_on)return; /* the world alone */
     DWORD saved_hud_frame=*(DWORD *)(game+0x875a8);
     BYTE saved_rear_cycle=game[0x8bb90];
     if(refresh_active) {*(DWORD *)(game+0x875a8)=ui_ticks;game[0x8bb90]=(BYTE)(ui_ticks%20);}
@@ -582,7 +619,9 @@ void wo_render_initialize(BYTE *image,const WCHAR *root) {
     initialize_frame_motion();
     initialize_movies(root,(UINT)width,(UINT)height);
     initialize_title();
+    initialize_quick_race();
     initialize_train_route();
+    initialize_fans();
     initialize_audio_menu();
     initialize_startup_art(root,(UINT)width,(UINT)height);
     initialize_dx_error();
@@ -592,9 +631,11 @@ void wo_render_initialize(BYTE *image,const WCHAR *root) {
 }
 
 #include "frame_motion.c"
+#include "free_camera.c"
 #include "profile_sampler.c"
 #include "distance_patch.c"
 #include "emit_patch.c"
 #include "tl_patch.c"
+#include "turning.c"
 #include "queue_jobs.c"
 #include "title_overlay.c"

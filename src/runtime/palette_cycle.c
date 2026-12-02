@@ -30,6 +30,24 @@ static WORD palette_cycle_before[16]; /* the palette before it last turned */
 static DWORD palette_cycle_seen;      /* when the fall was last drawn */
 static PaletteCycle palette_cycle;
 static BYTE palette_cycle_texels[256*256],palette_cycle_window[8192];
+/* (turning.c) Where a picture that changes is on a sheet's page, and the pages it has of its own: in
+ * slots of ui_hd.c's that no sheet uses, its page, the opaque one and the two paler. */
+enum {TURN_CYCLE=0,TURN_ADVERT=1,TURN_KINDS=2,TURN_LOGO=2,TURN_PAGES=3}; /* the logo: the advert's other picture, where it goes by (turning.c) */
+typedef struct TurnPlace {BOOL live;UINT slot,x,y,width,height;} TurnPlace;
+static TurnPlace turn_place[TURN_KINDS];
+static volatile DWORD turn_used[TURN_PAGES][4]; /* when each was last drawn from */
+static void ui_hd_release(UiHdPage *page);
+static void turn_forget(void);
+static BOOL turn_owns(UINT kind);
+static BOOL tl_scratch_made; /* tl_patch.c: they can be */
+static UINT turn_slot(UINT kind) {return UI_HD_PAGE_COUNT-1u-kind;}
+static UiHdPage *turn_pages(UINT i) {return i==0?ui_hd_pages:i==1?ui_hd_opaque_pages:i==2?ui_hd_shade_pages:ui_hd_sun_pages;}
+static UiHdPage *turn_own(UINT kind,UINT i) {return turn_pages(i)+turn_slot(kind);}
+static void turn_end(UINT kind) {
+    for(UINT i=0;i<4;++i)ui_hd_release(turn_own(kind,i));
+    turn_place[kind].live=FALSE;turn_forget();
+}
+static void turn_drawn(int slot,UINT i,DWORD serial) {if(slot>(int)(UI_HD_PAGE_COUNT-1u-TURN_PAGES))turn_used[UI_HD_PAGE_COUNT-1u-(UINT)slot][i]=serial;}
 /* An archive: a count, then for each file a 16-byte name, its size twice and
  * a zero; the files follow in that order. */
 static const BYTE *palette_cycle_file(const BYTE *archive,UINT length,const char *name,UINT *size) {
@@ -166,6 +184,7 @@ static BYTE *palette_cycle_archive(UINT track,UINT *length) {
 static void __cdecl palette_cycle_read(void) {
     old_palette_read();
     palette_cycle.waiting=palette_cycle.live=FALSE;
+    turn_end(TURN_CYCLE);
     const BYTE *config=*(const BYTE *const *)(game+0x517958);if(!config)return;
     UINT length=0;BYTE *archive=palette_cycle_archive(config[1],&length);
     if(archive) {
@@ -191,6 +210,7 @@ static int palette_cycle_claim(const char *filename,UINT first,UINT count) {
     if(palette_cycle.slot<first || palette_cycle.slot-first>=count)return -1;
     BOOL wanted=palette_cycle.waiting && hd_world_name(filename);
     palette_cycle.waiting=palette_cycle.live=FALSE;
+    turn_end(TURN_CYCLE);
     return wanted?(int)(palette_cycle.slot-first):-1;
 }
 /* The game's palette as page colours; like the sheets, colour 0 is see-through. */
@@ -235,10 +255,9 @@ static BYTE *palette_cycle_page(const char *filename,UINT page,UINT pages,BYTE *
     return pixels;
 }
 /* The shaded copies of a page (ui_hd.c) are less coloured. */
-static void ui_hd_scale_saturation(const BYTE *src,BYTE *dst,UINT width,float sat);
-static BOOL palette_cycle_write(IDirectDrawSurface *surface,UINT scale,const DWORD *colours,DWORD solid) {
-    RECT area={(LONG)(palette_cycle.x*scale),(LONG)(palette_cycle.y*scale),
-        (LONG)((palette_cycle.x+palette_cycle.width)*scale),(LONG)((palette_cycle.y+palette_cycle.height)*scale)};
+static void ui_hd_saturate(const BYTE *src,BYTE *dst,UINT width,UINT rows,UINT level);
+static BOOL palette_cycle_write_at(IDirectDrawSurface *surface,UINT left,UINT top,UINT scale,const DWORD *colours,DWORD solid) {
+    RECT area={(LONG)(left*scale),(LONG)(top*scale),(LONG)((left+palette_cycle.width)*scale),(LONG)((top+palette_cycle.height)*scale)};
     DDSURFACEDESC lock={0};lock.dwSize=sizeof(lock);
     HRESULT hr=surface->lpVtbl->Lock(surface,&area,&lock,DDLOCK_WAIT|DDLOCK_WRITEONLY,0);
     if(hr>=0) {
@@ -251,6 +270,29 @@ static BOOL palette_cycle_write(IDirectDrawSurface *surface,UINT scale,const DWO
     if(hr<0)wo_render_event("palette_cycle_error",(DWORD)hr);
     return hr>=0;
 }
+static BOOL palette_cycle_write(IDirectDrawSurface *surface,UINT scale,const DWORD *colours,DWORD solid) {
+    return palette_cycle_write_at(surface,palette_cycle.x,palette_cycle.y,scale,colours,solid);
+}
+/* Its own pages, of the scale the sheet's has; those that has are made. */
+static BOOL ui_hd_upload(const BYTE *pixels,UINT width,UINT height,UiHdPage *page);
+static void palette_cycle_make(UINT slot) {
+    if(slot!=palette_cycle.slot || !palette_cycle.live)return;
+    UINT scale=ui_hd_pages[slot].width/256,wide=palette_cycle.width*scale,high=palette_cycle.height*scale;
+    if(!scale || wide<128 || high<128 || (wide&(wide-1)) || (high&(high-1)))return;
+    BYTE *pixels=VirtualAlloc(0,wide*high*4,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);if(!pixels)return;
+    for(UINT i=0;i<4;++i) {
+        DWORD colours[PALETTE_CYCLE_COLOURS],pale[PALETTE_CYCLE_COLOURS];
+        if(!turn_pages(i)[slot].handle)continue;
+        palette_cycle_colours(colours);
+        ui_hd_saturate((const BYTE *)colours,(BYTE *)pale,4,4,i==2?1u:(i==3?2u:0u));
+        palette_cycle_paint(pixels,wide*4,scale,pale,i==1?0xff000000u:0);
+        if(ui_hd_upload(pixels,wide,high,turn_own(TURN_CYCLE,i)))turn_own(TURN_CYCLE,i)->world=TRUE;
+    }
+    VirtualFree(pixels,0,MEM_RELEASE);
+    turn_place[TURN_CYCLE]=(TurnPlace){turn_own(TURN_CYCLE,0)->handle!=0,slot,palette_cycle.x,palette_cycle.y,palette_cycle.width,palette_cycle.height};
+    turn_forget();
+    wo_render_event("palette_cycle_own_pages",turn_own(TURN_CYCLE,0)->handle?wide:0);
+}
 /* Once a frame at most, after it is presented: several steps may have turned
  * the palette since the last one. */
 static void palette_cycle_present(void) {
@@ -262,6 +304,17 @@ static void palette_cycle_present(void) {
     UiHdPage *page=ui_hd_pages+palette_cycle.slot,*opaque=ui_hd_opaque_pages+palette_cycle.slot;
     DWORD colours[PALETTE_CYCLE_COLOURS];
     if(between)palette_cycle_between(colours,1.0f-motion_back()); else palette_cycle_colours(colours);
+    if(turn_owns(TURN_CYCLE)) {
+        static DWORD last;BOOL anew=ui_present_serial-last>4u; /* coming into sight: all of them */
+        last=ui_present_serial;
+        for(UINT i=0;i<4;++i) {
+            UiHdPage *own=turn_own(TURN_CYCLE,i);DWORD pale[PALETTE_CYCLE_COLOURS];
+            if(!own->surface || (!anew && ui_present_serial-turn_used[TURN_CYCLE][i]>30u))continue;
+            ui_hd_saturate((const BYTE *)colours,(BYTE *)pale,4,4,i==2?1u:(i==3?2u:0u));
+            if(!palette_cycle_write_at(own->surface,0,0,own->width/palette_cycle.width,pale,i==1?0xff000000u:0))palette_cycle.live=FALSE;
+        }
+        return;
+    }
     if(!page->surface || !palette_cycle_write(page->surface,page->width/256,colours,0) ||
        (opaque->surface && !palette_cycle_write(opaque->surface,opaque->width/256,colours,0xff000000u)))
         palette_cycle.live=FALSE;
@@ -269,7 +322,7 @@ static void palette_cycle_present(void) {
         UiHdPage *copy_of=(i?ui_hd_sun_pages:ui_hd_shade_pages)+palette_cycle.slot;
         DWORD pale[PALETTE_CYCLE_COLOURS];
         if(!copy_of->surface)continue;
-        ui_hd_scale_saturation((const BYTE *)colours,(BYTE *)pale,4,i?0.91f:0.82f); /* sixteen of them: a picture of four by four */
+        ui_hd_saturate((const BYTE *)colours,(BYTE *)pale,4,4,i?2u:1u); /* sixteen of them: a picture of four by four */
         if(!palette_cycle_write(copy_of->surface,copy_of->width/256,pale,0))palette_cycle.live=FALSE;
     }
 }

@@ -20,11 +20,21 @@ typedef struct Scratch {
 #define SCRATCH_HD_LESS 131072u
 static BYTE scratch_hd[3][SCRATCH_HD];
 static Scratch scratch_own;
-static DWORD scratch_at; /* where a thread's is told, in its own block; 0: nobody but the game's has one */
+/* Where a thread's is told: in its own environment block, the first 64 of its slots; or in what
+ * that points to for the others. A game with all its drivers has none of the first left. */
+#define SCRATCH_SLOTS 0xe10u
+#define SCRATCH_MORE 0xf94u
+static DWORD scratch_at;   /* 0: nobody but the game's has one */
+static BOOL scratch_more;
 static __inline__ Scratch *scratch(void) {
     Scratch *s;
     if (!scratch_at) return &scratch_own;
-    __asm__("movl %%fs:(%1),%0" : "=r"(s) : "r"(scratch_at));
+    if (!scratch_more) __asm__("movl %%fs:(%1),%0" : "=r"(s) : "r"(scratch_at));
+    else {
+        BYTE *more;
+        __asm__("movl %%fs:(%1),%0" : "=r"(more) : "r"(SCRATCH_MORE));
+        s = more ? *(Scratch **)(more + scratch_at - 1u) : 0; /* (that is 1 more, not to be none) */
+    }
     return s ? s : &scratch_own;
 }
 static __inline__ BYTE *scratch_hd_at(UINT i) { Scratch *s = scratch(); return s->hd[i] ? s->hd[i] : scratch_hd[i]; }
@@ -44,16 +54,20 @@ static __inline__ UINT scratch_hd_room(void) { return scratch()->hd[0] ? SCRATCH
 #define ui_hd_deferred scratch_hd_at(2)
 #define ui_hd_tri_tiers (scratch()->hd_tiers)
 #define ui_hd_vertex_map (scratch()->hd_map)
+static DWORD scratch_slot;
+static BOOL scratch_in(DWORD slot) { /* as Windows numbers them */
+    if (slot >= 64u + 1024u) return FALSE;
+    scratch_slot = slot;
+    scratch_more = slot >= 64;
+    scratch_at = scratch_more ? (slot - 64u) * 4u + 1u : SCRATCH_SLOTS + slot * 4u;
+    return TRUE;
+}
 static BOOL scratch_ready(void) { /* may other threads have theirs? */
     static BOOL asked;
-    if (!asked) {
-        DWORD slot = TlsAlloc();
-        asked = TRUE;
-        if (slot < 64) scratch_at = 0xe10u + slot * 4u; /* TlsSlots of the thread's environment block */
-    }
+    if (!asked) { asked = TRUE; if (!scratch_in(TlsAlloc())) wo_render_event("scratch_no_slot", 1); }
     return scratch_at != 0;
 }
-static void scratch_use(Scratch *s) { TlsSetValue((scratch_at - 0xe10u) / 4u, s); } /* 0: the game's */
+static void scratch_use(Scratch *s) { TlsSetValue(scratch_slot, s); } /* 0: the game's */
 static Scratch *scratch_make(void) {
     Scratch *s = (Scratch *)VirtualAlloc(0, sizeof(Scratch) + 3u * SCRATCH_HD_LESS, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!s) return 0;

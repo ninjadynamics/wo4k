@@ -22,6 +22,7 @@ GetProcessTimes@20
 GetCurrentThread@0
 GetProcessAffinityMask@12
 SetThreadAffinityMask@8
+SetThreadPriority@8
 GetSystemTimeAsFileTime@4
 FileTimeToSystemTime@8
 FlushInstructionCache@12

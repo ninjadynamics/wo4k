@@ -2,6 +2,7 @@ LIBRARY WINMM.dll
 EXPORTS
 mciSendCommandA@16
 mciSendStringW@16
+mciGetDeviceIDW@4
 joyGetPosEx@8
 joyGetNumDevs@0
 joyGetDevCapsA@12

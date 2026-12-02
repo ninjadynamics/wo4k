@@ -1,6 +1,6 @@
 # src/video: runtime/wo4k-video.exe, the native movie player. The installer
 # copies it beside the game as wobble/wo4k-video.exe; src/video/main.c
-# documents its command line.
+# documents its command line. It holds the video recorder too (src/record).
 
 VIDEO_EXE := runtime/wo4k-video.exe
 VIDEO_CORE_OBJECTS := $(BUILD)/obj/src/video/video_core.o
@@ -17,9 +17,10 @@ VIDEO_LIBS := -lstrmiids -lmfuuid -lole32 -loleaut32 -luuid -lshell32 \
 $(BUILD)/obj/src/video/video.res.o: src/common/version.rc \
 	src/common/app.manifest $(GENERATED)/wo_version.h
 
-$(VIDEO_EXE): $(VIDEO_OBJECTS)
+$(VIDEO_EXE): $(VIDEO_OBJECTS) $(RECORD_OBJECTS)
 	$(call MKDIR,$(@D))
-	$(CC) $(GUI_LDFLAGS) $(VIDEO_OBJECTS) $(VIDEO_LIBS) -o $@
+	$(CC) $(GUI_LDFLAGS) $(VIDEO_OBJECTS) $(RECORD_OBJECTS) $(VIDEO_LIBS) \
+		$(RECORD_LIBS) -o $@
 
 .PHONY: video
 video: $(VIDEO_EXE)

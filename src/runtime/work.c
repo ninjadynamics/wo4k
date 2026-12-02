@@ -20,12 +20,16 @@ static void work_do(Work *w) {
         for (UINT i = from; i < to; ++i) w->item(i, w->arg);
     }
 }
+static volatile LONG work_frame; /* a frame waits for it: as it is not to be put off by what else there is */
 static DWORD WINAPI work_thread(void *param) {
+    LONG first = 0;
     for (;;) {
         if (WaitForSingleObject(*(HANDLE *)param, INFINITE) != WAIT_OBJECT_0) return 0;
         /* Each time: DDrawCompat may have put all there are back since (it does as it starts). */
         DWORD_PTR own = 0, all = 0;
         if (GetProcessAffinityMask(GetCurrentProcess(), &own, &all) && own) SetThreadAffinityMask(GetCurrentThread(), own);
+        LONG now = work_frame;
+        if (now != first) { first = now; SetThreadPriority(GetCurrentThread(), now ? THREAD_PRIORITY_TIME_CRITICAL : THREAD_PRIORITY_NORMAL); }
         for (;;) {
             LONG at = work_pool.gate;
             if (!(at & WORK_OPEN)) break;
@@ -54,7 +58,7 @@ static void work_make(void) {
     }
 }
 /* item(0..count-1, arg), in no order, `lot` of them taken at a time, by `most` at once. */
-static void work_run_by(UINT most, void (*item)(UINT, void *), void *arg, UINT count, UINT lot) {
+static void work_run_as(BOOL frame, UINT most, void (*item)(UINT, void *), void *arg, UINT count, UINT lot) {
     Work w = {item, arg, count, lot, 0};
     UINT n = count / lot;
     if (n > most) n = most;
@@ -64,6 +68,7 @@ static void work_run_by(UINT most, void (*item)(UINT, void *), void *arg, UINT c
         n = n - 1u < work_pool.threads ? n - 1u : work_pool.threads;
         if (n) {
             work_pool.work = &w;
+            work_frame = frame;
             InterlockedExchange(&work_pool.gate, WORK_OPEN);
             for (UINT i = 0; i < n; ++i) SetEvent(work_pool.go[i]);
             work_do(&w);
@@ -76,4 +81,5 @@ static void work_run_by(UINT most, void (*item)(UINT, void *), void *arg, UINT c
     }
     work_do(&w);
 }
+static void work_run_by(UINT most, void (*item)(UINT, void *), void *arg, UINT count, UINT lot) { work_run_as(FALSE, most, item, arg, count, lot); }
 static void work_run(void (*item)(UINT, void *), void *arg, UINT count, UINT lot) { work_run_by(WORK_THREADS, item, arg, count, lot); }

@@ -20,7 +20,9 @@ __attribute__((naked)) static void title_input(void) {
     __asm__ volatile("pushal\n\tcall _title_clock_frame\n\tmovl %eax,16(%esp)\n\tpopal\n\tjmp *_old_title_input");
 }
 static UINT title_left_count;
+static BOOL quick_title(void); /* quick_race.c */
 static void __cdecl title_screen(void) {
+    if(quick_title())return;
     movie_before_title();
     title_active=TRUE;title_clock_started=FALSE;
     old_title_screen();

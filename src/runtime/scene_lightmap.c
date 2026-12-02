@@ -24,12 +24,13 @@
 #define LM_NEAR 2600.0f      /* closer than this a face darkens what it stands over */
 typedef struct LmFace {
     WORD object, v[4];       /* the corners: 1 and 2 are the diagonal's; 3 is for a quad */
-    BYTE slot, corners;
+    BYTE slot, corners, round; /* round: lit as part of a round thing (lm_smooth) */
     WORD x, y, w, h;         /* its patch */
     UINT first, at;          /* its corners drawn; its texels in the workings */
     float open, opens[4];    /* 1, under the sky; 0, inside a tunnel; and at the corners */
     float side;              /* which side of it is seen, and how surely */
     RtVec3 p[4], n, cn[4];   /* world, Y up */
+    float lift[4];           /* how far over the corners a round thing's sun begins (lm_bulge) */
     float c[4][3];           /* the corners' own colours */
     float mean[3], most[3], rough, shown, near_by; /* what it came to, and how much it is looked at */
 } LmFace;
@@ -65,7 +66,9 @@ static LmLamp lm_lamp[LM_LAMPS];
 static UINT lm_lamp_count;
 
 static void lm_release(void) { ui_hd_release(&lm_page); ui_hd_release(&lm_spare); }
+static UINT lb_pasts; /* light_bake.c */
 static void lm_forget(void) {
+    lb_pasts = 0;
     lm_valid = FALSE;
     lm_handle = 0;
     lm_face_count = lm_scene_faces = 0;
@@ -208,32 +211,51 @@ static void lm_face_side(UINT i, void *arg) {
     float road = light_smoothstep(0.06f, 0.45f, (float)seen / 16.0f), self = light_smoothstep(0.04f, 0.40f, (float)own / 16.0f);
     f->open = road > self ? road : self;
 }
-/* Corners that meet, by place. */
-static int *lm_head, *lm_next;
-#define LM_PLACES 65536u
-static UINT lm_place_of(RtVec3 p) {
-    return rt_hash((DWORD)(int)(p.x * 0.25f + (p.x < 0 ? -0.5f : 0.5f)) * 73856093u ^ (DWORD)(int)(p.y * 0.25f + (p.y < 0 ? -0.5f : 0.5f)) * 19349663u ^
-                   (DWORD)(int)(p.z * 0.25f + (p.z < 0 ? -0.5f : 0.5f)) * 83492791u) & (LM_PLACES - 1u);
+/* Corners that meet. The places they lie at are told apart by how far they are from each other:
+ * rounded to a grid, two that are the same lay on either side of its lines, and the faces there
+ * had an edge of light between them. */
+static int *lm_head, *lm_next; /* of a place, its corners: face * 4 + corner */
+static int *lm_spot;           /* a corner's place */
+#define LM_PLACES (LM_FACES * 4u)
+static BOOL lm_same_place(RtVec3 a, RtVec3 b) { RtVec3 d = rv3_sub(a, b); return rv3_dot(d, d) < 36.0f; }
+static UINT lm_cell(RtVec3 p) { /* of 16 to a side */
+    return rt_hash((DWORD)(int)(p.x * 0.0625f + 4096.0f) * 73856093u ^ (DWORD)(int)(p.y * 0.0625f + 4096.0f) * 19349663u ^ (DWORD)(int)(p.z * 0.0625f + 4096.0f) * 83492791u) & (LM_PLACES - 1u);
 }
 static BOOL lm_meet(void) {
-    lm_head = (int *)rt_valloc((LM_PLACES + lm_face_count * 4u) * sizeof(int));
-    if (!lm_head) return FALSE;
-    lm_next = lm_head + LM_PLACES;
-    for (UINT i = 0; i < LM_PLACES; ++i) lm_head[i] = -1;
-    for (UINT i = 0; i < lm_face_count; ++i) for (UINT k = 0; k < lm_faces[i].corners; ++k) {
-        UINT h = lm_place_of(lm_faces[i].p[k]);
-        lm_next[i * 4 + k] = lm_head[h]; lm_head[h] = (int)(i * 4 + k);
+    lm_head = (int *)rt_valloc((LM_PLACES + lm_face_count * 8u) * sizeof(int));
+    int *cells = (int *)rt_valloc(LM_PLACES * 2u * sizeof(int)), *more = cells + LM_PLACES;
+    if (!lm_head || !cells) {
+        if (lm_head) VirtualFree(lm_head, 0, MEM_RELEASE);
+        if (cells) VirtualFree(cells, 0, MEM_RELEASE);
+        return FALSE;
     }
+    lm_next = lm_head + LM_PLACES;
+    lm_spot = lm_next + lm_face_count * 4u;
+    for (UINT i = 0; i < LM_PLACES; ++i) lm_head[i] = cells[i] = -1;
+    for (UINT i = 0; i < lm_face_count; ++i) for (UINT k = 0; k < lm_faces[i].corners; ++k) {
+        RtVec3 p = lm_faces[i].p[k];
+        int at = -1, me = (int)(i * 4u + k);
+        for (UINT near_by = 0; near_by < 8 && at < 0; ++near_by)
+            for (int j = cells[lm_cell(rv3_add(p, rv3(near_by & 1 ? 6.0f : -6.0f, near_by & 2 ? 6.0f : -6.0f, near_by & 4 ? 6.0f : -6.0f)))]; j >= 0 && at < 0; j = more[j])
+                if (lm_same_place(lm_faces[j / 4].p[j % 4], p)) at = lm_spot[j];
+        if (at < 0) { /* the first one there: the place goes by it */
+            UINT cell = lm_cell(p);
+            at = me;
+            more[me] = cells[cell]; cells[cell] = me;
+        }
+        lm_spot[me] = at;
+        lm_next[me] = lm_head[at]; lm_head[at] = me;
+    }
+    VirtualFree(cells, 0, MEM_RELEASE);
     return TRUE;
 }
-static BOOL lm_same_place(RtVec3 a, RtVec3 b) { RtVec3 d = rv3_sub(a, b); return rv3_dot(d, d) < 36.0f; }
 /* A face drawn twice in one place would be lit twice: the later one is the one seen. */
 static void lm_drop_doubles(void) {
     UINT to = 0;
     for (UINT i = 0; i < lm_face_count; ++i) {
         LmFace *f = lm_faces + i;
         BOOL again = FALSE;
-        for (int j = lm_head[lm_place_of(f->p[0])]; j >= 0 && !again; j = lm_next[j]) {
+        for (int j = lm_head[lm_spot[i * 4u]]; j >= 0 && !again; j = lm_next[j]) {
             const LmFace *g = lm_faces + j / 4;
             if ((UINT)(j / 4) <= i || g->corners != f->corners || rt_fabs(rv3_dot(g->n, f->n)) < 0.99f) continue;
             UINT met = 0;
@@ -248,6 +270,31 @@ static void lm_drop_doubles(void) {
     }
     lm_face_count = to;
 }
+/* What its fellows say is seen of a face, against what can be: a ledge behind a ridge went by the
+ * ridge, and was lit, or black, for a side nobody sees. Looked at closely, for there are few. */
+static void lm_face_sure(UINT i, void *arg) {
+    float *now = (float *)arg, side[2] = {0, 0};
+    const LmFace *f = lm_faces + i;
+    if (now[i] * f->side > 0 && rt_fabs(f->side) > 0.002f) return;
+    RtVec3 mid = f->corners == 4 ? rv3_mul(rv3_add(rv3_add(f->p[0], f->p[3]), rv3_add(f->p[1], f->p[2])), 0.25f)
+                                 : rv3_mul(rv3_add(f->p[0], rv3_add(f->p[1], f->p[2])), 1.0f / 3.0f);
+    UINT step = rt_road_count / 160u + 1u;
+    for (UINT r = i % step; r < rt_road_count; r += step) {
+        RtVec3 eye = rv3_add(rt_road_ctrs[r], rv3(0, 420.0f, 0)), e = rv3_sub(eye, mid);
+        if (rv3_dot(e, e) > 26000.0f * 26000.0f) continue;
+        for (UINT k = 0; k < f->corners; ++k) {
+            RtVec3 at = rv3_add(rv3_mul(mid, 0.35f), rv3_mul(f->p[k], 0.65f));
+            e = rv3_sub(eye, at);
+            float e2 = rv3_dot(e, e), l = light_sqrt(e2), c;
+            if (l < 400.0f) continue;
+            c = rv3_dot(e, f->n) / l;
+            if (rt_fabs(c) < 0.02f) continue;
+            if (!rt_bvh_occluded(rv3_add(at, rv3_mul(f->n, c > 0 ? 20.0f : -20.0f)), rv3_mul(e, 1.0f / l), 30.0f, l - 200.0f)) side[c > 0 ? 0 : 1] += rt_fabs(c) / (1.0f + e2 * (1.0f / (6000.0f * 6000.0f)));
+        }
+    }
+    if (side[0] > 4.0f * side[1] + 0.02f) now[i] = 1.0f;
+    if (side[1] > 4.0f * side[0] + 0.02f) now[i] = -1.0f;
+}
 /* Which side of a wall is seen is one question for all of it. */
 static void lm_agree(void) {
     float *now = (float *)rt_valloc(lm_face_count * 2u * sizeof(float)), *was = now + lm_face_count;
@@ -260,7 +307,7 @@ static void lm_agree(void) {
                 float sum = 0;
                 UINT n = 0;
                 for (UINT k = 0; k < f->corners; ++k)
-                    for (int j = lm_head[lm_place_of(f->p[k])]; j >= 0; j = lm_next[j]) {
+                    for (int j = lm_head[lm_spot[i * 4u + k]]; j >= 0; j = lm_next[j]) {
                         const LmFace *g = lm_faces + j / 4;
                         float turned = rv3_dot(g->n, f->n);
                         if ((UINT)(j / 4) == i || rt_fabs(turned) < 0.90f || !lm_same_place(g->p[j % 4], f->p[k])) continue;
@@ -270,26 +317,133 @@ static void lm_agree(void) {
                 if (n) now[i] = 0.4f * was[i] + 0.6f * sum / (float)n + 0.1f * lm_faces[i].side * light_sqrt(f->rough);
             }
         }
+        work_run(lm_face_sure, now, lm_face_count, 8);
         for (UINT i = 0; i < lm_face_count; ++i) if (now[i] < 0) lm_faces[i].n = rv3_mul(lm_faces[i].n, -1.0f);
         VirtualFree(now, 0, MEM_RELEASE);
     }
 }
 /* Corners that meet share their normal, unless they meet at an edge, and their sky. */
+static float lm_round; /* 0..1 how far what nature made is round, whatever its faces are: rock, stone, snow */
+enum { LM_GROUND = 1, LM_BENT = 2 }; /* what nature made; boards bent round a curve */
+static BYTE lm_natural(const LmFace *f) {
+    if (lm_round <= 0 || f->object == 0xffff || f->slot >= SHIP_SLOTS || !ship_page_source[f->slot].known) return 0;
+    float u = 0, v = 0;
+    for (UINT k = 0; k < f->corners; ++k) { u += rt_scn_objs[f->object].verts[f->v[k]].u / (float)f->corners; v += rt_scn_objs[f->object].verts[f->v[k]].v / (float)f->corners; }
+    const char *name = materials[mat_at(track_page_slot(ship_page_source[f->slot].name), ship_page_source[f->slot].page, u, v)].name;
+    if ((name[0] == 'r' && name[1] == 'o') || (name[0] == 's' && (name[1] == 'n' || (name[1] == 't' && name[2] == 'o'))) || (name[0] == 'a' && name[2] == 'h')) return LM_GROUND; /* rock*, snow, stone, ash */
+    if (name[0] == 'f' && name[1] == 'o') return LM_GROUND; /* foliage without holes: grass */
+    return name[0] == 'w' && name[1] == 'o' ? LM_BENT : 0;
+}
+/* A flat face of a round thing that itself turns away from the sun is in its own way, however far
+ * round it the thing still faces the sun: a big one, at the top of a ridge, was one black wedge.
+ * The sun's rays begin over it, as far as such a face may bulge; what really stands before it
+ * still does. The corners have it from all the faces that meet there, so it ends nowhere. */
+static float lm_bulge(const LmFace *f) {
+    float over = 1.0f - light_smoothstep(0.05f, 0.25f, rv3_dot(f->n, rt_ctx.sun_dir));
+    if (over <= 0) return 0;
+    RtVec3 c = rv3_cross(rv3_sub(f->p[1], f->p[0]), rv3_sub(f->p[2], f->p[0]));
+    float size = 0.30f * light_sqrt(light_sqrt(rv3_dot(c, c)) * (f->corners == 4 ? 1.0f : 0.5f));
+    return (size < 1500.0f ? size : 1500.0f) * over;
+}
+/* What of the faces that meet at a corner bends into one another there: whoever does with one
+ * does with all that one does, or of three in a row the middle one's corner would be lit by three
+ * and its fellows' by two each, and there was an edge of light between any two of them. Where
+ * that comes to something one of them faces away from, it ends at the sharper of their edges. */
+#define LM_MEET 48u
+static UINT lm_bends(UINT i, const UINT *at, UINT n, const BYTE *natural, BYTE *with, RtVec3 *sum) {
+    static const float least[7] = {0, 0.25f, 0.45f, 0.66f, 0.80f, 0.90f, 0.97f};
+    UINT in = 0;
+    for (UINT level = 0; level < 7; ++level) {
+        BOOL turned = FALSE, more = TRUE;
+        for (UINT a = 0; a < n; ++a) with[a] = at[a] == i;
+        while (more) {
+            more = FALSE;
+            for (UINT a = 0; a < n; ++a) for (UINT b = 0; b < n && !with[a]; ++b) {
+                float t = natural[at[a]] == LM_GROUND && natural[at[b]] == LM_GROUND ? 0.66f - 0.60f * lm_round : 0.66f;
+                if (t < least[level]) t = least[level];
+                if (with[b] && rv3_dot(lm_faces[at[a]].n, lm_faces[at[b]].n) >= t) { with[a] = 1; more = TRUE; }
+            }
+        }
+        *sum = rv3(0, 0, 0);
+        in = 0;
+        for (UINT a = 0; a < n; ++a) if (with[a]) { *sum = rv3_add(*sum, rv3_mul(lm_faces[at[a]].n, light_sqrt(lm_faces[at[a]].rough))); ++in; }
+        *sum = rv3_norm(*sum);
+        for (UINT a = 0; a < n; ++a) if (with[a] && rv3_dot(lm_faces[at[a]].n, *sum) < (natural[at[a]] == LM_GROUND ? 0.15f : 0.50f)) turned = TRUE;
+        if (!turned) break;
+    }
+    return in;
+}
+/* A corner that lies along another's edge, where that has none: it bends as the edge does there,
+ * or the edge's two sides are lit as two. Such an edge has no face but one. */
+static UINT lm_wide_cell(RtVec3 p) { /* of 64 to a side */
+    return rt_hash((DWORD)(int)(p.x * 0.015625f + 4096.0f) * 73856093u ^ (DWORD)(int)(p.y * 0.015625f + 4096.0f) * 19349663u ^ (DWORD)(int)(p.z * 0.015625f + 4096.0f) * 83492791u) & (LM_PLACES - 1u);
+}
+static UINT lm_tees(const BYTE *natural) {
+    int *cells = (int *)rt_valloc(LM_PLACES * 2u * sizeof(int)), *more = cells + LM_PLACES;
+    UINT found = 0;
+    if (!cells) return 0;
+    for (UINT i = 0; i < LM_PLACES; ++i) cells[i] = -1;
+    for (UINT i = 0; i < lm_face_count; ++i) for (UINT k = 0; k < lm_faces[i].corners; ++k) {
+        int me = (int)(i * 4u + k);
+        if (lm_spot[me] != me) continue;
+        UINT cell = lm_wide_cell(lm_faces[i].p[k]);
+        more[me] = cells[cell]; cells[cell] = me;
+    }
+    for (UINT i = 0; i < lm_face_count; ++i) for (UINT e = 0; natural[i] && e < lm_faces[i].corners; ++e) {
+        static const BYTE three[3][2] = {{0, 1}, {1, 2}, {2, 0}}, four[4][2] = {{0, 1}, {1, 3}, {3, 2}, {2, 0}};
+        const LmFace *f = lm_faces + i;
+        UINT a = f->corners == 4 ? four[e][0] : three[e][0], b = f->corners == 4 ? four[e][1] : three[e][1];
+        BOOL shared = FALSE;
+        for (int j = lm_head[lm_spot[i * 4u + a]]; j >= 0 && !shared; j = lm_next[j])
+            for (UINT k = 0; (UINT)(j / 4) != i && k < lm_faces[j / 4].corners; ++k) shared |= lm_spot[(j / 4) * 4 + (int)k] == lm_spot[i * 4u + b];
+        RtVec3 along = rv3_sub(f->p[b], f->p[a]);
+        float length = light_sqrt(rv3_dot(along, along));
+        if (shared || length < 60.0f) continue;
+        for (float s = 25.0f; s < length; s += 50.0f) for (UINT near_by = 0; near_by < 8; ++near_by) {
+            RtVec3 at = rv3_add(rv3_add(f->p[a], rv3_mul(along, s / length)), rv3(near_by & 1 ? 28.0f : -28.0f, near_by & 2 ? 28.0f : -28.0f, near_by & 4 ? 28.0f : -28.0f));
+            for (int j = cells[lm_wide_cell(at)]; j >= 0; j = more[j]) {
+                RtVec3 d = rv3_sub(lm_faces[j / 4].p[j % 4], f->p[a]);
+                float t = rv3_dot(d, along) / (length * length);
+                RtVec3 off = rv3_sub(d, rv3_mul(along, t));
+                if (t * length < 24.0f || t * length > length - 24.0f || rv3_dot(off, off) > 144.0f) continue;
+                for (int k = lm_head[j]; k >= 0; k = lm_next[k]) {
+                    LmFace *g = lm_faces + k / 4;
+                    if (natural[k / 4] != natural[i] || (UINT)(k / 4) == i || rv3_dot(g->n, f->n) < (natural[i] == LM_GROUND ? 0.45f : 0.80f)) continue;
+                    g->cn[k % 4] = rv3_norm(rv3_add(rv3_mul(f->cn[a], 1.0f - t), rv3_mul(f->cn[b], t)));
+                    g->lift[k % 4] = f->lift[a] + (f->lift[b] - f->lift[a]) * t;
+                    g->opens[k % 4] = f->opens[a] + (f->opens[b] - f->opens[a]) * t;
+                    ++found;
+                }
+            }
+        }
+    }
+    VirtualFree(cells, 0, MEM_RELEASE);
+    return found;
+}
 static void lm_smooth(void) {
+    static BYTE natural[LM_FACES];
+    if (lm_round > 0) mat_load();
+    for (UINT i = 0; i < lm_face_count; ++i) natural[i] = lm_faces[i].round = lm_natural(lm_faces + i);
     for (UINT i = 0; i < lm_face_count; ++i) for (UINT k = 0; k < lm_faces[i].corners; ++k) {
         LmFace *f = lm_faces + i;
-        RtVec3 p = f->p[k], sum = rv3(0, 0, 0);
-        float sky = 0, weight = 0;
-        for (int j = lm_head[lm_place_of(p)]; j >= 0; j = lm_next[j]) {
+        RtVec3 p = f->p[k];
+        float sky = 0, weight = 0, lift = 0;
+        UINT at[LM_MEET], n = 0;
+        BYTE with[LM_MEET], self = FALSE;
+        for (int j = lm_head[lm_spot[i * 4u + k]]; j >= 0; j = lm_next[j]) {
             const LmFace *g = lm_faces + j / 4;
             float w = light_sqrt(g->rough);
             if (!lm_same_place(g->p[j % 4], p)) continue;
             sky += g->open * w; weight += w;
-            if (rv3_dot(g->n, f->n) >= 0.66f) sum = rv3_add(sum, rv3_mul(g->n, w));
+            if (n < LM_MEET) { self |= (UINT)(j / 4) == i; at[n++] = (UINT)(j / 4); }
         }
-        f->cn[k] = rv3_norm(sum);
+        if (!self) at[n < LM_MEET ? n++ : n - 1u] = i;
+        lm_bends(i, at, n, natural, with, f->cn + k);
+        for (UINT a = 0; a < n; ++a) if (with[a] && natural[i] && natural[at[a]] == natural[i]) { float b = lm_bulge(lm_faces + at[a]); if (b > lift) lift = b; }
+        f->lift[k] = lift;
         f->opens[k] = weight > 0 ? sky / weight : f->open;
     }
+    if (lm_round > 0) lm_tees(natural);
 }
 /* Patches: as fine as they are seen, and shelved by height. */
 static UINT lm_span(float length, float texel) {
@@ -420,13 +574,18 @@ static void lm_hang_lamps(BOOL night) {
         for (UINT q = 0; q < 3; ++q) l->rgb[q] = lum > 1e-4f ? l->rgb[q] / l->count / lum * (0.20f + 1.25f * light_sqrt(lum)) : 0;
     }
 }
-static float lm_texel_at(const LmFace *f, UINT tx, UINT ty, RtVec3 *p, RtVec3 *n, float *c) { /* and how open it is */
-    float s = (float)tx / (float)(f->w - 1u), t = (float)ty / (float)(f->h - 1u), w[4] = {0, 0, 0, 0};
+static void lm_weights(const LmFace *f, UINT tx, UINT ty, float *w) { /* of its corners, for a texel */
+    float s = (float)tx / (float)(f->w - 1u), t = (float)ty / (float)(f->h - 1u);
+    w[0] = w[1] = w[2] = w[3] = 0;
     if (f->corners == 4 && s + t > 1.0f) { w[1] = 1.0f - t; w[2] = 1.0f - s; w[3] = s + t - 1.0f; }
     else {
         if (s + t > 1.0f) { float over = 0.5f * (s + t - 1.0f); s -= over; t -= over; } /* past a triangle's long side */
         w[0] = 1.0f - s - t; w[1] = s; w[2] = t;
     }
+}
+static float lm_texel_at(const LmFace *f, UINT tx, UINT ty, RtVec3 *p, RtVec3 *n, float *c) { /* and how open it is */
+    float w[4];
+    lm_weights(f, tx, ty, w);
     RtVec3 at = rv3(0, 0, 0), nn = rv3(0, 0, 0), out = rv3(0, 0, 0);
     float open = 0;
     c[0] = c[1] = c[2] = 0;
@@ -740,6 +899,7 @@ static BOOL lm_road_uv(UINT face, float fu, float fv, float *u, float *v) {
     *v = ((float)f->y + 0.5f + fv * (float)(f->h - 1u)) / (float)lm_high;
     return TRUE;
 }
+static float lm_sat_full = 0.30f, lm_sat_half = 0.14f; /* as bright as that, colours are full; half shade (ui_hd.c) */
 /* The corners' new colours, and what is drawn over them. */
 static void lm_build_verts(void) {
     for (UINT i = 0; i < lm_scene_faces; ++i) {
@@ -758,7 +918,7 @@ static void lm_build_verts(void) {
                 if (mine > old) c = (c & ~(255u << (16 - q * 8))) | mine << (16 - q * 8);
             }
             v[f->v[k]].color = c;
-            v[f->v[k]].reserved = !lm_profile->rt_dynamic_sat || lum > 0.30f ? RT_BAKED_MID_TAG : (lum > 0.14f ? RT_BAKED_SUN_TAG : RT_BAKED_SHADE_TAG);
+            v[f->v[k]].reserved = !lm_profile->rt_dynamic_sat || lum > lm_sat_full ? RT_BAKED_MID_TAG : (lum > lm_sat_half ? RT_BAKED_SUN_TAG : RT_BAKED_SHADE_TAG);
         }
     }
     for (UINT i = 0; i < lm_scene_faces; ++i) {

@@ -250,3 +250,11 @@ are taken (lit as the game lights it, fully lit, and unlit), then the race
 runs on. `python tools/Build-LightPreview.py` turns the three newest
 screenshots into the pictures. F9 does this only when the game is started
 through that script.
+
+## A race at once (testing)
+
+`Play.exe --race <track>[:<class>] [--race-seconds <n>]` goes straight to a race, driven by the
+autopilot: no notice, intro, title or menus. The track is its name or the beginning of it (`talons`,
+`sagarmatha`, `valparaiso`, `phenitia`, `gare`, `odessa`, `vostok`, `spilskinanke`); the class is 0 to 3,
+the track's own unless given. With `--race-seconds` the game ends by itself after as many seconds of
+racing. F6 takes the ship back. Without these the game starts as ever.

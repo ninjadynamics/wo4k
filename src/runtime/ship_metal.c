@@ -630,6 +630,7 @@ static void ship_probes_reset(void) {
     for (UINT i = 0; i < PROP_SLOTS; ++i) ship_probe[17 + i].valid = ship_field[15 + i].valid = FALSE;
     for (UINT f = 0; ship_face_tint && f < SCENE_TRACK_MAX_FACES; ++f) ship_face_tint[f][0] = -1.0f;
 }
+static void pad_throws(UINT f, float *rgb); /* pads.c */
 static void ship_radiance(const SceneTrackProfile *p, RtVec3 o, RtVec3 d, float *rgb) {
     float t; int tri;
     if (rt_bvh_closest(o, d, 60.0f, 40000.0f, &t, &tri)) {
@@ -638,6 +639,7 @@ static void ship_radiance(const SceneTrackProfile *p, RtVec3 o, RtVec3 d, float 
             static const float plain[3] = {0.10f, 0.10f, 0.12f};
             const float *tint = ship_face_tint && s->face < SCENE_TRACK_MAX_FACES && ship_face_tint[s->face][0] >= 0 ? ship_face_tint[s->face] : plain;
             ship_surface_light(tint, rt_track_colors[s->face * RT_GRID_VERTS + 12], rgb);
+            pad_throws(s->face, rgb);
         } else for (UINT q = 0; q < 3; ++q) rgb[q] = s->light[q];
         return;
     }
@@ -715,6 +717,7 @@ static void ship_face_light(UINT f, RtVec3 at, float *rgb) {
         float v = (top * (1 - fy) + low * fy) * (1.0f / 255.0f);
         rgb[q] = v * v; /* as light, near enough */
     }
+    pad_throws(f, rgb);
 }
 /* As it tints a hull: its hue - whole where it is a strong one, part of the way where it
  * is nearly white - and how bright, so that a ship still shows between the lamps. */

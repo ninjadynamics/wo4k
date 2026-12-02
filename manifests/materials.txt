@@ -95,7 +95,8 @@ S15   9   0   0 128 128 rock_snow
 S15   8 128   0 128 128 rock_snow
 S16   9 128   0  96  96 rock
 S16   7 152   5  96  96 rock
-S19  10 128 192  96  48 board
+S18   9 128 192 128  64 rust
+S19  10 128 192  96  48 rust
 S20   6 192 128  64 128 crowd
 S21  10 128  96  96  96 metal_dull
 S22   7  92 188  64  64 painted_metal
@@ -239,7 +240,7 @@ S22   7 192 128  64  64 lamp
 S23   9   0  32  64  64 painted_metal
 S24   8 128 128  64  64 glass
 S25   9  64  96  64  64 metal_dull
-S26   8  96  80  96  48 board
+S26   8  96  80  96  48 rust
 S27   9 192  66  64  64 rock
 
 [nrace06] odessa_keys
@@ -394,7 +395,7 @@ S23   9 224 159  32  97 concrete
 S24   8 192  64  64 192 painted_metal
 S25   8   0  64  64  64 metal_dull
 S25   8 192   0  64  64 metal_dull
-S26   9   0 208  96  48 board
+S26   9   0 208  96  48 rust
 S27   9  96 128 128 128 concrete
 S28   8 128   0  64  64 metal
 S29   8  64   0  64  64 metal_dull

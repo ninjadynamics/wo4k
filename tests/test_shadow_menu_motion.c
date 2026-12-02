@@ -92,6 +92,7 @@ static void test_projected_shadow_motion(BYTE *image){
              * compacted visibility order (ships 0 and 3) both execute. */
             ((ShadowFn)(image+RVA_draw_shadow))(0,ships);
             if(native_shadow_count!=(soft?96u:8u) || shadow_depth || !equal(before,ships,sizeof(ships)))ExitProcess(230);
+            if(shadow_quads!=2 || shadow_quad_ship[0]!=0 || shadow_quad_ship[1]!=3)ExitProcess(975); /* whose they are is known beforehand */
             for(UINT ship=0;ship<2;++ship){
                 float center=0;for(UINT c=0;c<4;++c)center+=native_shadow_capture[ship*4+c].z;
                 center*=.25f;

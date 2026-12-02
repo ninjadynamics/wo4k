@@ -24,11 +24,33 @@ static const char *__cdecl dx_error_text(HRESULT result) {
  * surface, or answers DDERR_NOEXCLUSIVEMODE while the game is not the active
  * fullscreen window. Drop the frame and retry on the next one, as DirectDraw
  * games do; the game redraws its whole back buffer every frame. Give up as
- * before only if it keeps failing for 300 frames in the foreground. */
+ * before only if it keeps failing for DX_ERROR_PATIENCE in the foreground:
+ * of time, not of frames, as a Flip that fails waits for no display.
+ *
+ * The game's window is minimized when another program comes in front, and
+ * Windows restores it on the way back. A program that only activates it
+ * leaves it minimized: the game then has the keyboard and nothing to show on.
+ * It restores its window itself. */
+#define DX_ERROR_PATIENCE 30000u
+#define DX_ERROR_ICONIC 250u /* left so for that long, it is not on its way */
 #define DX_ERROR_FLIP_LINE 1573
 #define DX_ERROR_SURFACE_LOST ((HRESULT)0x887601c2)
 #define DX_ERROR_NO_EXCLUSIVE_MODE ((HRESULT)0x887600e1)
-static DWORD dx_error_dropped,dx_error_streak;
+static DWORD dx_error_dropped,dx_error_since; /* when the game came to the front with nothing to show on; 0: it has not */
+static DWORD dx_error_iconic_since,dx_error_unminimized;
+/* The game is in front but minimized: is its window to be restored now? */
+static BOOL dx_error_unminimize(BOOL iconic,DWORD now) {
+    if(!iconic){dx_error_iconic_since=0;return FALSE;}
+    if(!dx_error_iconic_since){dx_error_iconic_since=now;return FALSE;}
+    if(now-dx_error_iconic_since<DX_ERROR_ICONIC)return FALSE;
+    dx_error_iconic_since=now;return TRUE;
+}
+/* It is in front, whole, and nothing is shown: for too long? */
+static BOOL dx_error_hopeless(BOOL foreground,DWORD now) {
+    if(!foreground){dx_error_since=0;return FALSE;}
+    if(!dx_error_since){dx_error_since=now;return FALSE;}
+    return now-dx_error_since>DX_ERROR_PATIENCE;
+}
 static BOOL dx_error_foreground(void) {
     DWORD process=0;GetWindowThreadProcessId(GetForegroundWindow(),&process);
     return process==GetCurrentProcessId();
@@ -36,13 +58,18 @@ static BOOL dx_error_foreground(void) {
 static BOOL dx_error_recover_flip(void) {
     IDirectDrawSurface *primary=*(IDirectDrawSurface **)(game+0x8f8d8);
     if(!primary)return FALSE;
-    BOOL foreground=dx_error_foreground();
-    dx_error_streak=foreground?dx_error_streak+1:0;
-    if(dx_error_streak>300)return FALSE;
+    HWND window=*(HWND *)(game+0xaf60c);
+    BOOL foreground=dx_error_foreground(),iconic=foreground && window && IsIconic(window);
+    DWORD now=GetTickCount()|1;
+    if(dx_error_unminimize(iconic,now)) {
+        if(!(dx_error_unminimized++%20))wo_render_event("dx_error_window_restored",dx_error_unminimized);
+        ShowWindow(window,SW_RESTORE);
+    }
+    if(dx_error_hopeless(foreground && !iconic,now))return FALSE;
     HRESULT restored=primary->lpVtbl->Restore(primary);
     if(restored<0 && restored!=DX_ERROR_NO_EXCLUSIVE_MODE) {wo_render_event("dx_error_restore_failed",(DWORD)restored);return FALSE;}
     if(!dx_error_dropped++)wo_render_event("dx_error_flip_lost",foreground);
-    if(!foreground)Sleep(15); /* no vsync wait while away: do not spin */
+    Sleep(15); /* no vsync wait meanwhile: do not spin */
     return TRUE;
 }
 static void __cdecl dx_error(void) {
@@ -53,7 +80,7 @@ static void __cdecl dx_error(void) {
     }
     if(!result && line==DX_ERROR_FLIP_LINE && dx_error_dropped) {
         wo_render_event("dx_error_flip_restored",dx_error_dropped);
-        dx_error_dropped=dx_error_streak=0;
+        dx_error_dropped=dx_error_since=dx_error_iconic_since=0;
     }
     if(result) {
         wo_render_event("dx_error_line",line);

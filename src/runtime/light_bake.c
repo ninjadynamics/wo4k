@@ -14,7 +14,7 @@
 #define LB_WHITE 3.2f         /* light without end is shown this bright, in linear light */
 #define LB_FAR 60000.0f
 typedef struct LbSource { BYTE sheet, kind, number, how, lo, own, keeps; float power, rgb[3]; char name[16]; } LbSource; /* how: 0 lamp, 1 the whole picture, 2 no picture, 3 lit windows, 4 no light: a picture with some drawn on it, shown no brighter than that */
-typedef struct LbTrack { float sky[3], horizon[3], sun[3], fill[3], hang, flood, bounce, lift, follow, raise, paint, least, pale, halo, deep, reach, neon, form, tint, key, hung, within, dim, indoors; BOOL listed; } LbTrack;
+typedef struct LbTrack { float sky[3], horizon[3], sun[3], fill[3], hang, flood, bounce, lift, follow, raise, paint, least, pale, halo, deep, reach, neon, form, tint, key, hung, within, dim, indoors, cone, outside, shade[3], edge[3], spark, middle, round, photo; BOOL listed; } LbTrack;
 typedef struct LbLight { RtVec3 at, n; float rgb[3], size, omni, weight; BYTE hung, keeps; } LbLight; /* hung: 1 over the road; 2 before a wall */
 static LbSource lb_source[LB_SOURCES];
 static LbTrack lb_track[SCENE_TRACK_SLOTS];
@@ -67,7 +67,7 @@ static void lb_parse(const char *t, UINT length) {
             if (sheet < SCENE_TRACK_SLOTS) lb_track[sheet].listed = TRUE;
         } else if (sheet && sheet < SCENE_TRACK_SLOTS && lb_word(t, &i, end, w, sizeof(w))) {
             LbTrack *k = lb_track + sheet;
-            float *three = lb_is(w, "sky") ? k->sky : (lb_is(w, "horizon") ? k->horizon : (lb_is(w, "sun") || lb_is(w, "moon") ? k->sun : (lb_is(w, "fill") ? k->fill : 0)));
+            float *three = lb_is(w, "sky") ? k->sky : (lb_is(w, "horizon") ? k->horizon : (lb_is(w, "sun") || lb_is(w, "moon") ? k->sun : (lb_is(w, "fill") ? k->fill : (lb_is(w, "shade") ? k->shade : (lb_is(w, "edge") ? k->edge : 0)))));
             if (three) for (UINT q = 0; q < 3; ++q) lb_number(t, &i, end, three + q);
             else if (lb_is(w, "hang")) lb_number(t, &i, end, &k->hang);
             else if (lb_is(w, "flood")) lb_number(t, &i, end, &k->flood);
@@ -89,6 +89,12 @@ static void lb_parse(const char *t, UINT length) {
             else if (lb_is(w, "within")) lb_number(t, &i, end, &k->within);
             else if (lb_is(w, "dim")) lb_number(t, &i, end, &k->dim);
             else if (lb_is(w, "indoors")) lb_number(t, &i, end, &k->indoors);
+            else if (lb_is(w, "cone")) lb_number(t, &i, end, &k->cone);
+            else if (lb_is(w, "outside")) lb_number(t, &i, end, &k->outside);
+            else if (lb_is(w, "spark")) lb_number(t, &i, end, &k->spark);
+            else if (lb_is(w, "middle")) lb_number(t, &i, end, &k->middle);
+            else if (lb_is(w, "round")) lb_number(t, &i, end, &k->round);
+            else if (lb_is(w, "photo")) lb_number(t, &i, end, &k->photo);
             else {
                 UINT how = lb_is(w, "lamp") ? 0u : (lb_is(w, "glow") ? 1u : (lb_is(w, "plain") ? 2u : (lb_is(w, "panes") ? 3u : (lb_is(w, "painted") ? 4u : 5u))));
                 if (how < 5 && lb_sources < LB_SOURCES) {
@@ -237,9 +243,56 @@ static void lb_hue(const float *paint, float *hue) {
     for (UINT q = 0; q < 3; ++q) hue[q] = lb_now->follow > 0 ? paint[q] * k : 1.0f;
 }
 typedef struct LbPart { RtVec3 at; float rgb[3], area; } LbPart;
+/* What gives light, for its glow (bloom.c): the triangles, and how much of one they are. */
+#define LB_EMITS 6144u
+typedef struct LbEmit { RtVec3 p[3], mid; float uv[3][2], size, level; BYTE slot; } LbEmit; /* slot: whose page of lamps; 255 none, all of it is one */
+static LbEmit *lb_emit;
+static UINT lb_emits;
+static BOOL lb_noting;
+static RtVec3 lb_road_below(RtVec3 p, RtVec3 *up) {
+    UINT best_at = 0;
+    float best = 1e30f;
+    for (UINT i = 0; i < rt_ctx.face_count; i += 2) {
+        const BYTE *f = rt_ctx.faces + i * 20;
+        if (!(f[15] & 1)) continue;
+        RtVec3 e = rv3_sub(rv3_mul(rv3_add(rt_tr_verts[((const WORD *)f)[0]], rt_tr_verts[((const WORD *)f)[2]]), 0.5f), p);
+        float e2 = rv3_dot(e, e);
+        if (e2 < best) { best = e2; best_at = i; }
+    }
+    const BYTE *f = rt_ctx.faces + best_at * 20;
+    *up = rv3_norm(rv3((float)*(const SHORT *)(f + 8), -(float)*(const SHORT *)(f + 10), (float)*(const SHORT *)(f + 12)));
+    if (up->y < 0) *up = rv3_mul(*up, -1.0f);
+    return rv3_mul(rv3_add(rt_tr_verts[((const WORD *)f)[0]], rt_tr_verts[((const WORD *)f)[2]]), 0.5f);
+}
+static UiHdPage lb_lamp_page[SHIP_SLOTS]; /* a page's lamps: white, and all else black */
+static DWORD lb_lamp_serial;
+static BOOL lb_lamp_wanted[SHIP_SLOTS];
+static void lb_note(const RtVec3 *p, const LbSource *s, float area, const float *hue, UINT slot, const float (*uv)[2]) {
+    float top = hue[0] > hue[1] ? hue[0] : hue[1], most = 0;
+    if (hue[2] > top) top = hue[2];
+    if (lb_emits >= LB_EMITS || top <= 0.02f || area < 60.0f || s->how == 4) return;
+    LbEmit *e = lb_emit + lb_emits++;
+    e->mid = rv3_mul(rv3_add(p[0], rv3_add(p[1], p[2])), 1.0f / 3.0f);
+    for (UINT k = 0; k < 3; ++k) { RtVec3 d = rv3_sub(p[k], e->mid); float far_off = rv3_dot(d, d); e->p[k] = p[k]; if (far_off > most) most = far_off; }
+    e->size = light_sqrt(most);
+    e->slot = s->how == 2 || slot >= SHIP_SLOTS ? 255 : (BYTE)slot;
+    for (UINT k = 0; k < 3; ++k) { e->uv[k][0] = uv[k][0]; e->uv[k][1] = uv[k][1]; }
+    if (e->slot != 255) lb_lamp_wanted[slot] = TRUE;
+    e->level = light_clamp(top, 0, 1) * (s->how == 1 ? (rt_ctx.prof->rt_screens > 0 ? 0.90f : 0.55f) : s->how == 3 ? 0.70f : 1.0f);
+    if (rt_ctx.prof->rt_track_ice > 0) return; /* And where the road mirrors it (ice does not). */
+    RtVec3 up, at = lb_road_below(e->mid, &up);
+    float over = rv3_dot(rv3_sub(e->mid, at), up);
+    if (lb_emits >= LB_EMITS || over < 40.0f || over > 2600.0f) return;
+    LbEmit *r = lb_emit + lb_emits++;
+    *r = *e;
+    r->mid = rv3_sub(e->mid, rv3_mul(up, 2.0f * over));
+    for (UINT k = 0; k < 3; ++k) r->p[k] = rv3_add(r->mid, rv3_mul(rv3_sub(rv3_sub(e->p[k], rv3_mul(up, 2.0f * rv3_dot(rv3_sub(e->p[k], at), up))), r->mid), 1.25f)); /* (a road is not a mirror) */
+    r->level = e->level * 0.45f;
+}
 static void lb_triangle_lamps(const RtVec3 *p, RtVec3 n, const LbSource *s, UINT slot, const float (*uv)[2], const float *paint, const float *hue) {
     RtVec3 e1 = rv3_sub(p[1], p[0]), e2 = rv3_sub(p[2], p[0]), cr = rv3_cross(e1, e2);
     float area = 0.5f * light_sqrt(rv3_dot(cr, cr)), wide = s->how == 3 ? 1500.0f : (s->how == 1 ? 620.0f : 300.0f);
+    if (lb_noting) { lb_note(p, s, area, hue, slot, uv); return; }
     if (area < 60.0f || s->how == 4) return;
     UINT m = (UINT)(light_sqrt(2.0f * area) / 26.0f) + 1u;
     if (m < 4) m = 4;
@@ -311,16 +364,13 @@ static void lb_own_light(UINT sets) {
         for (UINT k = 0; k < sets; ++k) for (UINT t = 0; t < lists[k].count && lists[k].triangles && lists[k].count <= 4096; ++t) {
             const ShadowTriangle *q = lists[k].triangles + t;
             const WORD id[3] = {q->a, q->b, q->c};
-            float wide = 0;
             UINT top = 0;
             for (UINT j = 0; j < 3; ++j) {
                 if (id[j] >= ref->vert_count) { top = 0; break; }
-                const LitVertex *c = ref->verts + id[j], *o = ref->verts + id[0];
                 DWORD x = rt_scn_orig_rgb[ref->orig_offset + id[j]];
-                wide += rt_fabs(c->u - o->u) + rt_fabs(c->v - o->v);
                 for (UINT b = 0; b < 24; b += 8) if ((x >> b & 255) > top) top = x >> b & 255;
             }
-            if (top < plain->lo || (wide > 0.001f && lb_picture(k, ref->verts[id[0]].u, ref->verts[id[0]].v))) continue;
+            if (top < plain->lo || lb_picture(k, ref->verts[id[0]].u, ref->verts[id[0]].v)) continue; /* (a bar has a picture: lb_is_plain) */
             for (UINT j = 0; j < 3; ++j) rt_scn_emissive[ref->orig_offset + id[j]] = 1;
         }
     }
@@ -336,7 +386,7 @@ static RtVec3 lb_road_near(RtVec3 p) {
     return at;
 }
 static void lb_find_lamps(UINT sets) {
-    lb_lights = lb_hung = 0;
+    if (!lb_noting) lb_lights = lb_hung = 0;
     for (UINT i = 0; i < rt_ctx.face_count; ++i) {
         const BYTE *f = rt_ctx.faces + i * 20;
         const WORD *v = (const WORD *)f;
@@ -375,7 +425,8 @@ static void lb_find_lamps(UINT sets) {
                 for (UINT x = 0; x < 3; ++x) paint[x] += (float)((o >> (16 - x * 8)) & 255) * (1.0f / 765.0f);
             }
             for (UINT x = 0; x < 3; ++x) if (paint[x] > top) top = paint[x];
-            const MatRect *pic = wide > 0.001f ? lb_picture(k, (uv[0][0] + uv[1][0] + uv[2][0]) / 3.0f, (uv[0][1] + uv[1][1] + uv[2][1]) / 3.0f) : 0;
+            const MatRect *pic = lb_picture(k, (uv[0][0] + uv[1][0] + uv[2][0]) / 3.0f, (uv[0][1] + uv[1][1] + uv[2][1]) / 3.0f);
+            if (pic && wide <= 0.001f) continue; /* a board's bar: its picture's light is the picture's to give */
             const LbSource *s = pic ? lb_source_of(pic) : (plain && top * 255.0f >= (float)plain->lo ? plain : 0);
             if (!s) continue;
             RtVec3 p[3] = {rt_scn_world[ref->orig_offset + q->a], rt_scn_world[ref->orig_offset + q->b], rt_scn_world[ref->orig_offset + q->c]};
@@ -387,6 +438,9 @@ static void lb_find_lamps(UINT sets) {
         }
     }
 }
+#define LB_SKIP 0.5f /* of a ray's way: it begins off what it is of. (Ten units, as it was, are through the wall of a corner.) */
+static float lb_scale_most(UINT k); /* (lb_fit) */
+#define LB_COLOURED 1.5f /* so much more a coloured fixture gives in a photograph: a tunnel lit by its statues' eyes is lit by them */
 /* --- Rays --- */
 static void lb_weights(UINT t, RtVec3 p, float *w) { /* of its corners */
     const RtTri *tr = rt_tris + t;
@@ -404,16 +458,27 @@ static BOOL lb_through(UINT t, RtVec3 p) { /* a hole, there? */
     const BYTE *c;
     if (!(lb_tri_turn[t] & 2u) || !lb_tri_uv(t, &slot, uv)) return FALSE;
     lb_weights(t, p, w);
-    return lb_texel(slot, uv[0][0] * w[0] + uv[1][0] * w[1] + uv[2][0] * w[2], uv[0][1] * w[0] + uv[1][1] * w[1] + uv[2][1] * w[2], &c) && !c[3];
+    /* As much of it is there as its picture has between texels, not texel by texel: of the rays
+     * through a leaf's edge, so many go by. Which ones, by where they meet it. */
+    float u = (uv[0][0] * w[0] + uv[1][0] * w[1] + uv[2][0] * w[2]) * 256.0f - 0.5f, v = (uv[0][1] * w[0] + uv[1][1] * w[1] + uv[2][1] * w[2]) * 256.0f - 0.5f;
+    float fu = u - (float)(int)u, fv = v - (float)(int)v, there = 0;
+    if (u < 0) { u = 0; fu = 0; }
+    if (v < 0) { v = 0; fv = 0; }
+    for (UINT k = 0; k < 4; ++k) {
+        float a = (k & 1 ? (float)((int)u + 1) : (float)(int)u) + 0.5f, b = (k & 2 ? (float)((int)v + 1) : (float)(int)v) + 0.5f;
+        if (lb_texel(slot, a / 256.0f, b / 256.0f, &c) && c[3]) there += (k & 1 ? fu : 1.0f - fu) * (k & 2 ? fv : 1.0f - fv);
+    }
+    DWORD h = rt_hash((DWORD)(int)(p.x * 7.0f) * 73856093u ^ (DWORD)(int)(p.y * 7.0f) * 19349663u ^ (DWORD)(int)(p.z * 7.0f) * 83492791u);
+    return there <= (float)(h & 0xffffu) / 65536.0f;
 }
 static BOOL lb_meets(RtVec3 o, RtVec3 d, float from, float to, float *t, int *tri) {
     float least = from;
-    for (UINT k = 0; k < 8; ++k) {
+    for (UINT k = 0; k < 48; ++k) { /* (through all of a tree's leaves) */
         if (!rt_bvh_closest(o, d, least, to, t, tri)) return FALSE;
         if (!lb_holed || !lb_through((UINT)*tri, rv3_add(o, rv3_mul(d, *t)))) return TRUE;
         least = *t + 4.0f;
     }
-    return FALSE;
+    return TRUE; /* (so many leaves: none gets through) */
 }
 static BOOL lb_blocked(RtVec3 o, RtVec3 d, float from, float to) {
     float t; int tri;
@@ -467,7 +532,27 @@ static float lb_reached(const LbLight *l, float dist) {
     return k * k;
 }
 /* Straight from the lamps and the sun. `n` as it is shaded, `flat` as it is. */
-static void lb_straight(RtVec3 p, RtVec3 n, RtVec3 flat, const LbHere *h, UINT lamp_rays, UINT sun_rays, float ju, float jv, float *out) {
+/* Where the sun's rays of a texel begin: over a round thing, where it bulges (lm_bulge). */
+static RtVec3 lb_over(const LmFace *f, UINT x, UINT y, RtVec3 p, RtVec3 n) {
+    if (!f->round || f->lift[0] + f->lift[1] + f->lift[2] + f->lift[3] <= 0) return p;
+    float w[4], lift = 0;
+    lm_weights(f, x, y, w);
+    for (UINT k = 0; k < f->corners; ++k) lift += f->lift[k] * w[k];
+    return rv3_add(p, rv3_mul(n, lift));
+}
+/* Between the pieces of a cave's rock are cracks no wider than a few units, and the sun came in
+ * through them in spots. Indoors it has come through something wider, or not at all. */
+#define LB_CRACK 30.0f
+static BOOL lb_sun_comes(RtVec3 p, RtVec3 n, RtVec3 d) {
+    if (lb_blocked(p, d, LB_SKIP, 120000.0f)) return FALSE;
+    RtVec3 o = rv3_sub(n, rv3_mul(d, rv3_dot(n, d))), c;
+    float l = light_sqrt(rv3_dot(o, o));
+    if (l < 0.05f) o = rt_ctx.sun_t; else o = rv3_mul(o, 1.0f / l); /* (away from what it falls on) */
+    c = rv3_mul(rv3_cross(d, o), LB_CRACK);
+    return !lb_blocked(rv3_add(p, rv3_mul(o, LB_CRACK)), d, LB_SKIP, 120000.0f) &&
+           (!lb_blocked(rv3_add(p, c), d, LB_SKIP, 120000.0f) || !lb_blocked(rv3_sub(p, c), d, LB_SKIP, 120000.0f));
+}
+static void lb_straight(RtVec3 p, RtVec3 over, RtVec3 n, RtVec3 flat, BOOL inside, const LbHere *h, UINT lamp_rays, UINT sun_rays, float ju, float jv, float *out) {
     out[0] = out[1] = out[2] = 0;
     for (UINT k = 0; k < h->n; ++k) {
         const LbLight *l = lb_light + h->id[k];
@@ -485,20 +570,20 @@ static void lb_straight(RtVec3 p, RtVec3 n, RtVec3 flat, const LbHere *h, UINT l
             rt_sincos(6.2831853f * LB_V(r, jv + (float)k * 0.381966f), &s, &c);
             RtVec3 e = rv3_sub(rv3_add(l->at, rv3_add(rv3_mul(a, rad * c), rv3_mul(b, rad * s))), p);
             float el = light_sqrt(rv3_dot(e, e));
-            if (el < 20.0f || !lb_blocked(p, rv3_mul(e, 1.0f / el), 6.0f, el - 12.0f)) ++seen;
+            if (el < 20.0f || !lb_blocked(p, rv3_mul(e, 1.0f / el), LB_SKIP, el - 12.0f)) ++seen;
         }
         if (seen) for (UINT q = 0; q < 3; ++q) out[q] += l->rgb[q] * g * (float)seen / (float)rays;
     }
     float turned = rv3_dot(n, rt_ctx.sun_dir);
     if (turned > 0 && rv3_dot(flat, rt_ctx.sun_dir) > -0.05f && lb_sun[0] + lb_sun[1] + lb_sun[2] > 0) {
         UINT seen = 0, sent = 0;
-        float cone = rt_ctx.prof->rt_sun_cone * 0.55f;
+        float cone = lb_now->cone > 0 ? lb_now->cone : rt_ctx.prof->rt_sun_cone * 0.55f;
         for (UINT r = 0; r < sun_rays; ++r) {
             float s, c, rad = light_sqrt(LB_U(r, ju)) * cone;
             rt_sincos(6.2831853f * LB_V(r, jv), &s, &c);
             RtVec3 d = rv3_norm(rv3_add(rt_ctx.sun_dir, rv3_add(rv3_mul(rt_ctx.sun_t, rad * c), rv3_mul(rt_ctx.sun_b, rad * s))));
             ++sent;
-            if (!lb_blocked(p, d, 10.0f, 120000.0f)) ++seen;
+            if (inside ? lb_sun_comes(over, n, d) : !lb_blocked(over, d, LB_SKIP, 120000.0f)) ++seen;
             if (r == 3 && (seen == 0 || seen == 4)) break;
         }
         for (UINT q = 0; q < 3; ++q) out[q] += lb_sun[q] * turned * (float)seen / (float)sent;
@@ -548,7 +633,7 @@ static void lb_gather(RtVec3 p, RtVec3 n, RtVec3 flat, UINT rays, float ju, floa
         rt_sincos(6.2831853f * LB_V(r, jv), &s, &c);
         RtVec3 d = rv3_add(rv3_add(rv3_mul(a, rad * c), rv3_mul(b, rad * s)), rv3_mul(n, light_sqrt(1.0f - u)));
         if (rv3_dot(d, flat) < 0.01f) d = rv3_add(d, rv3_mul(flat, -2.0f * rv3_dot(d, flat) + 0.02f));
-        if (lb_meets(p, d, 5.0f, LB_FAR, &t, &tri)) lb_sends((UINT)tri, rv3_add(p, rv3_mul(d, t)), d, fine, rgb);
+        if (lb_meets(p, d, LB_SKIP, LB_FAR, &t, &tri)) lb_sends((UINT)tri, rv3_add(p, rv3_mul(d, t)), d, fine, rgb);
         else lb_sky_at(d, rgb);
         for (UINT q = 0; q < 3; ++q) sum[q] += rgb[q];
     }
@@ -579,7 +664,9 @@ static void lb_tri_prepare(UINT t, void *arg) {
                 sum[q] = k * (lb_linear[(rt_scn_orig_rgb[o + s->a] >> (16 - q * 8)) & 255] + lb_linear[(rt_scn_orig_rgb[o + s->b] >> (16 - q * 8)) & 255] + lb_linear[(rt_scn_orig_rgb[o + s->c] >> (16 - q * 8)) & 255]);
         } else sum[0] = sum[1] = sum[2] = 0.1f;
     }
-    for (UINT q = 0; q < 3; ++q) lb_tri_albedo[t][q] = light_clamp(sum[q] * 2.2f, 0, 0.85f) * lb_now->bounce; /* the pictures are darker than what they show would be */
+    float own = 2.2f; /* the pictures are darker than what they show would be */
+    if (lb_now->photo > 0 && lb_tri_face[t] >= 0) own -= 0.8f * light_clamp(lb_now->photo, 0, 1) * lm_faces[lb_tri_face[t]].open; /* out of doors, as much as rock and wood send back, or shade is as light as what is in the sun */
+    for (UINT q = 0; q < 3; ++q) lb_tri_albedo[t][q] = light_clamp(sum[q] * own, 0, 0.85f) * lb_now->bounce;
 }
 static RtVec3 lb_tri_normal(UINT t) {
     if (lb_tri_face[t] >= 0) return lm_faces[lb_tri_face[t]].n;
@@ -603,7 +690,8 @@ static void lb_tri_straight(UINT t, void *arg) {
     lb_here(rt_tris[t].ctr, r > r2 ? r : r2, 0.003f, &h);
     for (UINT k = 0; k < 4; ++k) {
         float got[3];
-        lb_straight(rv3_add(lb_tri_point(t, k), rv3_mul(n, 14.0f)), n, n, &h, 2, 4, 0.13f + 0.25f * (float)k, 0.41f + 0.25f * (float)k, got);
+        RtVec3 off = rv3_add(lb_tri_point(t, k), rv3_mul(n, 14.0f));
+        lb_straight(off, off, n, n, FALSE, &h, 2, 4, 0.13f + 0.25f * (float)k, 0.41f + 0.25f * (float)k, got);
         for (UINT q = 0; q < 3; ++q) sum[q] += 0.25f * got[q];
     }
     for (UINT q = 0; q < 3; ++q) lb_tri_dir[t][q] = sum[q];
@@ -644,7 +732,7 @@ static void lb_goal_fixed(UINT i, void *arg) { /* what comes from the sky and th
     UINT open = 0;
     static const LbHere none;
     if (!g->use) return;
-    lb_straight(g->p, g->n, g->n, &none, 1, 6, 0.37f, 0.71f, g->fixed);
+    lb_straight(g->p, g->p, g->n, g->n, FALSE, &none, 1, 6, 0.37f, 0.71f, g->fixed);
     for (UINT k = 0; k < 24; ++k) {
         RtVec3 a, b;
         float u = LB_U(k, 0.5f), s, c, rad = light_sqrt(u), rgb[3];
@@ -758,7 +846,7 @@ static void lb_balance(UINT n, UINT times, UINT begin) { /* `begin`: the first t
                 for (UINT k = LB_OWN_HERE; k < LB_OWN_HERE + g->hung; ++k) { float w = g->weight * g->g[k]; up[g->id[k]][q] += w * b; down[g->id[k]][q] += w * e; }
             }
         }
-        for (UINT k = 0; k < lb_first; ++k) if (down[k][0] > 1e-12f) lb_scale[k] = light_clamp(lb_scale[k] * light_clamp(up[k][0] / down[k][0], 0.7f, 1.3f), lb_least[k], 1.5f);
+        for (UINT k = 0; k < lb_first; ++k) if (down[k][0] > 1e-12f) lb_scale[k] = light_clamp(lb_scale[k] * light_clamp(up[k][0] / down[k][0], 0.7f, 1.3f), lb_least[k], lb_scale_most(k)); /* (a photograph has its fixtures light what they must alone) */
         for (UINT k = lb_first; k < lb_lights; ++k) for (UINT q = 0; q < 3; ++q) {
             LbLight *l = lb_light + k;
             if (k >= begin && it == 0) l->rgb[q] = down[k][q] > 1e-12f ? light_clamp(up[k][q] / down[k][q] - 0.8f, 0.02f, 4.0f) * 0.3f * l->size * l->size : 0; /* to begin with */
@@ -812,6 +900,38 @@ static void lb_floods(UINT n) {
     }
 }
 /* As strong as the road and what stands by it are painted to say, less what the rest gives. */
+/* Of a cave's lamps, hung or drawn, those a lamp that is drawn leads to from one to the next
+ * (`in`: they are indoors). A cave with none that is drawn has none. */
+#define LB_CAVE_NEXT 5000.0f
+static void lb_lamps_lit(const BYTE *in, BYTE *lit) {
+    for (UINT k = 0; k < lb_lights; ++k) lit[k] = k < lb_first;
+    for (BOOL more = TRUE; more;) {
+        more = FALSE;
+        for (UINT k = lb_first; k < lb_lights; ++k) for (UINT j = 0; j < lb_lights && !lit[k] && in[k]; ++j) {
+            if (!lit[j] || (j >= lb_first && !in[j])) continue;
+            RtVec3 d = rv3_sub(lb_light[j].at, lb_light[k].at);
+            if (rv3_dot(d, d) < LB_CAVE_NEXT * LB_CAVE_NEXT) { lit[k] = 1; more = TRUE; }
+        }
+    }
+}
+/* Does the day come to there, from above or along the ground (a tunnel open at its side)? */
+static BOOL lb_sees_day(RtVec3 at) {
+    for (UINT r = 0; r < 32; ++r) {
+        float y = r < 16 ? 0.15f + 0.80f * LB_U(r, 0.5f) : -0.05f + 0.35f * LB_U(r - 16u, 0.5f), s, c, out = light_sqrt(1.0f - y * y);
+        rt_sincos(6.2831853f * LB_V(r & 15u, 0.5f), &s, &c);
+        if (!lb_blocked(at, rv3(out * c, y, out * s), 10.0f, LB_FAR)) return TRUE;
+    }
+    return FALSE;
+}
+/* How far the fit may turn a drawn lamp up. In a photograph the fixtures light what they must
+ * alone, and a coloured one (a statue's eyes) is the one a place was built to be lit by. */
+static float lb_scale_most(UINT k) {
+    if (lb_now->photo <= 0) return 1.5f;
+    const float *c = lb_light[k].rgb;
+    float top = lb_top(c) + 1e-6f, low = c[0] < c[1] ? c[0] : c[1];
+    if (c[2] < low) low = c[2];
+    return 4.0f + 60.0f * light_smoothstep(0.30f, 0.80f, 1.0f - low / top);
+}
 static void lb_fit(void) {
     UINT n = rt_ctx.face_count, most = n + lm_scene_faces;
     lb_first = lb_lights;
@@ -881,6 +1001,7 @@ static void lb_fit(void) {
             wo_render_event("light_day", (DWORD)(k * 1000.0f));
         }
         lb_hang();
+        if (lb_by_day() && lb_now->photo > 0) { lb_lights = lb_first; lb_hung = 0; } /* none hung: a photograph's light is the day's and the fixtures', and these are as strong as they must be without */
         lb_flood = lb_lights;
         work_run(lb_goal_lamps, 0, n, 8);
         /* Where the road is painted in one strong colour, that is the place's, and its white
@@ -903,7 +1024,7 @@ static void lb_fit(void) {
                     g->got[q] = round ? lb_tri_ind[g->tri][q] - (sky < lb_tri_ind[g->tri][q] ? sky : lb_tri_ind[g->tri][q]) : 0.15f * g->want[q];
                 }
             }
-            if (round == 2 && lb_now->flood > 0) { lb_floods(n); work_run(lb_goal_lamps, 0, n, 8); lb_balance(n, 30, lb_flood); }
+            if (round == 2 && lb_now->flood > 0 && !(lb_by_day() && lb_now->photo > 0)) { lb_floods(n); work_run(lb_goal_lamps, 0, n, 8); lb_balance(n, 30, lb_flood); }
             lb_balance(n, round ? 12u : 30u, round == 0 ? lb_first : 0xffffffffu);
             if (round < 3) {
                 float *keep = (float *)rt_valloc(LB_LIGHTS * 12u);
@@ -914,21 +1035,48 @@ static void lb_fit(void) {
                 if (keep) VirtualFree(keep, 0, MEM_RELEASE);
             }
         }
+        if (lb_now->photo > 0 && lb_first) { /* fixtures alike are alike: one strength for those of a colour and size, not each its own to make up for where it is */
+            static BYTE kind[LB_LIGHTS];
+            for (UINT k = 0; k < lb_first; ++k) {
+                const LbLight *l = lb_light + k;
+                float top = lb_top(l->rgb) + 1e-6f;
+                UINT size = 0;
+                for (float z = l->size; z > 60.0f && size < 7; z *= 0.5f) ++size;
+                kind[k] = (BYTE)(((UINT)(l->rgb[0] / top * 3.99f) * 16u + (UINT)(l->rgb[1] / top * 3.99f) * 4u + (UINT)(l->rgb[2] / top * 3.99f)) * 8u + size); /* (wraps: only a key) */
+            }
+            static float mean[256], count[256];
+            for (UINT i = 0; i < 256; ++i) mean[i] = count[i] = 0;
+            for (UINT k = 0; k < lb_first; ++k) { mean[kind[k]] += lb_scale[k]; count[kind[k]] += 1.0f; }
+            for (UINT k = 0; k < lb_first; ++k) lb_scale[k] = mean[kind[k]] / count[kind[k]];
+            for (UINT k = 0; k < lb_first; ++k) lb_scale[k] *= 1.0f + LB_COLOURED * light_smoothstep(4.0f, 5.0f, lb_scale_most(k)); /* the place's own lights light it: they stand in for all that was hung there */
+        }
         for (UINT k = 0; k < lb_first; ++k) for (UINT q = 0; q < 3; ++q) lb_light[k].rgb[q] *= lb_scale[k];
         /* Those that came to next to nothing go. */
         UINT to = lb_first;
+        static BYTE rays[LB_LIGHTS], side[LB_LIGHTS], in[LB_LIGHTS], lit[LB_LIGHTS];
+        if (lb_by_day()) for (UINT k = lb_first; k < lb_lights; ++k) {
+            rays[k] = 0;
+            for (UINT r = 0; r < 16; ++r) {
+                float y = 0.15f + 0.80f * LB_U(r, 0.5f), s, c, side = light_sqrt(1.0f - y * y);
+                rt_sincos(6.2831853f * LB_V(r, 0.5f), &s, &c);
+                if (!lb_blocked(lb_light[k].at, rv3(side * c, y, side * s), 10.0f, LB_FAR)) ++rays[k];
+            }
+            side[k] = lb_now->photo > 0 && lb_sees_day(lb_light[k].at); /* (the floods, since) */
+            in[k] = rays[k] + side[k] == 0;
+        }
+        if (lb_by_day() && lb_now->photo > 0) lb_lamps_lit(in, lit);
         for (UINT k = lb_first; k < lb_lights; ++k) {
             LbLight *l = lb_light + k;
             for (UINT q = 0; q < 3; ++q) l->rgb[q] *= k < lb_flood ? lb_now->hang : 0.75f * lb_now->flood;
             float least = 0.02f;
             if (lb_by_day()) { /* under the sky a lamp has the sun to show beside */
-                UINT open = 0;
-                for (UINT r = 0; r < 16; ++r) {
-                    float y = 0.15f + 0.80f * LB_U(r, 0.5f), s, c, side = light_sqrt(1.0f - y * y);
-                    rt_sincos(6.2831853f * LB_V(r, 0.5f), &s, &c);
-                    if (!lb_blocked(l->at, rv3(side * c, y, side * s), 10.0f, LB_FAR)) ++open;
-                }
+                UINT open = rays[k];
                 if (open > 4) least = 0.45f * lb_top(lb_sun);
+                if (lb_now->photo > 0) { /* none hung where the sun or the shade reaches, however it comes in; nor in a cave that has no lamp drawn */
+                    float gone = 1.0f; /* none hung at all: the light is the fixtures' and the day's */
+                    (void)lit;
+                    for (UINT q = 0; q < 3; ++q) l->rgb[q] *= 1.0f - light_clamp(lb_now->photo, 0, 1) * gone;
+                }
             }
             if (lb_top(l->rgb) / (l->size * l->size) < least) continue;
             if (to != k) copy((BYTE *)(lb_light + to), (const BYTE *)l, sizeof(*l));
@@ -943,6 +1091,11 @@ static void lb_fit(void) {
     lb_goal = 0; lb_scale = 0;
 }
 /* --- The patches --- */
+static BOOL ground_normal(const LmFace *f, UINT x, UINT y, RtVec3 *n); /* ground.c */
+static BOOL ground_texel(const LmFace *f, UINT x, UINT y, float *out);
+static float ground_levelled(const LmFace *f, float a, float b);
+static void ground_make(void);
+static void ground_forget(void);
 static void lb_texel_at(const LmFace *f, UINT x, UINT y, RtVec3 *p, RtVec3 *n, float *c) {
     float s = (float)x / (float)(f->w - 1u), t = (float)y / (float)(f->h - 1u);
     RtVec3 mid = f->corners == 4 ? rv3_mul(rv3_add(rv3_add(f->p[0], f->p[3]), rv3_add(f->p[1], f->p[2])), 0.25f)
@@ -952,14 +1105,46 @@ static void lb_texel_at(const LmFace *f, UINT x, UINT y, RtVec3 *p, RtVec3 *n, f
         RtVec3 at = s >= t ? rv3_add(f->p[0], rv3_add(rv3_mul(rv3_sub(f->p[1], f->p[0]), s), rv3_mul(rv3_sub(f->p[3], f->p[1]), t)))
                            : rv3_add(f->p[0], rv3_add(rv3_mul(rv3_sub(f->p[2], f->p[0]), t), rv3_mul(rv3_sub(f->p[3], f->p[2]), s)));
         RtVec3 in = s >= t ? rv3_mul(rv3_add(rv3_add(f->p[0], f->p[1]), f->p[3]), 1.0f / 3.0f) : rv3_mul(rv3_add(rv3_add(f->p[0], f->p[2]), f->p[3]), 1.0f / 3.0f);
-        *n = f->n;
+        *n = rv3_norm(rv3_add(rv3_mul(rv3_add(rv3_mul(f->cn[0], 1.0f - s), rv3_mul(f->cn[1], s)), 1.0f - t), rv3_mul(rv3_add(rv3_mul(f->cn[2], 1.0f - s), rv3_mul(f->cn[3], s)), t)));
         *p = rv3_add(rv3_add(rv3_mul(at, 0.985f), rv3_mul(in, 0.015f)), rv3_mul(f->n, 12.0f));
         c[0] = c[1] = c[2] = 1;
         return;
     }
     lm_texel_at(f, x, y, p, n, c);
+    ground_normal(f, x, y, n);
     *p = rv3_add(*p, rv3_mul(rv3_sub(mid, *p), 0.02f)); /* off the edges, and what stands at them */
     *p = rv3_add(*p, rv3_mul(f->n, 2.0f));
+    if (f->round) { /* Of a round thing: from where that would be, over its flat faces, or a face that turns away from the sun a little would shade itself to its edges. Along an edge its two corners alone say how far, so both its faces are lit from the same place there. */
+        RtVec3 off = rv3(0, 0, 0);
+        float w[4];
+        lm_weights(f, x, y, w);
+        for (UINT k = 0; k < f->corners; ++k) {
+            float below = rv3_dot(rv3_sub(*p, f->p[k]), f->cn[k]);
+            if (below < 0) off = rv3_add(off, rv3_mul(f->cn[k], -below * w[k]));
+        }
+        float far_off = light_sqrt(rv3_dot(off, off));
+        *p = rv3_add(*p, rv3_mul(off, far_off > 900.0f ? 900.0f / far_off : 1.0f));
+    }
+}
+/* A texel's rays begin a little over it, and over a round thing further: in a corner, and under a
+ * wall that leans, that is the wall's other side, in the sun. From the face itself they get no
+ * further than half way to what stands before it. */
+static RtVec3 lb_clear(RtVec3 from, RtVec3 to) {
+    RtVec3 d = rv3_sub(to, from);
+    float l = light_sqrt(rv3_dot(d, d)), t;
+    int tri;
+    if (l < 2.0f) return to;
+    d = rv3_mul(d, 1.0f / l);
+    return lb_meets(from, d, 0.25f, l + 4.0f, &t, &tri) ? rv3_add(from, rv3_mul(d, 0.5f * t)) : to;
+}
+static void lb_texel_from(const LmFace *f, UINT x, UINT y, RtVec3 *p, RtVec3 *n, float *c) {
+    float w[4];
+    RtVec3 at = rv3(0, 0, 0), mid = at;
+    lb_texel_at(f, x, y, p, n, c);
+    if (f->object == 0xffff) { *p = lb_clear(rv3_sub(*p, rv3_mul(f->n, 10.5f)), *p); return; }
+    lm_weights(f, x, y, w);
+    for (UINT k = 0; k < f->corners; ++k) { at = rv3_add(at, rv3_mul(f->p[k], w[k])); mid = rv3_add(mid, rv3_mul(f->p[k], 1.0f / (float)f->corners)); }
+    *p = lb_clear(rv3_add(rv3_add(at, rv3_mul(rv3_sub(mid, at), 0.02f)), rv3_mul(f->n, 1.5f)), *p);
 }
 static void lb_face_here(const LmFace *f, LbHere *h, float least) {
     RtVec3 mid = f->corners == 4 ? rv3_mul(rv3_add(rv3_add(f->p[0], f->p[3]), rv3_add(f->p[1], f->p[2])), 0.25f)
@@ -968,9 +1153,13 @@ static void lb_face_here(const LmFace *f, LbHere *h, float least) {
     for (UINT k = 0; k < f->corners; ++k) { RtVec3 d = rv3_sub(f->p[k], mid); float l = rv3_dot(d, d); if (l > r) r = l; }
     lb_here(mid, light_sqrt(r), least, h);
 }
-static void lb_jitter(UINT i, UINT x, UINT y, float *u, float *v) {
-    DWORD k = rt_hash(i * 8191u + (x & 3u) + (y & 3u) * 4u + 17u);
-    *u = (float)(k & 0xffffu) / 65536.0f; *v = (float)(k >> 16) / 65536.0f;
+/* Where a texel's rays begin to turn: sixteen ways, evenly apart, over four by four texels, which
+ * lm_ease brings together. The same for every face: what the rays are off by is off alike on both
+ * sides of an edge then, and no edge of light is seen there. */
+static void lb_jitter(UINT which, UINT x, UINT y, float *u, float *v) {
+    static const BYTE order[16] = {0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5};
+    UINT k = order[(x & 3u) + (y & 3u) * 4u];
+    *u = ((float)k + 0.5f) / 16.0f; *v = lb_seq(k, 0.6180339887f, which ? 0.77f : 0.31f);
 }
 static void lb_face_straight(UINT i, void *arg) {
     (void)arg;
@@ -980,22 +1169,75 @@ static void lb_face_straight(UINT i, void *arg) {
     for (UINT y = 0; y < f->h; ++y) for (UINT x = 0; x < f->w; ++x) {
         RtVec3 p, n;
         float c[3], u, v;
-        lb_texel_at(f, x, y, &p, &n, c);
-        lb_jitter(i, x, y, &u, &v);
-        lb_straight(p, n, f->n, &h, lb_rays.lamp, lb_rays.sun, u, v, lb_dir + ((UINT)f->at + y * f->w + x) * 3u);
+        lb_texel_from(f, x, y, &p, &n, c);
+        lb_jitter(0, x, y, &u, &v);
+        lb_straight(p, lb_clear(p, lb_over(f, x, y, p, n)), n, f->round ? n : f->n, f->open < 0.30f && (f->object != 0xffff || lb_now->photo > 0), &h, lb_rays.lamp, lb_rays.sun, u, v, lb_dir + ((UINT)f->at + y * f->w + x) * 3u);
     }
     lm_ease(f, lb_dir + (UINT)f->at * 3u, 3, 0, 3, 1, 1);
 }
+/* A cave that has no lamps (`photo`): daylight from its mouths is all there is. 0 under the sky,
+ * and where lamps are drawn. At its corners: what meets there has the same. */
+static BYTE lb_vert_open[65536]; /* the road's corners: how open what meets at them is */
+static void lb_road_corners(void) { /* told a few faces on: a piece of road is as open as the next, but for a little */
+    static const BYTE round[4] = {0, 1, 3, 2};
+    float *sum = (float *)rt_valloc(65536u * 2u * sizeof(float)), *now = (float *)rt_valloc(65536u * sizeof(float));
+    for (UINT pass = 0; sum && now && pass < 4; ++pass) {
+        for (UINT i = 0; i < 65536u * 2u; ++i) sum[i] = 0;
+        for (UINT i = lm_scene_faces; i < lm_face_count; ++i) {
+            const WORD *v = (const WORD *)(rt_ctx.faces + (UINT)lm_faces[i].v[0] * 20);
+            float here = pass ? 0.25f * (now[v[0]] + now[v[1]] + now[v[2]] + now[v[3]]) : lm_faces[i].open;
+            for (UINT k = 0; k < 4; ++k) { sum[(UINT)v[round[k]] * 2u] += here; sum[(UINT)v[round[k]] * 2u + 1u] += 1.0f; }
+        }
+        for (UINT i = 0; i < 65536u; ++i) now[i] = sum[i * 2 + 1] > 0 ? sum[i * 2] / sum[i * 2 + 1] : 0;
+    }
+    for (UINT i = 0; i < 65536u; ++i) lb_vert_open[i] = now ? (BYTE)(now[i] * 255.0f + 0.5f) : 0;
+    if (sum) VirtualFree(sum, 0, MEM_RELEASE);
+    if (now) VirtualFree(now, 0, MEM_RELEASE);
+}
+static void lb_open_at(const LmFace *f, const float *w, float *open) { /* how open to the sky a place of it is */
+    static const BYTE round[4] = {0, 1, 3, 2};
+    *open = 0;
+    if (f->object != 0xffff) { for (UINT k = 0; k < f->corners; ++k) *open += f->opens[k] * w[k]; }
+    else if (lb_now->photo <= 0) *open = f->open;
+    else for (UINT k = 0; k < 4; ++k) *open += w[k] * (float)lb_vert_open[((const WORD *)(rt_ctx.faces + (UINT)f->v[0] * 20))[round[k]]] / 255.0f;
+}
+static float lb_cave_far(RtVec3 p) { /* from any lamp (those that nobody drew a lamp by are gone) */
+    float near2 = 1e12f;
+    for (UINT j = 0; j < lb_lights; ++j) { RtVec3 d = rv3_sub(lb_light[j].at, p); float d2 = rv3_dot(d, d); if (d2 < near2) near2 = d2; }
+    return light_smoothstep(6000.0f, 9000.0f, light_sqrt(near2));
+}
+static float lb_drawn_far(RtVec3 p) { /* from any lamp somebody drew, not one hung over the road */
+    float near2 = 1e12f;
+    for (UINT j = 0; j < lb_lights; ++j) { if (lb_light[j].hung) continue; RtVec3 d = rv3_sub(lb_light[j].at, p); float d2 = rv3_dot(d, d); if (d2 < near2) near2 = d2; }
+    return light_smoothstep(6000.0f, 9000.0f, light_sqrt(near2));
+}
+static float lb_cave(const LmFace *f, float *at) { /* the most at any; `at` each */
+    static const BYTE round[4] = {0, 1, 3, 2};
+    float most = 0;
+    for (UINT k = 0; k < 4; ++k) at[k] = 0;
+    if (lb_now->photo <= 0) return 0;
+    for (UINT k = 0; k < f->corners; ++k) {
+        float open = f->object != 0xffff ? f->opens[k] : (float)lb_vert_open[((const WORD *)(rt_ctx.faces + (UINT)f->v[0] * 20))[round[k]]] / 255.0f;
+        at[k] = light_clamp(lb_now->photo, 0, 1) * (1.0f - light_smoothstep(0.02f, 0.30f, open));
+        if (at[k] > 0) at[k] *= lb_cave_far(f->p[k]);
+        if (at[k] > most) most = at[k];
+    }
+    return most;
+}
+#define LB_CAVE_RAYS 6u    /* what little light there is comes from little: so many times the rays */
+#define LB_CAVE_EYE 0.68f  /* and whoever is in there sees the dark lighter than it is */
 static void lb_face_gather(UINT i, void *arg) {
     (void)arg;
     const LmFace *f = lm_faces + i;
     float *out = lm_lit + (UINT)f->at * 3u;
+    float caves[4];
+    UINT rays = lb_rays.hemi * (lb_cave(f, caves) > 0.01f ? LB_CAVE_RAYS : 1u);
     for (UINT y = 0; y < f->h; ++y) for (UINT x = 0; x < f->w; ++x) {
         RtVec3 p, n;
         float c[3], u, v;
-        lb_texel_at(f, x, y, &p, &n, c);
-        lb_jitter(i + 100003u, x, y, &u, &v);
-        lb_gather(p, n, f->n, lb_rays.hemi, u, v, TRUE, out + (y * f->w + x) * 3u);
+        lb_texel_from(f, x, y, &p, &n, c);
+        lb_jitter(1, x, y, &u, &v);
+        lb_gather(p, n, f->n, rays, u, v, TRUE, out + (y * f->w + x) * 3u);
     }
     lm_ease(f, out, 3, 0, 3, 1, 1);
     const float *d = lb_dir + (UINT)f->at * 3u;
@@ -1010,16 +1252,17 @@ static void lb_film(const float *e, float *c) {
     k = LB_WHITE / (top + LB_WHITE);
     for (UINT q = 0; q < 3; ++q) c[q] = lb_root(e[q] * k, 1.0f / LB_GAMMA);
 }
+/* What is drawn in its corners' colours alone: that is on a list no page goes with. A board's
+ * bars (wo_billboards.c) are a texel of its picture over all of a face, and lit as the rest
+ * of the picture is. */
 static BOOL lb_is_plain(const LmFace *f) {
     if (f->object == 0xffff) return FALSE;
     const LitVertex *v = rt_scn_objs[f->object].verts;
-    float wide = 0, u = 0, w = 0;
+    float u = 0, w = 0;
     for (UINT k = 0; k < f->corners; ++k) {
-        const LitVertex *c = v + f->v[k], *o = v + f->v[0];
-        wide += rt_fabs(c->u - o->u) + rt_fabs(c->v - o->v);
-        u += c->u / (float)f->corners; w += c->v / (float)f->corners;
+        u += v[f->v[k]].u / (float)f->corners; w += v[f->v[k]].v / (float)f->corners;
     }
-    return wide <= 0.001f || f->slot >= SHIP_SLOTS || !lb_page[f->slot] || !lb_picture(f->slot, u, w);
+    return f->slot >= SHIP_SLOTS || !lb_page[f->slot] || !lb_picture(f->slot, u, w);
 }
 /* The lamps in a face's picture are their own light, whatever falls on them: how much of a
  * texel is one. A patch is coarser than a picture, so a lamp has a halo on its wall. */
@@ -1096,6 +1339,26 @@ static float lb_picture_gain(UINT slot, float u, float v) {
     sum = n > 0 ? sum / n : 1.0f;
     return *keep = sum >= 0.13f ? 1.0f : light_clamp(1.0f / light_pow((sum < 0.002f ? 0.002f : sum) / 0.13f, 0.38f), 1.0f, 1.95f);
 }
+/* How bright a picture is of itself (as shown, 0..1): what the sun may make of it is less, the
+ * brighter it is. */
+static float lb_bright[MAT_RECTS]; /* 0, not known yet */
+static float lb_picture_bright(const MatRect *r, UINT slot) {
+    if (!r || slot >= SHIP_SLOTS || !lb_page[slot]) return 0.4f;
+    float *keep = lb_bright + (r - mat_rect);
+    if (*keep > 0) return *keep;
+    UINT n = 0, all = 0, hist[16];
+    for (UINT i = 0; i < 16; ++i) hist[i] = 0;
+    for (UINT y = r->y; y < (UINT)r->y + r->h && y < 256; y += 2) for (UINT x = r->x; x < (UINT)r->x + r->w && x < 256; x += 2) {
+        const BYTE *c = lb_page[slot] + (y * 256u + x) * 4u;
+        if (!c[3]) continue;
+        BYTE top = c[0] > c[1] ? c[0] : c[1];
+        if (c[2] > top) top = c[2];
+        ++hist[top >> 4]; ++all;
+    }
+    for (UINT i = 16; i-- > 0;) { n += hist[i]; if (n * 10u >= all) { *keep = ((float)i + 0.8f) / 16.0f; break; } } /* its brightest tenth */
+    if (*keep <= 0) *keep = 0.4f;
+    return *keep;
+}
 /* --- As it was painted --- What the artists laid over a level is its colours, and where it
  * is bright and where dark; they had a corner to say it with, and it came out dark and
  * muddled. Where that is followed a place has the colour it was painted. How bright it is
@@ -1128,7 +1391,7 @@ static void lb_corner_share(UINT i, void *arg) {
     const LmFace *f = lm_faces + i;
     for (UINT k = 0; k < f->corners; ++k) {
         float sum = 0, n = 0;
-        for (int j = lm_head[lm_place_of(f->p[k])]; j >= 0; j = lm_next[j]) {
+        for (int j = lm_head[lm_spot[i * 4u + k]]; j >= 0; j = lm_next[j]) {
             const LmFace *g = lm_faces + j / 4;
             if (!lm_same_place(g->p[j % 4], f->p[k]) || rv3_dot(g->n, f->n) < 0.45f) continue;
             sum += lb_about[j]; n += 1.0f;
@@ -1232,7 +1495,7 @@ static void lb_form_face(UINT i, void *arg) {
     }
 }
 /* The road's patches have what they need for it only here. */
-static void lb_form_road(UINT i, void *arg) {
+static void lb_road_open(UINT i, void *arg) { /* under the sky, or inside? */
     (void)arg;
     LmFace *f = lm_faces + lm_scene_faces + i;
     RtVec3 mid = rv3_add(rv3_mul(rv3_add(rv3_add(f->p[0], f->p[3]), rv3_add(f->p[1], f->p[2])), 0.25f), rv3_mul(f->n, 120.0f));
@@ -1243,6 +1506,10 @@ static void lb_form_road(UINT i, void *arg) {
         if (!rt_bvh_occluded(mid, rv3(r * c, y, r * s), 60.0f, 40000.0f)) ++seen;
     }
     f->open = light_smoothstep(0.06f, 0.45f, (float)seen / 16.0f);
+}
+static void lb_form_road(UINT i, void *arg) {
+    LmFace *f = lm_faces + lm_scene_faces + i;
+    lb_road_open(i, arg);
     for (UINT k = 0; k < 4; ++k) {
         BYTE rgb[3] = {128, 128, 128};
         if (rt_paint) rt_paint_at(f->v[0], (float)(k & 1), (float)(k >> 1), rgb);
@@ -1347,6 +1614,167 @@ static void lb_shape(const LmFace *f, const LbFormPatch *of, UINT x, UINT y, flo
     float tint = light_clamp(lb_now->tint * much * (road ? 0.1f : 1.0f), 0, 1);
     for (UINT q = 0; q < 3; ++q) c[q] *= k * (1.0f + (hue[q] - 1.0f) * tint);
 }
+/* Out of doors, by a track's sun: the shade deeper, what the sun is on the brighter, as far as its
+ * picture can be; a board is there to be read, and is lit for it. */
+static void lb_outdoors(float *c, float open, float most, UINT board, float art) { /* board: 2, one of rusted plate; art: how much of its light is a lamp's */
+    float top = lb_top(c), k, to, lit, edge, cold;
+    if (top <= 1e-4f) return;
+    /* Under cover the light is what came in from the sky and off shaded rock and snow: as cold as
+     * the shade outside, however little sky is seen from there. */
+    cold = 1.0f - light_clamp(art, 0, 1); /* the daylight's part of what is here: only it is of the sky's colour */
+    if (open <= 0) {
+        for (UINT q = 0; q < 3; ++q) if (lb_now->shade[q] > 0) c[q] *= 1.0f + (lb_now->shade[q] - 1.0f) * (1.0f - light_smoothstep(0.50f, 0.92f, top)) * cold * (board ? 0.25f : 1.0f);
+        return;
+    }
+    k = light_clamp(light_pow(top > 0.92f ? 0.92f / top : top / 0.92f, lb_now->outside * open), 0.5f, 1.0f);
+    to = top * (top > 0.92f ? 2.0f - k : k);
+    if (board && to < (board == 2 ? 0.64f : 0.78f)) to += ((board == 2 ? 0.64f : 0.78f) - to) * 0.75f * open;
+    if (to > most) to = top > most ? (top < to ? top : to) : most;
+    if (to > most * 1.04f) to = most * 1.04f;
+    lit = light_smoothstep(0.50f, 0.92f, top);
+    if (lb_now->middle > 0 && !board) { /* what is in the sun and not white: a step brighter, and what is half in it */
+        float room = light_clamp(most - 1.0f, 0, 1), half = light_smoothstep(0.40f, 0.62f, top) * (1.0f - light_smoothstep(0.80f, 1.02f, top));
+        to *= 1.0f + lb_now->middle * open * (0.45f * lit * room + 0.22f * half);
+        if (to > most) to = most;
+    }
+    edge = light_smoothstep(0.42f, 0.66f, top) * (1.0f - light_smoothstep(0.72f, 0.95f, top)) * open; /* where one goes over into the other */
+    for (UINT q = 0; q < 3; ++q) {
+        float tint = lb_now->shade[q] > 0 ? 1.0f + (lb_now->shade[q] - 1.0f) * (1.0f - lit) * cold : 1.0f;
+        if (lb_now->edge[q] > 0) tint *= 1.0f + (lb_now->edge[q] - 1.0f) * edge;
+        if (board) tint = 1.0f + (tint - 1.0f) * 0.25f;
+        c[q] = (board ? (c[q] / top + (1.0f - c[q] / top) * 0.65f) * to : c[q] * to / top) * tint; /* (a board in its own colours) */
+    }
+}
+/* A board has a clear coat (track_reflect.c), under which its colours are deep and full: a step
+ * brighter than a wall is. `top`: how bright it is lit. */
+static float lb_board_gain(const MatRect *picture, float top) {
+    if (!picture || picture->what != MAT_BOARD || !rt_ctx.prof || rt_ctx.prof->rt_board_gloss <= 0 || top <= 0.05f) return 1.0f;
+    float k = 0.90f / top;
+    return 1.0f + (light_clamp(k, 0.90f, 1.28f) - 1.0f) * light_clamp(rt_ctx.prof->rt_board_gloss, 0, 1) * light_smoothstep(0.10f, 0.45f, top);
+}
+/* --- As a photograph has it (`photo`) --- What is in the sun and what is not are told apart
+ * before a dark picture is helped, and the help leaves them apart: it stops short of where the
+ * sun's side would be against the ceiling, and what still would goes over into it gently, as
+ * film does. */
+#define LB_PHOTO_HELP 1.75f
+static void lb_shoulder(float *c, float most) {
+    float top = lb_top(c), knee = 0.66f * most, to;
+    if (top <= knee || top <= 1e-4f) return;
+    to = (top - knee) / (most - knee);
+    to = knee + (most - knee) * to / (1.0f + to);
+    for (UINT q = 0; q < 3; ++q) c[q] *= to / top;
+}
+static void lb_photo(float *c, float shown, float most, float ph) { /* (`shown` not yet in it, but for what `ph` is short of 1) */
+    float k = 1.0f + ((shown < LB_PHOTO_HELP ? shown : LB_PHOTO_HELP) - 1.0f) * ph, was[3];
+    for (UINT q = 0; q < 3; ++q) { c[q] *= k; was[q] = c[q]; }
+    lb_shoulder(c, most);
+    for (UINT q = 0; q < 3; ++q) c[q] = was[q] + (c[q] - was[q]) * ph;
+    float top = lb_top(c);
+    if (top > most) for (UINT q = 0; q < 3; ++q) c[q] *= most / top;
+}
+/* Pads and charging stretches (pads.c) light what they face, which is little: a low ceiling. A
+ * weapon pad's colour never stays, and lights nothing that does. */
+#define LB_PADS 256u
+#define LB_PAD_REACH 2600.0f
+#define LB_PAD_LIGHT 0.5f /* as far as a wall in the sun is, its 8 */
+typedef struct LbPad { RtVec3 at, n; float size2, flux; const float *rgb; } LbPad;
+static LbPad lb_pad[LB_PADS];
+static UINT lb_pads;
+static void lb_pads_find(BOOL on) {
+    static const float speed[3] = {0, 0.015f, 1.0f}, energy[3] = {0.70f, 0, 0};
+    lb_pads = 0;
+    for (UINT i = 0; on && i < rt_ctx.face_count && lb_pads < LB_PADS; ++i) {
+        const BYTE *f = rt_ctx.faces + i * 20;
+        const WORD *v = (const WORD *)f;
+        if (!(f[15] & 1) || !(f[15] & 0x60)) continue;
+        LbPad *p = lb_pad + lb_pads++;
+        RtVec3 a = rv3_sub(rt_tr_verts[v[2]], rt_tr_verts[v[0]]), b = rv3_sub(rt_tr_verts[v[3]], rt_tr_verts[v[1]]), x = rv3_cross(a, b);
+        float area = 0.5f * light_sqrt(rv3_dot(x, x));
+        p->at = rv3_mul(rv3_add(rv3_add(rt_tr_verts[v[0]], rt_tr_verts[v[1]]), rv3_add(rt_tr_verts[v[2]], rt_tr_verts[v[3]])), 0.25f);
+        p->n = rv3_norm(rv3((float)*(const SHORT *)(f + 8), -(float)*(const SHORT *)(f + 10), (float)*(const SHORT *)(f + 12)));
+        p->size2 = area * 0.3183f; p->flux = 0.5f * LB_PAD_LIGHT * area * 0.3183f; /* (half of its picture is dark) */
+        p->rgb = f[15] & 0x20 ? speed : energy;
+    }
+}
+static void lb_pad_light(const LbPad *l, RtVec3 p, RtVec3 n, float *e) {
+    RtVec3 to = rv3_sub(l->at, p);
+    float d2 = rv3_dot(to, to), here = rv3_dot(n, to), there = -rv3_dot(l->n, to);
+    if (here <= 0 || there <= 0 || d2 > LB_PAD_REACH * LB_PAD_REACH || d2 < 1.0f) return;
+    float ahead = there * there / d2; /* straight ahead, and next to nothing to its sides */
+    float k = l->flux * here * there * ahead * ahead / (d2 * (d2 + l->size2)) * (1.0f - d2 * (1.0f / (LB_PAD_REACH * LB_PAD_REACH)));
+    for (UINT q = 0; q < 3; ++q) e[q] += l->rgb[q] * k;
+}
+/* A rock has no edge of light where two of its faces meet, however sharp the fold between them:
+ * what nature made is rounded off there. Each corner's light goes over into that of all its
+ * fellows', and the face comes back to its own towards its middle. */
+static float *lb_seam_k;
+static float *lb_corner_lit(const LmFace *f, UINT k) { return lm_lit + ((UINT)f->at + (k & 2 ? (f->h - 1u) * f->w : 0) + (k & 1 ? f->w - 1u : 0)) * 3u; }
+/* Corners put right by hand: Sagarmatha's tunnel mouth, its faces folded so sharply that no
+ * light of their own reads as rock; it is lit as one smooth thing, from corner to corner. */
+static BOOL lb_by_hand(const LmFace *f) {
+    if (f->object == 0xffff || lb_sheet != 2) return FALSE;
+    static const char *const mouth[] = {"grid03_2", "grid40_2", "grid7_2"}; /* the mouth, its lip's inner wall, and what is under the lip */
+    const char *name = (const char *)rt_scn_objs[f->object].obj;
+    for (UINT m = 0; m < sizeof(mouth) / sizeof(mouth[0]); ++m) {
+        UINT c = 0;
+        while (mouth[m][c] && name[c] == mouth[m][c]) ++c;
+        if (!mouth[m][c] && !name[c]) return TRUE;
+    }
+    return FALSE;
+}
+static void lb_seam_apply(UINT i, void *arg) {
+    (void)arg;
+    const LmFace *f = lm_faces + i;
+    const float *k = lb_seam_k + i * 12u;
+    if (lb_by_hand(f)) { /* (k: the corners' light itself, then) */
+        float *lit = lm_lit + (UINT)f->at * 3u;
+        for (UINT y = 0; y < f->h; ++y) for (UINT x = 0; x < f->w; ++x, lit += 3) {
+            float w[4];
+            lb_patch_weights(f, (float)x / (float)(f->w - 1u), (float)y / (float)(f->h - 1u), w);
+            for (UINT q = 0; q < 3; ++q) { float v = 0; for (UINT c = 0; c < f->corners; ++c) v += k[c * 3 + q] * w[c]; lit[q] = v; }
+        }
+        return;
+    }
+    BOOL any = FALSE;
+    for (UINT q = 0; q < 12; ++q) if (k[q] != 1.0f) any = TRUE;
+    if (!any) return;
+    float *lit = lm_lit + (UINT)f->at * 3u;
+    for (UINT y = 0; y < f->h; ++y) for (UINT x = 0; x < f->w; ++x, lit += 3) {
+        float w[4], m[3] = {1, 1, 1};
+        lb_patch_weights(f, (float)x / (float)(f->w - 1u), (float)y / (float)(f->h - 1u), w);
+        for (UINT c = 0; c < f->corners; ++c) { float s = w[c] * w[c] * (3.0f - 2.0f * w[c]); for (UINT q = 0; q < 3; ++q) m[q] += (k[c * 3 + q] - 1.0f) * s; }
+        for (UINT q = 0; q < 3; ++q) lit[q] *= m[q];
+    }
+}
+static void lb_round_seams(void) {
+    if (lm_round <= 0 || !lm_meet()) return;
+    lb_seam_k = (float *)rt_valloc(lm_face_count * 12u * sizeof(float));
+    if (lb_seam_k) {
+        for (UINT i = 0; i < lm_face_count; ++i) for (UINT k = 0; k < 4; ++k) {
+            float *to = lb_seam_k + i * 12u + k * 3u, sum[3] = {0, 0, 0}, all = 0;
+            const LmFace *f = lm_faces + i;
+            to[0] = to[1] = to[2] = 1.0f;
+            BOOL hand = lb_by_hand(f);
+            if ((f->round != 1 && !hand) || k >= f->corners || lm_lit[(UINT)f->at * 3u] < 0) continue;
+            for (int j = lm_head[lm_spot[i * 4u + k]]; j >= 0; j = lm_next[j]) {
+                const LmFace *g = lm_faces + j / 4;
+                float bend = hand && lb_by_hand(g) ? 1.0f : light_clamp((rv3_dot(g->n, f->n) + 0.60f) * 1.25f, 0, 1); /* (not the far side of a thin one) */
+                if ((g->round != 1 && !(hand && lb_by_hand(g))) || bend <= 0 || lm_lit[(UINT)g->at * 3u] < 0) continue;
+                const float *c = lb_corner_lit(g, (UINT)j % 4u);
+                for (UINT q = 0; q < 3; ++q) sum[q] += c[q] * bend;
+                all += bend;
+            }
+            if (all <= 0) continue;
+            if (hand) { for (UINT q = 0; q < 3; ++q) to[q] = sum[q] / all; continue; }
+            const float *own = lb_corner_lit(f, k);
+            for (UINT q = 0; q < 3; ++q) to[q] = own[q] > 1e-4f ? light_clamp(sum[q] / all / own[q], 0.4f, 2.5f) : 1.0f;
+        }
+        work_run(lb_seam_apply, 0, lm_face_count, 16);
+        VirtualFree(lb_seam_k, 0, MEM_RELEASE);
+        lb_seam_k = 0;
+    }
+    VirtualFree(lm_head, 0, MEM_RELEASE);
+}
 static void lb_face_show(UINT i, void *arg) { /* the light of a patch, as shown */
     (void)arg;
     LmFace *f = lm_faces + i;
@@ -1359,8 +1787,10 @@ static void lb_face_show(UINT i, void *arg) { /* the light of a patch, as shown 
     LbHere here;
     here.n = 0;
     if (s && s->how == 0 && (f->object == 0xffff || follow > 0)) lb_face_here(f, &here, 0.02f);
-    LbHere warm;
-    warm.n = 0;
+    LbHere warm, lamps;
+    warm.n = lamps.n = 0;
+    float alone[4] = {0, 0, 0, 0};
+    if (lb_now->outside > 0 && lb_lights) { lb_face_here(f, &lamps, 0.01f); if (lamps.n) for (UINT k = 0; k < f->corners; ++k) alone[k] = lb_drawn_far(f->p[k]); }
     if (follow > 0 && lb_any_keeps && !(f->object == 0xffff && (rt_ctx.faces[(UINT)f->v[0] * 20 + 15] & 1))) { /* the walls; the road stays as it is */
         lb_face_here(f, &warm, 0.01f);
         UINT to = 0;
@@ -1372,12 +1802,36 @@ static void lb_face_show(UINT i, void *arg) { /* the light of a patch, as shown 
         for (UINT k = 0; k < f->corners; ++k) { u += uv[k][0] / (float)f->corners; v += uv[k][1] / (float)f->corners; }
         shown = lb_picture_gain(f->slot, u, v);
     }
+    const MatRect *picture = 0;
+    float most = 2.0f;
+    if (lb_now->outside > 0 || rt_ctx.prof->rt_board_gloss > 0) {
+        float u = 0, v = 0;
+        UINT from = f->slot;
+        if (f->object != 0xffff) { for (UINT k = 0; k < f->corners; ++k) { u += rt_scn_objs[f->object].verts[f->v[k]].u / (float)f->corners; v += rt_scn_objs[f->object].verts[f->v[k]].v / (float)f->corners; } }
+        else { float tile[4][2]; if (lb_tile(rt_ctx.faces + (UINT)f->v[0] * 20, &from, tile)) for (UINT k = 0; k < 4; ++k) { u += tile[k][0] * 0.25f; v += tile[k][1] * 0.25f; } } /* (`uv` is the patch's, corner by corner) */
+        picture = lb_picture(from, u, v);
+        if (picture) most = light_clamp(1.06f / lb_picture_bright(picture, from), 1.0f, 2.0f);
+    }
+    UINT board = !picture ? 0 : picture->what == MAT_BOARD ? 1u : picture->what == MAT_RUST ? 2u : 0; /* (to be read) */
     float total[3] = {0, 0, 0}, *lit = lm_lit + (UINT)f->at * 3u, gain = rt_ctx.prof->rt_scene_light;
     BOOL plain = lb_is_plain(f);
+    float caves[4], cave = lb_cave(f, caves);
+    BYTE pad = f->object == 0xffff ? rt_ctx.faces[(UINT)f->v[0] * 20 + 15] : 0, near_pad[12];
+    UINT near_pads = 0;
+    pad = rt_ctx.prof->rt_screens > 0 && pad & 1 ? pad & 0x6a : 0;
+    if (lb_pads && !pad) {
+        RtVec3 mid = f->corners == 4 ? rv3_mul(rv3_add(rv3_add(f->p[0], f->p[3]), rv3_add(f->p[1], f->p[2])), 0.25f) : rv3_mul(rv3_add(f->p[0], rv3_add(f->p[1], f->p[2])), 1.0f / 3.0f);
+        RtVec3 out = rv3_sub(f->p[0], mid), other = rv3_sub(f->p[2], mid);
+        float r = light_sqrt(rv3_dot(out, out)), r2 = light_sqrt(rv3_dot(other, other));
+        if (r2 > r) r = r2;
+        for (UINT k = 0; k < lb_pads && near_pads < 12; ++k) { RtVec3 d = rv3_sub(lb_pad[k].at, mid); if (rv3_dot(d, d) < (LB_PAD_REACH + r) * (LB_PAD_REACH + r)) near_pad[near_pads++] = (BYTE)k; }
+    }
     for (UINT q = 0; q < 3; ++q) f->most[q] = 0;
     for (UINT y = 0; y < f->h; ++y) for (UINT x = 0; x < f->w; ++x, lit += 3) {
         float c[3], e[3], a = (float)x / (float)(f->w - 1u), b = (float)y / (float)(f->h - 1u), near2 = 900.0f * 900.0f;
         float share = s ? lb_lamp_share(f, s, slot, (const float (*)[2])uv, x, y) : 0;
+        float ground[5];
+        if ((!s || f->round == LM_GROUND) && ground_texel(f, x, y, ground)) { shown = ground[3]; if (lb_now->outside > 0) most = ground[4]; }
         for (UINT q = 0; q < 3; ++q) e[q] = lit[q] * gain;
         if (s && s->how == 0 && here.n) { /* how far the lamp is */
             RtVec3 at, n;
@@ -1398,13 +1852,20 @@ static void lb_face_show(UINT i, void *arg) { /* the light of a patch, as shown 
             if (top > most) for (UINT q = 0; q < 3; ++q) c[q] *= most / top;
         }
         if (s && s->how == 4 && lb_top(c) > s->power) { float k = s->power / lb_top(c); for (UINT q = 0; q < 3; ++q) c[q] *= k; }
-        for (UINT q = 0; q < 3; ++q) c[q] *= shown;
+        float ph = 0; /* a photograph's light: not the road's, nor of what is a light itself */
+        if (lb_now->photo > 0 && f->object != 0xffff && !s) {
+            float w[4], open = 0;
+            lb_patch_weights(f, a, b, w);
+            for (UINT k = 0; k < f->corners; ++k) open += f->opens[k] * w[k];
+            ph = light_clamp(lb_now->photo, 0, 1) * light_smoothstep(0.04f, 0.35f, open);
+        }
+        for (UINT q = 0; q < 3; ++q) c[q] *= 1.0f + (shown - 1.0f) * (1.0f - ph);
         float core[3] = {1, 1, 1}, on = 1.0f, neon = 0;
         if (plain) {
             RtVec3 p, n;
             float own[3];
             lm_texel_at(f, x, y, &p, &n, own);
-            for (UINT q = 0; q < 3; ++q) c[q] *= light_clamp(own[q] * 1.6f, 0, 1);
+            for (UINT q = 0; q < 3; ++q) c[q] *= light_clamp(own[q] * 1.6f + 0.05f * ph, 0, 1); /* (no paint is so black that it shows nothing of the sky) */
         }
         if (follow > 0) {
             float w[4], paint[3], as[3], mean = 0.004f, rel, hue[3];
@@ -1453,10 +1914,44 @@ static void lb_face_show(UINT i, void *arg) { /* the light of a patch, as shown 
                 for (UINT q = 0; q < 3; ++q) c[q] = lb_root(lb_root(c[q], LB_GAMMA) + 0.40f * sum[q] / (1.0f + 1.8f * sum[q]), 1.0f / LB_GAMMA);
             }
         }
+        if (lb_now->outside > 0) {
+            float w[4], open = 0;
+            lb_patch_weights(f, a, b, w);
+            lb_open_at(f, w, &open);
+            float art = 0;
+            if (lamps.n && open < 0.6f) { /* of the light here, how much is the lamps' */
+                RtVec3 at, n, to;
+                float unused[3], sum = 0, dist, all = lb_top(e) + 1e-3f;
+                lb_texel_at(f, x, y, &at, &n, unused);
+                for (UINT k = 0; k < lamps.n; ++k) { const LbLight *l = lb_light + lamps.id[k]; float g = lb_geometry(l, at, n, &to, &dist) * lb_reached(l, dist); if (rv3_dot(f->n, to) > 0 && lb_top(l->rgb) * g * gain > 0.002f * all && (dist < 20.0f || !lb_blocked(at, rv3_mul(to, 1.0f / dist), LB_SKIP, dist - 12.0f))) sum += lb_top(l->rgb) * g; }
+                art = sum * gain / all;
+                art *= 1.0f - (alone[0] * w[0] + alone[1] * w[1] + alone[2] * w[2] + alone[3] * w[3]); /* a cave nobody drew a lamp in is the sky's alone: what is hung there (lb_hang) stands in for the light it was painted with */
+            }
+            lb_outdoors(c, open, most * (1.0f + 3.0f * ph), board, art);
+            if (ph > 0) lb_photo(c, shown, most, ph);
+            else if (lb_now->photo > 0 && f->object == 0xffff) lb_shoulder(c, 1.70f);
+        }
+        if (cave > 0 && !s) {
+            float w[4], here = 0;
+            lb_patch_weights(f, a, b, w);
+            for (UINT q = 0; q < f->corners; ++q) here += caves[q] * w[q];
+            float top = lb_top(c), k = top > 1e-4f && top < 1.0f ? 1.0f + (light_pow(top, LB_CAVE_EYE) / top - 1.0f) * light_clamp(here, 0, 1) : 1.0f;
+            for (UINT q = 0; q < 3; ++q) c[q] *= k;
+        }
+        if (board && !(s && s->how == 1)) { float k = lb_board_gain(picture, lb_top(c)); for (UINT q = 0; q < 3; ++q) c[q] *= k; }
         if (lb_formed && (lb_formed == 1 || form.k) && !(s && (s->how == 1 || s->how == 2 || s->how == 3))) lb_shape(f, &form, x, y, (f->object == 0xffff ? 0.8f : 1.0f) * (1.0f - light_clamp(share * 2.0f, 0, 1)), c);
         if (s && s->how == 0) for (UINT q = 0; q < 3; ++q) { /* past what its picture is drawn as */
             float own = (LB_LAMP + (1.12f - LB_LAMP) * neon) * on * core[q] /* (a coloured one is as bright as keeps its colour) */ * (s->own ? 0.70f + 0.30f * s->rgb[q] : 1.0f);
             if (own > c[q]) c[q] += (own - c[q]) * (share > 0.6f ? 1.0f : share / 0.6f);
+        }
+        { float level = s ? 1.0f : ground_levelled(f, a, b); for (UINT q = 0; q < 3; ++q) c[q] *= level; }
+        if (pad & 0x2a) { float l = 0.45f * lb_lum(c); c[0] = c[1] = c[2] = l; } /* a panel that is dark: its colour is its light */
+        if (near_pads) {
+            RtVec3 p, n;
+            float own[3], sent[3] = {0, 0, 0};
+            lb_texel_at(f, x, y, &p, &n, own);
+            for (UINT k = 0; k < near_pads; ++k) lb_pad_light(lb_pad + near_pad[k], p, n, sent);
+            if (sent[0] + sent[2] > 0.0005f) for (UINT q = 0; q < 3; ++q) c[q] = lb_root(lb_root(c[q], LB_GAMMA) + sent[q], 1.0f / LB_GAMMA);
         }
         for (UINT q = 0; q < 3; ++q) {
             lit[q] = c[q];
@@ -1473,6 +1968,7 @@ static void lb_face_show(UINT i, void *arg) { /* the light of a patch, as shown 
 }
 /* --- What has no patch: its corners --- */
 static BYTE *lb_patched; /* a corner that a patch covers */
+static UINT lm_sets;
 static BYTE *lb_vertex_slot; /* the page a corner is drawn with */
 static void lb_mark_patched(UINT sets) {
     if (!lb_patched) lb_patched = (BYTE *)rt_valloc(RT_MAX_SCN_VERTS);
@@ -1491,6 +1987,41 @@ static void lb_mark_patched(UINT sets) {
         }
     }
 }
+/* A crown of leaves is no wall, lit or not as it faces the sun: the light goes in among them, a
+ * part of it through each, and the further in the less there is. So it is asked round about a
+ * corner how much of the sun gets there, whichever way its own card happens to stand. */
+static float lb_leaf_open(RtVec3 p) {
+    UINT seen = 0;
+    for (UINT k = 0; k < 8; ++k) {
+        float y = 0.35f + 0.60f * LB_U(k, 0.5f), s, c, side = light_sqrt(1.0f - y * y);
+        rt_sincos(6.2831853f * LB_V(k, 0.5f), &s, &c);
+        if (!lb_blocked(rv3_add(p, rv3(0, 200.0f, 0)), rv3(side * c, y, side * s), 200.0f, 40000.0f)) ++seen;
+    }
+    return light_smoothstep(0.10f, 0.45f, (float)seen / 8.0f);
+}
+static void lb_leaf(RtVec3 p, RtVec3 n, float u, float w, float *out) {
+    static const float through[3] = {0.92f, 1.06f, 0.50f}; /* the sun's, through a leaf */
+    UINT seen = 0;
+    float up[3], ahead[3], behind[3];
+    for (UINT r = 0; r < 24; ++r) {
+        float y = 2.0f * LB_U(r, u) - 1.0f, s, c, side = light_sqrt(1.0f - y * y), far_off = 150.0f * light_pow(LB_U(r, w + 0.37f), 0.333f);
+        rt_sincos(6.2831853f * LB_V(r, w), &s, &c);
+        RtVec3 o = rv3_add(p, rv3_mul(rv3(side * c, y * 0.7f + 0.3f, side * s), far_off));
+        if (!lb_blocked(o, rt_ctx.sun_dir, 45.0f, 120000.0f)) ++seen;
+    }
+    lb_gather(rv3_add(p, rv3(0, 24.0f, 0)), rv3(0, 1, 0), rv3(0, 1, 0), 32, u, w, FALSE, up);
+    lb_gather(rv3_add(p, rv3_mul(n, 24.0f)), n, n, 24, u, w, FALSE, ahead);
+    n = rv3_mul(n, -1.0f);
+    lb_gather(rv3_add(p, rv3_mul(n, 24.0f)), n, n, 24, u, w, FALSE, behind);
+    for (UINT q = 0; q < 3; ++q) out[q] = lb_sun[q] * (0.42f + 0.18f * through[q]) * (float)seen / 24.0f + 0.5f * up[q] + 0.25f * (ahead[q] + behind[q]);
+}
+/* Not every picture with holes is leaves: a fence's boards are lit from the side they are seen
+ * from, and as what they stand on (lb_boards_stand). */
+static BOOL lb_boards(UINT idx, const LitVertex *v) {
+    const MatRect *r = lb_now->photo > 0 && lb_vertex_slot ? lb_picture(lb_vertex_slot[idx], v->u, v->v) : 0;
+    const char *name = r ? materials[r->what].name : 0;
+    return name && !(name[0] == 'f' && name[1] == 'o') && !lb_source_of(r);
+}
 static void lb_vertex(UINT oi, void *arg) {
     (void)arg;
     const RtScnObjRef *ref = rt_scn_objs + oi;
@@ -1502,26 +2033,44 @@ static void lb_vertex(UINT oi, void *arg) {
         if (lb_patched && lb_patched[idx]) { ref->verts[v].color = orig; continue; } /* (lm_build_verts) */
         float r = (float)((orig >> 16) & 255) / 255.0f, g = (float)((orig >> 8) & 255) / 255.0f, b = (float)(orig & 255) / 255.0f, c[3];
         BOOL own = ref->is_sign || ref->is_translucent || ref->prop || rt_is_non_caster(name) || rt_scn_emissive[idx];
-        if (own) rt_tone_curve(r, g, b, rt_ctx.prof, c);
+        if (own) {
+            rt_tone_curve(r, g, b, rt_ctx.prof, c);
+            if (ref->is_sign && !ref->prop && rt_ctx.prof->rt_board_gloss > 0 && lb_vertex_slot && lb_vertex_slot[idx] < SHIP_SLOTS) {
+                float k = lb_board_gain(lb_picture(lb_vertex_slot[idx], ref->verts[v].u, ref->verts[v].v), lb_top(c));
+                for (UINT q = 0; q < 3; ++q) c[q] *= k;
+            }
+        }
         else {
             /* Leaves and lattices are thin: lit from either side. */
             float e[3] = {0, 0, 0}, u, w;
             LbHere h;
             lb_here(rt_scn_world[idx], 60.0f, 0.003f, &h);
-            lb_jitter(idx, 0, 0, &u, &w);
+            lb_jitter(0, idx, idx >> 2, &u, &w);
+            BOOL boards = lb_boards(idx, ref->verts + v);
+            UINT seen = boards && rv3_dot(rt_scn_norms[idx], rv3_sub(lb_road_near(rt_scn_world[idx]), rt_scn_world[idx])) < 0; /* (the side the road is on) */
             for (UINT side = 0; side < 2; ++side) {
+                if (boards && side != seen) continue;
                 RtVec3 n = rv3_mul(rt_scn_norms[idx], side ? -1.0f : 1.0f), p = rv3_add(rt_scn_world[idx], rv3_mul(n, 24.0f));
                 float direct[3], ind[3];
-                lb_straight(p, n, n, &h, 4, 6, u, w, direct);
+                lb_straight(p, p, n, n, FALSE, &h, 4, 6, u, w, direct);
                 lb_gather(p, n, n, 32, u, w, FALSE, ind);
+                static const float through[3] = {0.92f, 1.06f, 0.50f}; /* the sun's, through a leaf */
                 for (UINT q = 0; q < 3; ++q) {
-                    float got = (direct[q] + ind[q]) * (side ? 0.85f : 1.0f) * rt_ctx.prof->rt_scene_light;
+                    float got = (direct[q] * (side && !boards && lb_now->outside > 0 ? through[q] : 1.0f) + ind[q]) * (side && !boards ? 0.85f : 1.0f) * rt_ctx.prof->rt_scene_light;
                     if (got > e[q]) e[q] = got;
                 }
             }
+            float ph = lb_now->photo > 0 ? light_clamp(lb_now->photo, 0, 1) * lb_leaf_open(rt_scn_world[idx]) : 0;
+            if (ph > 0 && !boards) {
+                float leaf[3];
+                lb_leaf(rt_scn_world[idx], rt_scn_norms[idx], u, w, leaf);
+                for (UINT q = 0; q < 3; ++q) e[q] += (leaf[q] * rt_ctx.prof->rt_scene_light - e[q]) * ph;
+            }
             lb_film(e, c);
+            if (lb_now->outside > 0) lb_outdoors(c, rt_bvh_occluded(rv3_add(rt_scn_world[idx], rv3(0, 60.0f, 0)), rv3(0, 1, 0), 30.0f, 30000.0f) ? 0.5f : 1.0f, 1.5f + 3.0f * ph, FALSE, 0);
             float gain = lb_picture_gain(lb_vertex_slot ? lb_vertex_slot[idx] : SHIP_SLOTS, ref->verts[v].u, ref->verts[v].v);
-            for (UINT q = 0; q < 3; ++q) c[q] *= gain;
+            for (UINT q = 0; q < 3; ++q) c[q] *= 1.0f + (gain - 1.0f) * (1.0f - ph);
+            if (ph > 0) { if (!boards) for (UINT q = 0; q < 3; ++q) c[q] *= 1.0f - 0.30f * ph; lb_photo(c, gain, 1.0f, ph); } /* (a corner's colour goes no higher than 1) */
             if (lb_now->follow > 0) {
                 float as[3];
                 rt_tone_curve(r, g, b, rt_ctx.prof, as);
@@ -1532,6 +2081,141 @@ static void lb_vertex(UINT oi, void *arg) {
         ref->verts[v].color = (orig & 0xff000000u) | (DWORD)(light_clamp(c[0], 0, 1) * 255.0f + 0.5f) << 16 | (DWORD)(light_clamp(c[1], 0, 1) * 255.0f + 0.5f) << 8 | (DWORD)(light_clamp(c[2], 0, 1) * 255.0f + 0.5f);
         ref->verts[v].reserved = RT_BAKED_MID_TAG;
     }
+}
+/* Boards with holes in their picture (the points of a fence) have no patch, only corners' colours:
+ * where they stand on a wall that has one they have its, there, and what of them stands on none
+ * has it from those of theirs that do. Else the wall ended in a band of another colour. */
+/* A corner's colour goes no higher than full, and the wall they stand on does: what it is past
+ * that is added through their picture. */
+#define LB_PAST 512u      /* objects (24 left fences out: their tops stopped at full) */
+#define LB_PAST_TRIS 16384u
+typedef struct LbPast { UINT object, first, count; ShadowList list[32]; } LbPast;
+static LbPast lb_past[LB_PAST];
+static UINT lb_pasts, lb_past_tris;
+static LitVertex *lb_past_verts;
+static ShadowTriangle *lb_past_list;
+static void lb_split(const float *c, DWORD *full, DWORD *past) { /* the two add up to it, as far as two do */
+    *full = *past = 0;
+    for (UINT q = 0; q < 3; ++q) {
+        *full |= (DWORD)(light_clamp(c[q], 0, 1) * 255.0f + 0.5f) << (16 - q * 8);
+        *past |= (DWORD)(light_clamp(c[q] - 1.0f, 0, 1) * 255.0f + 0.5f) << (16 - q * 8);
+    }
+}
+static void lb_past_forget(void) { lb_pasts = lb_past_tris = 0; } /* (the memory stays: a frame on its way may be reading it) */
+static void lb_past_add(UINT oi, float (*own)[4]) {
+    const RtScnObjRef *ref = rt_scn_objs + oi;
+    const ShadowList *l = *(const ShadowList *const *)(ref->obj + 0x1c);
+    if (!l || lb_pasts >= LB_PAST) return;
+    if (!lb_past_verts) {
+        lb_past_verts = (LitVertex *)rt_valloc(LB_PAST_TRIS * (3u * sizeof(LitVertex) + sizeof(ShadowTriangle)));
+        if (!lb_past_verts) return;
+        lb_past_list = (ShadowTriangle *)(lb_past_verts + LB_PAST_TRIS * 3u);
+    }
+    LbPast *p = lb_past + lb_pasts;
+    UINT from = lb_past_tris;
+    p->object = oi; p->first = from * 3u;
+    for (UINT s = 0; s < 32; ++s) { p->list[s].count = 0; p->list[s].triangles = lb_past_list + lb_past_tris; if (s < lm_sets) for (UINT k = 0; k < l[s].count && l[s].triangles && l[s].count <= 4096 && lb_past_tris < LB_PAST_TRIS; ++k) {
+        const ShadowTriangle *t = l[s].triangles + k;
+        WORD v[3] = {t->a, t->b, t->c};
+        UINT at = lb_past_tris * 3u, bright = 0;
+        if (v[0] >= ref->vert_count || v[1] >= ref->vert_count || v[2] >= ref->vert_count) continue;
+        for (UINT a = 0; a < 3; ++a) { if (own[v[a]][3] <= 0) { bright = 0; break; } if (lb_top(own[v[a]]) > 1.004f) ++bright; }
+        if (!bright) continue;
+        for (UINT a = 0; a < 3; ++a) {
+            DWORD full, past;
+            lb_split(own[v[a]], &full, &past);
+            copy((BYTE *)(lb_past_verts + at + a), (const BYTE *)(ref->verts + v[a]), sizeof(LitVertex));
+            lb_past_verts[at + a].color = 0xff000000u | past; lb_past_verts[at + a].reserved = SCENE_PAST_TAG;
+        }
+        WORD o = (WORD)((lb_past_tris - from) * 3u);
+        lb_past_list[lb_past_tris++] = (ShadowTriangle){o, (WORD)(o + 1u), (WORD)(o + 2u), t->flags};
+        ++p->list[s].count;
+    } }
+    p->count = (lb_past_tris - from) * 3u;
+    if (p->count) ++lb_pasts;
+}
+/* Over the object, among what is blended: they break no list of layers (shadow_patch.c). */
+static void lb_past_draw(UINT o, int before) {
+    if (!lb_pasts || !rt_baked_valid) return;
+    for (UINT i = 0; i < lb_pasts; ++i) if (lb_past[i].object == o) {
+        int at = *(int *)(game + 0x53f19c);
+        if (at < 1 || at + 1 > 4096) return;
+        BYTE *extra = render_entries + at * 96;
+        copy(extra, render_entries + before * 96, 96);
+        *(UINT *)(extra + 0x40) = 0;
+        *(const LitVertex **)(extra + 0x48) = lb_past_verts + lb_past[i].first;
+        *(UINT *)(extra + 0x4c) = lb_past[i].count;
+        *(const ShadowList **)(extra + 0x50) = lb_past[i].list;
+        *(UINT *)(extra + 0x54) = TRUE;
+        *(UINT *)(extra + 0x58) = 0;
+        *(int *)(game + 0x53f19c) = at + 1;
+    }
+}
+/* The corners of every patch, by where they are: a fence may be an object of its own, or the road's. */
+#define LB_STAND_CELLS 16384u
+static int *lb_stand_head, *lb_stand_next;
+static UINT lb_stand_cell(int x, int y, int z) { return rt_hash((DWORD)x * 73856093u ^ (DWORD)y * 19349663u ^ (DWORD)z * 83492791u) & (LB_STAND_CELLS - 1u); }
+static int lb_stand_floor(float v) { int i = (int)v; return (float)i > v ? i - 1 : i; }
+static void lb_stand_forget(void) { if (lb_stand_head) VirtualFree(lb_stand_head, 0, MEM_RELEASE); lb_stand_head = lb_stand_next = 0; }
+static void lb_stand_make(void) {
+    lb_stand_forget();
+    lb_stand_head = (int *)rt_valloc((LB_STAND_CELLS + lm_face_count * 4u) * sizeof(int));
+    if (!lb_stand_head) return;
+    lb_stand_next = lb_stand_head + LB_STAND_CELLS;
+    for (UINT i = 0; i < LB_STAND_CELLS; ++i) lb_stand_head[i] = -1;
+    for (UINT i = 0; i < lm_face_count; ++i) for (UINT k = 0; k < lm_faces[i].corners; ++k) { /* (the road's too) */
+        RtVec3 p = lm_faces[i].p[k];
+        UINT cell = lb_stand_cell(lb_stand_floor(p.x / 64.0f), lb_stand_floor(p.y / 64.0f), lb_stand_floor(p.z / 64.0f));
+        lb_stand_next[i * 4u + k] = lb_stand_head[cell]; lb_stand_head[cell] = (int)(i * 4u + k);
+    }
+}
+/* What the patches have at their corners within `close` of a place; FALSE: none is. */
+static BOOL lb_stand_on(RtVec3 at, float close, float *rgb) {
+    UINT n = 0;
+    rgb[0] = rgb[1] = rgb[2] = 0;
+    if (!lb_stand_head) return FALSE;
+    for (int x = lb_stand_floor((at.x - close) / 64.0f); x <= lb_stand_floor((at.x + close) / 64.0f); ++x)
+        for (int y = lb_stand_floor((at.y - close) / 64.0f); y <= lb_stand_floor((at.y + close) / 64.0f); ++y)
+            for (int z = lb_stand_floor((at.z - close) / 64.0f); z <= lb_stand_floor((at.z + close) / 64.0f); ++z)
+                for (int j = lb_stand_head[lb_stand_cell(x, y, z)]; j >= 0; j = lb_stand_next[j]) {
+                    const LmFace *f = lm_faces + j / 4;
+                    UINT k = (UINT)j % 4u;
+                    RtVec3 d = rv3_sub(f->p[k], at);
+                    if (rv3_dot(d, d) > close * close || lb_stand_floor(f->p[k].x / 64.0f) != x || lb_stand_floor(f->p[k].y / 64.0f) != y || lb_stand_floor(f->p[k].z / 64.0f) != z) continue;
+                    const float *lit = lm_lit + ((UINT)f->at + (k & 2 ? (f->h - 1u) * f->w : 0) + (k & 1 ? f->w - 1u : 0)) * 3u;
+                    for (UINT q = 0; q < 3; ++q) rgb[q] += lit[q];
+                    ++n;
+                }
+    if (n) for (UINT q = 0; q < 3; ++q) rgb[q] /= (float)n;
+    return n != 0;
+}
+/* Where boards with holes in their picture stand on a wall, they are as it is there; their points
+ * keep their own light, which is the darker as a rule: the wall goes over into it, and no band of
+ * another colour begins at an edge. */
+static void lb_boards_stand(UINT oi, void *arg) {
+    (void)arg;
+    const RtScnObjRef *ref = rt_scn_objs + oi;
+    if (lb_now->photo <= 0 || !lb_patched || !lb_vertex_slot || ref->is_sign || ref->is_translucent || ref->prop) return;
+    float (*own)[4] = (float (*)[4])rt_valloc(ref->vert_count * 4u * sizeof(float) + 16u);
+    if (!own) return;
+    BOOL any = FALSE;
+    for (UINT v = 0; v < ref->vert_count; ++v) {
+        UINT idx = ref->orig_offset + v;
+        if (lb_patched[idx] || rt_scn_emissive[idx] || !lb_boards(idx, ref->verts + v)) continue;
+        if (lb_stand_on(rt_scn_world[idx], 40.0f, own[v])) { own[v][3] = 1.0f; any = TRUE; continue; }
+        DWORD c = ref->verts[v].color; /* its own (lb_vertex) */
+        for (UINT q = 0; q < 3; ++q) own[v][q] = (float)((c >> (16 - q * 8)) & 255u) / 255.0f;
+        own[v][3] = 2.0f;
+    }
+    if (any) {
+        for (UINT v = 0; v < ref->vert_count; ++v) if (own[v][3] == 1.0f) {
+            DWORD full, past;
+            lb_split(own[v], &full, &past);
+            ref->verts[v].color = (ref->verts[v].color & 0xff000000u) | full;
+        }
+        lb_past_add(oi, own);
+    }
+    VirtualFree(own, 0, MEM_RELEASE);
 }
 /* --- The road --- */
 static void lb_collect_road(void) {
@@ -1555,6 +2239,50 @@ static void lb_collect_road(void) {
         lm_road[i] = (int)lm_face_count++;
     }
 }
+/* A road bends from piece to piece and is one road: where two meet they are lit as one, or where
+ * the sun strikes along it every piece was a step darker or brighter than the last. */
+/* What a track face's tile is listed as; 0xff: none. */
+static UINT lb_tile_what(const BYTE *face) {
+    for (UINT i = 0; i < mat_rects; ++i) { const MatRect *r = mat_rect + i; if (r->sheet == lb_sheet && r->kind == 'R' && r->number == face[14]) return r->what; }
+    return 0xffu;
+}
+/* The track's own walls of rock, stone, snow or ash are of what nature made, as the scenery's are
+ * (lm_natural): they are lit round, and so is where they meet it. */
+static void lb_road_natural(void) {
+    if (lm_round <= 0) return;
+    for (UINT i = lm_scene_faces; i < lm_face_count; ++i) {
+        const BYTE *fp = rt_ctx.faces + (UINT)lm_faces[i].v[0] * 20;
+        UINT what = fp[15] & 1 ? 0xffu : lb_tile_what(fp);
+        const char *name = what < 0xffu ? materials[what].name : "";
+        if ((name[0] == 'r' && name[1] == 'o') || (name[0] == 's' && (name[1] == 'n' || (name[1] == 't' && name[2] == 'o'))) || (name[0] == 'a' && name[2] == 'h')) lm_faces[i].round = LM_GROUND;
+    }
+}
+static void lb_road_bends(void) {
+    BOOL met = lm_meet();
+    for (UINT i = 0; i < lm_face_count; ++i) if (lm_faces[i].object == 0xffff) for (UINT k = 0; k < 4; ++k) {
+        LmFace *f = lm_faces + i;
+        RtVec3 sum = f->n;
+        for (int j = met ? lm_head[lm_spot[i * 4u + k]] : -1; j >= 0; j = lm_next[j]) {
+            const LmFace *g = lm_faces + j / 4;
+            if ((UINT)(j / 4) != i && g->object == 0xffff && rv3_dot(g->n, f->n) > 0.90f) sum = rv3_add(sum, g->n);
+        }
+        f->cn[k] = rv3_norm(sum);
+    }
+    /* Where the track's rock meets rock, its own or the scenery's: one round thing. */
+    for (UINT i = 0; met && i < lm_face_count; ++i) if (lm_faces[i].round == LM_GROUND) for (UINT k = 0; k < lm_faces[i].corners; ++k) {
+        LmFace *f = lm_faces + i;
+        RtVec3 sum = f->n;
+        BOOL track = f->object == 0xffff;
+        for (int j = lm_head[lm_spot[i * 4u + k]]; j >= 0; j = lm_next[j]) if (lm_faces[j / 4].object == 0xffff && lm_faces[j / 4].round == LM_GROUND) track = TRUE;
+        if (!track) continue;
+        for (int j = lm_head[lm_spot[i * 4u + k]]; j >= 0; j = lm_next[j]) {
+            const LmFace *g = lm_faces + j / 4;
+            if ((UINT)(j / 4) != i && g->round == LM_GROUND && rv3_dot(g->n, f->n) > 0.5f) sum = rv3_add(sum, g->n);
+        }
+        f->cn[k] = rv3_norm(sum);
+    }
+    if (met) VirtualFree(lm_head, 0, MEM_RELEASE);
+}
 static void lb_road_sample(const LmFace *f, float s, float t, float *c) {
     float x = s * (float)(f->w - 1u), y = t * (float)(f->h - 1u);
     UINT ix = (UINT)x, iy = (UINT)y;
@@ -1572,6 +2300,7 @@ static void lb_road_grid(UINT i, void *arg) {
     RtVec3 p[4] = {rt_tr_verts[v[0]], rt_tr_verts[v[1]], rt_tr_verts[v[2]], rt_tr_verts[v[3]]}, n = rv3_norm(rv3((float)*(const SHORT *)(fp + 8), -(float)*(const SHORT *)(fp + 10), (float)*(const SHORT *)(fp + 12)));
     RtVec3 mid = rv3_mul(rv3_add(rv3_add(p[0], p[1]), rv3_add(p[2], p[3])), 0.25f);
     LbHere h;
+    float lit[RT_GRID_VERTS][3];
     if (lm_road[i] < 0) lb_here(mid, 900.0f, 0.002f, &h);
     for (UINT gy = 0; gy < RT_GRID; ++gy) for (UINT gx = 0; gx < RT_GRID; ++gx) {
         float s = (float)gx / (float)RT_SUB, t = (float)gy / (float)RT_SUB, c[3];
@@ -1583,7 +2312,7 @@ static void lb_road_grid(UINT i, void *arg) {
             RtVec3 at = rv3_add(rv3_mul(rv3_add(rv3_mul(p[0], 1 - s), rv3_mul(p[1], s)), 1 - t), rv3_mul(rv3_add(rv3_mul(p[3], 1 - s), rv3_mul(p[2], s)), t));
             float e[3], ind[3];
             at = rv3_add(rv3_add(rv3_mul(at, 0.98f), rv3_mul(mid, 0.02f)), rv3_mul(n, 14.0f));
-            lb_straight(at, n, n, &h, 6, 8, 0.3f, 0.6f, e);
+            lb_straight(at, at, n, n, FALSE, &h, 6, 8, 0.3f, 0.6f, e);
             lb_gather(at, n, n, 96, 0.3f, 0.6f, TRUE, ind);
             for (UINT q = 0; q < 3; ++q) e[q] = (e[q] + ind[q]) * rt_ctx.prof->rt_scene_light;
             lb_film(e, c);
@@ -1596,9 +2325,20 @@ static void lb_road_grid(UINT i, void *arg) {
                 lb_painted_as(as, c);
             }
         }
-        grid[gy * RT_GRID + gx] = 0xff000000u | (DWORD)(light_clamp(c[0], 0, 1) * 255.0f + 0.5f) << 16 | (DWORD)(light_clamp(c[1], 0, 1) * 255.0f + 0.5f) << 8 | (DWORD)(light_clamp(c[2], 0, 1) * 255.0f + 0.5f);
+        for (UINT q = 0; q < 3; ++q) lit[gy * RT_GRID + gx][q] = c[q];
         rt_track_tags[i * RT_GRID_VERTS + gy * RT_GRID + gx] = 0;
     }
+    if (lm_road[i] < 0 && lb_now->photo > 0) { /* boards with holes in them, of the road's (lb_boards_stand): as the patches they stand on are, where they do */
+        static const BYTE corner[4] = {0, RT_GRID - 1u, RT_GRID_VERTS - 1u, RT_GRID_VERTS - RT_GRID};
+        float shift[4][3], m[3];
+        for (UINT k = 0; k < 4; ++k) for (UINT q = 0; q < 3; ++q) shift[k][q] = 0;
+        for (UINT k = 0; k < 4; ++k) if (lb_stand_on(p[k], 40.0f, m)) for (UINT q = 0; q < 3; ++q) shift[k][q] = m[q] - lit[corner[k]][q];
+        for (UINT gy = 0; gy < RT_GRID; ++gy) for (UINT gx = 0; gx < RT_GRID; ++gx) {
+            float s = (float)gx / (float)RT_SUB, t = (float)gy / (float)RT_SUB, w[4] = {(1 - s) * (1 - t), s * (1 - t), s * t, (1 - s) * t};
+            for (UINT q = 0; q < 3; ++q) for (UINT k = 0; k < 4; ++k) lit[gy * RT_GRID + gx][q] += shift[k][q] * w[k];
+        }
+    }
+    for (UINT k = 0; k < RT_GRID_VERTS; ++k) grid[k] = 0xff000000u | (DWORD)(light_clamp(lit[k][0], 0, 1) * 255.0f + 0.5f) << 16 | (DWORD)(light_clamp(lit[k][1], 0, 1) * 255.0f + 0.5f) << 8 | (DWORD)(light_clamp(lit[k][2], 0, 1) * 255.0f + 0.5f);
     rt_track_level[i] = rt_classify_face_level(i);
 }
 static void lb_write_road(UINT i, void *arg) {
@@ -1997,6 +2737,117 @@ static void lb_form_save(UINT slot) {
 static void lb_pages_free(void) {
     for (UINT i = 0; i < SHIP_SLOTS; ++i) if (lb_page[i]) { VirtualFree(lb_page[i], 0, MEM_RELEASE); lb_page[i] = 0; }
 }
+/* A board's picture and the bars beside it are one board: where they meet they are as bright as
+ * each other, whatever light they were baked in. Told of every level as it is lit, newly baked
+ * or kept (and by the tests): bars that are not are a fault of the bake. */
+#define LB_BAR_OFF 0.08f
+static struct { UINT bars, off; float worst; int object; } lb_bars;
+static BOOL lb_one_texel(const LitVertex *a, const LitVertex *b, const LitVertex *c) {
+    return rt_fabs(a->u - b->u) + rt_fabs(a->v - b->v) + rt_fabs(a->u - c->u) + rt_fabs(a->v - c->v) <= 0.001f;
+}
+static float lb_corner_shown(UINT object, UINT first, UINT end, WORD v) { /* of the object's faces, or at its corners */
+    for (UINT i = first; i < end; ++i) for (UINT k = 0; k < lm_faces[i].corners; ++k) if (lm_faces[i].v[k] == v) {
+        const LmFace *f = lm_faces + i;
+        const float *c = lm_lit + ((UINT)f->at + (k & 2 ? f->h - 1u : 0) * f->w + (k & 1 ? f->w - 1u : 0)) * 3u;
+        return 0.299f * c[0] + 0.587f * c[1] + 0.114f * c[2];
+    }
+    DWORD c = rt_scn_objs[object].verts[v].color;
+    return (0.299f * (float)(c >> 16 & 255) + 0.587f * (float)(c >> 8 & 255) + 0.114f * (float)(c & 255)) / 255.0f;
+}
+static void lb_check_bars(UINT sets) {
+    UINT first = 0;
+    lb_bars.bars = lb_bars.off = 0; lb_bars.worst = 0; lb_bars.object = -1;
+    for (UINT oi = 0; oi < rt_scn_obj_count; ++oi) {
+        const RtScnObjRef *ref = rt_scn_objs + oi;
+        const ShadowList *lists = *(const ShadowList *const *)(ref->obj + 0x1c);
+        UINT end = first;
+        while (end < lm_scene_faces && lm_faces[end].object == oi) ++end;
+        for (UINT s = 0; lists && s < sets; ++s) for (UINT i = 0; lb_page[s] && i < lists[s].count && lists[s].triangles && lists[s].count <= 4096; ++i) {
+            const ShadowTriangle *q = lists[s].triangles + i;
+            const WORD a[3] = {q->a, q->b, q->c};
+            if (a[0] >= ref->vert_count || a[1] >= ref->vert_count || a[2] >= ref->vert_count || !lb_one_texel(ref->verts + a[0], ref->verts + a[1], ref->verts + a[2])) continue;
+            const MatRect *pic = lb_picture(s, ref->verts[a[0]].u, ref->verts[a[0]].v);
+            if (!pic) continue;
+            const RtVec3 *w = rt_scn_world + ref->orig_offset;
+            RtVec3 n = rv3_norm(rv3_cross(rv3_sub(w[a[1]], w[a[0]]), rv3_sub(w[a[2]], w[a[0]])));
+            float mine = 0, theirs = 0;
+            UINT met = 0;
+            for (UINT j = 0; j < lists[s].count; ++j) { /* the pieces of its picture, flat with it */
+                const ShadowTriangle *r = lists[s].triangles + j;
+                const WORD b[3] = {r->a, r->b, r->c};
+                if (b[0] >= ref->vert_count || b[1] >= ref->vert_count || b[2] >= ref->vert_count || lb_one_texel(ref->verts + b[0], ref->verts + b[1], ref->verts + b[2])) continue;
+                if (lb_picture(s, (ref->verts[b[0]].u + ref->verts[b[1]].u + ref->verts[b[2]].u) / 3.0f, (ref->verts[b[0]].v + ref->verts[b[1]].v + ref->verts[b[2]].v) / 3.0f) != pic) continue;
+                RtVec3 m = rv3_norm(rv3_cross(rv3_sub(w[b[1]], w[b[0]]), rv3_sub(w[b[2]], w[b[0]])));
+                if (rv3_dot(n, m) < 0.999f || rt_fabs(rv3_dot(n, rv3_sub(w[b[0]], w[a[0]]))) > 12.0f) continue;
+                for (UINT x = 0; x < 3; ++x) for (UINT y = 0; y < 3; ++y) if (lm_same_place(w[a[x]], w[b[y]])) {
+                    mine += lb_corner_shown(oi, first, end, a[x]); theirs += lb_corner_shown(oi, first, end, b[y]); ++met;
+                }
+            }
+            if (met < 2) continue;
+            mine /= (float)met; theirs /= (float)met;
+            float off = rt_fabs(mine - theirs) / ((mine > theirs ? mine : theirs) + 0.02f);
+            ++lb_bars.bars;
+            if (off > LB_BAR_OFF) ++lb_bars.off;
+            if (off > lb_bars.worst) { lb_bars.worst = off; lb_bars.object = (int)oi; }
+        }
+        first = end;
+    }
+    wo_render_event("light_bars", lb_bars.bars);
+    wo_render_event("light_bars_off", lb_bars.off);
+    wo_render_event("light_bars_worst", (DWORD)(lb_bars.worst * 100.0f + 0.5f));
+}
+/* The backdrop is a picture on a ring round the world, and the same sun shines on it: what stands
+ * away from the sun is lit from the front, what stands under it is seen from its shaded side, and
+ * the sky is the brightest round the sun. 0: as it is. */
+static BOOL lb_backdrop_lit(void) { return lb_valid && lb_now && lb_now->photo > 0 && rt_baked_valid; }
+static float lb_backdrop_light(float x, float y, float z) { /* a place on it, as the game has its axes */
+    float flat = light_sqrt(x * x + z * z), all = light_sqrt(x * x + y * y + z * z), sun = light_sqrt(rt_ctx.sun_dir.x * rt_ctx.sun_dir.x + rt_ctx.sun_dir.z * rt_ctx.sun_dir.z);
+    if (all < 1e-6f || sun < 0.05f) return 1.0f;
+    float toward = flat > 1e-6f ? (x * rt_ctx.sun_dir.x + z * rt_ctx.sun_dir.z) / (flat * sun) : 0, up = -y / all, front = 0.5f - 0.5f * toward;
+    float land = 1.0f - light_smoothstep(0.17f, 0.52f, up), lit = 0.52f + 0.50f * front, sky = 0.90f + 0.20f * (1.0f - front) * (1.0f - front);
+    return 1.0f + (sky + (lit - sky) * land - 1.0f) * light_clamp(lb_now->photo, 0, 1) * flat / all;
+}
+/* Where the sun (or the moon) is, as the game has its axes, and how much of a shadow it throws. */
+static float lb_sun_spark(void) { return lb_now ? lb_now->spark : 0; }
+static float ship_sun_share;
+static BOOL ship_sun_dir(float *toward, float *share) {
+    if (!lb_valid || !rt_baked_valid || !lb_now || ship_sun_share <= 0) return FALSE;
+    toward[0] = rt_ctx.sun_dir.x; toward[1] = -rt_ctx.sun_dir.y; toward[2] = rt_ctx.sun_dir.z;
+    *share = ship_sun_share;
+    return TRUE;
+}
+static float ship_ease(float time); /* shadow_patch.c */
+static float ship_sun_seen(int ship) { /* eased, from frame to frame */
+    static DWORD at[15];
+    const LONG *p = (const LONG *)(shadow_render_ships + ship * 240 + 0x40);
+    if (at[ship] == ui_present_serial) return ship_sun[ship];
+    float seen = 0;
+    for (UINT k = 0; k < 4; ++k) {
+        RtVec3 o = rv3((float)p[0] + (k & 1 ? 70.0f : -70.0f), -(float)p[1] + 30.0f, (float)p[2] + (k & 2 ? 70.0f : -70.0f));
+        if (!rt_bvh_occluded(o, rt_ctx.sun_dir, 40.0f, 60000.0f)) seen += 0.25f;
+    }
+    ship_sun[ship] = ui_present_serial - at[ship] > 60u ? seen : ship_sun[ship] + (seen - ship_sun[ship]) * ship_ease(0.065f);
+    at[ship] = ui_present_serial;
+    return ship_sun[ship];
+}
+/* How far a point of a ship's shadow, on the plane the game lays it on, is under the road there,
+ * along `up` (both as the game has its axes); none where the road is lower, and the plane is kept. */
+static float ship_shadow_rise(const float *at, const float *up) {
+    float t;
+    int tri = -1;
+    if (!rt_baked_valid || !rt_wide_count) return 0;
+    RtVec3 u = rv3(up[0], -up[1], up[2]), p = rv3(at[0], -at[1], at[2]);
+    RtVec3 from = rv3_add(p, rv3_mul(u, 400.0f)), down = rv3_mul(u, -1.0f);
+    for (UINT k = 0; k < 3; ++k) {
+        if (!rt_bvh_closest(from, down, 0, 800.0f, &t, &tri) || tri < 0) return 0;
+        if (rt_tri_source[tri].face < rt_ctx.face_count) break; /* the road, not what is over it */
+        from = rv3_add(from, rv3_mul(down, t + 4.0f));
+        if (k == 2) return 0;
+    }
+    RtVec3 hit = rv3_add(from, rv3_mul(down, t));
+    float rise = rv3_dot(rv3_sub(hit, p), u);
+    return rise <= 0 ? 0 : (rise > 300.0f ? 300.0f : rise);
+}
 /* In place of the bakes of the corners and of lm_bake: the same patches, with this light. */
 /* Whose faces the kept light has not: the first of them, by object, eight letters of each. */
 static void lb_report_missed(void) {
@@ -2036,6 +2887,182 @@ static void lb_fine_lamps(float scale) {
     lm_lamp_fine = 1.0f;
     lm_place(scale);
 }
+/* A board's bars are a texel of its picture: of its own colour, but often of a spot of it inside a
+ * letter, which the picture drawn finer has another colour at. It is taken from a corner instead,
+ * where all round it is that colour. */
+static UINT lb_bars_torn; /* bars that are of more than a texel after it: none */
+static BOOL lb_flat_at(UINT slot, float u, float v, const BYTE *as) {
+    for (int y = -2; y <= 2; ++y) for (int x = -2; x <= 2; ++x) {
+        const BYTE *c;
+        if (!lb_texel(slot, u + (float)x * (1.0f / 256.0f), v + (float)y * (1.0f / 256.0f), &c) || !c[3]) return FALSE;
+        for (UINT b = 0; b < 3; ++b) if ((int)c[b] - (int)as[b] > 10 || (int)as[b] - (int)c[b] > 10) return FALSE;
+    }
+    return TRUE;
+}
+/* And the pictures stand in the middle: more was cut of their right sides than of their left. */
+static void lb_bars_corner(UINT sets) {
+    static BYTE by[4096]; /* what a point is of: 1 a picture, 2 a bar; 4 it has somewhere to go */
+    static float to[4096][2];
+    UINT moved = 0;
+    lb_bars_torn = 0;
+    for (UINT oi = 0; oi < rt_scn_obj_count; ++oi) {
+        const RtScnObjRef *ref = rt_scn_objs + oi;
+        const ShadowList *lists = *(const ShadowList *const *)(ref->obj + 0x1c);
+        if (!lists || ref->vert_count > sizeof(by)) continue;
+        for (UINT v = 0; v < ref->vert_count; ++v) by[v] = 0;
+        for (UINT pass = 0; pass < 2; ++pass) for (UINT k = 0; k < sets && k < SHIP_SLOTS; ++k) for (UINT i = 0; lists[k].triangles && lists[k].count <= 4096 && i < lists[k].count; ++i) {
+            const ShadowTriangle *q = lists[k].triangles + i;
+            const WORD id[3] = {q->a, q->b, q->c};
+            if (q->a >= ref->vert_count || q->b >= ref->vert_count || q->c >= ref->vert_count) continue;
+            const LitVertex *c[3] = {ref->verts + q->a, ref->verts + q->b, ref->verts + q->c};
+            BOOL bar = rt_fabs(c[1]->u - c[0]->u) + rt_fabs(c[1]->v - c[0]->v) + rt_fabs(c[2]->u - c[0]->u) + rt_fabs(c[2]->v - c[0]->v) < 0.001f;
+            if (!pass) { for (UINT j = 0; j < 3; ++j) by[id[j]] |= bar ? 2u : 1u; continue; }
+            const MatRect *r = lb_picture(k, (c[0]->u + c[1]->u + c[2]->u) * (1.0f / 3.0f), (c[0]->v + c[1]->v + c[2]->v) * (1.0f / 3.0f));
+            if (!r || r->what != MAT_BOARD || r->w < 16 || r->h < 16) continue;
+            if (!bar) {
+                for (UINT j = 0; j < 3; ++j) {
+                    float u = c[j]->u * 256.0f - (float)r->x, v = c[j]->v * 256.0f - (float)r->y;
+                    if (by[id[j]] & 2u) continue; /* (a bar's as well) */
+                    if (u > -0.5f && u < 2.5f) u = 1.76f; else if (u > (float)r->w - 2.5f && u < (float)r->w + 0.5f) u = (float)r->w - 1.76f; /* as the game cuts the right: no further out, where its neighbours show */
+                    if (v > -0.5f && v < 2.5f) v = 1.0f; else if (v > (float)r->h - 2.5f && v < (float)r->h + 0.5f) v = (float)r->h - 1.0f;
+                    to[id[j]][0] = ((float)r->x + u) * (1.0f / 256.0f); to[id[j]][1] = ((float)r->y + v) * (1.0f / 256.0f);
+                    by[id[j]] |= 4u;
+                }
+                continue;
+            }
+            const BYTE *was;
+            BOOL found = FALSE;
+            float u = 0, v = 0;
+            if ((by[q->a] | by[q->b] | by[q->c]) & 1u || !lb_texel(k, c[0]->u, c[0]->v, &was)) continue;
+            for (UINT e = 0; e < 4 && !found; ++e) {
+                u = ((float)r->x + (e & 1 ? (float)r->w - 3.5f : 3.5f)) * (1.0f / 256.0f); v = ((float)r->y + (e & 2 ? (float)r->h - 3.5f : 3.5f)) * (1.0f / 256.0f);
+                found = lb_flat_at(k, u, v, was);
+            }
+            for (UINT j = 0; found && j < 3; ++j) { to[id[j]][0] = u; to[id[j]][1] = v; by[id[j]] |= 4u; }
+            moved += found;
+        }
+        /* All of them together: a bar is two triangles, of points they share. */
+        for (UINT v = 0; v < ref->vert_count; ++v) if (by[v] & 4u) { ref->verts[v].u = to[v][0]; ref->verts[v].v = to[v][1]; }
+        /* And none is left half way. */
+        for (UINT k = 0; k < sets && k < SHIP_SLOTS; ++k) for (UINT i = 0; lists[k].triangles && lists[k].count <= 4096 && i < lists[k].count; ++i) {
+            const ShadowTriangle *q = lists[k].triangles + i;
+            if (q->a >= ref->vert_count || q->b >= ref->vert_count || q->c >= ref->vert_count || !((by[q->a] & by[q->b] & by[q->c]) & 2u) || (by[q->a] | by[q->b] | by[q->c]) & 1u) continue;
+            const LitVertex *c[3] = {ref->verts + q->a, ref->verts + q->b, ref->verts + q->c};
+            if (rt_fabs(c[1]->u - c[0]->u) + rt_fabs(c[1]->v - c[0]->v) + rt_fabs(c[2]->u - c[0]->u) + rt_fabs(c[2]->v - c[0]->v) >= 0.001f) ++lb_bars_torn;
+        }
+    }
+    wo_render_event("light_bars_corner", moved);
+    wo_render_event("light_bars_torn", lb_bars_torn);
+}
+/* Two boards side by side are two objects, and their edges not quite at the same place: a line of
+ * what is behind them. Such corners are brought together. */
+#define LB_BOARD_POINTS 1024u
+#define LB_GAP 40.0f
+static void lb_boards_meet(UINT sets) {
+    static struct { WORD object, v; } point[LB_BOARD_POINTS];
+    UINT n = 0, met = 0;
+    float most = 0;
+    for (UINT oi = 0; oi < rt_scn_obj_count; ++oi) {
+        const RtScnObjRef *ref = rt_scn_objs + oi;
+        const ShadowList *lists = *(const ShadowList *const *)(ref->obj + 0x1c);
+        if (!lists || ref->prop || ref->has_super || ref->vert_count > 4096) continue;
+        for (UINT k = 0; k < sets && k < SHIP_SLOTS; ++k) for (UINT i = 0; lists[k].triangles && lists[k].count <= 4096 && i < lists[k].count; ++i) {
+            const ShadowTriangle *q = lists[k].triangles + i;
+            const WORD id[3] = {q->a, q->b, q->c};
+            if (q->a >= ref->vert_count || q->b >= ref->vert_count || q->c >= ref->vert_count) continue;
+            const LitVertex *c[3] = {ref->verts + q->a, ref->verts + q->b, ref->verts + q->c};
+            const MatRect *r = lb_picture(k, (c[0]->u + c[1]->u + c[2]->u) * (1.0f / 3.0f), (c[0]->v + c[1]->v + c[2]->v) * (1.0f / 3.0f));
+            if (!r || r->what != MAT_BOARD || r->w < 16) continue;
+            for (UINT j = 0; j < 3; ++j) {
+                UINT at = 0;
+                while (at < n && (point[at].object != oi || point[at].v != id[j])) ++at;
+                if (at == n && n < LB_BOARD_POINTS) { point[n].object = (WORD)oi; point[n++].v = id[j]; }
+            }
+        }
+    }
+    for (UINT i = 0; i < n; ++i) for (UINT j = i + 1u; j < n; ++j) {
+        if (point[i].object == point[j].object) continue;
+        const RtScnObjRef *a = rt_scn_objs + point[i].object, *b = rt_scn_objs + point[j].object;
+        RtVec3 *to = rt_scn_world + a->orig_offset + point[i].v, *was = rt_scn_world + b->orig_offset + point[j].v, d = rv3_sub(*to, *was);
+        float far_off = light_sqrt(rv3_dot(d, d));
+        if (far_off < 0.02f || far_off > LB_GAP) continue;
+        const float *m = b->baked_m;
+        LitVertex *v = b->verts + point[j].v;
+        float x = d.x * (1.0f / 4096.0f), y = -d.y * (1.0f / 4096.0f), z = d.z * (1.0f / 4096.0f);
+        v->x += x * m[0] + y * m[1] + z * m[2]; v->y += x * m[4] + y * m[5] + z * m[6]; v->z += x * m[8] + y * m[9] + z * m[10];
+        *was = *to;
+        ++met;
+        if (far_off > most) most = far_off;
+    }
+    wo_render_event("light_boards_meet", met);
+    wo_render_event("light_boards_apart", (DWORD)(most * 10.0f));
+}
+/* The pads of the road, which are lit. */
+static const LbSource *lb_pad_source(void) { static LbSource s; s.how = 0; s.lo = 96; s.power = 1; return &s; }
+static BOOL lb_is_pad(const MatRect *r) { return r && materials[r->what].name[0] == 'p' && materials[r->what].name[1] == 'a' && materials[r->what].name[2] == 'd'; }
+static void lb_note_pads(void) {
+    for (UINT i = 0; i < rt_ctx.face_count; ++i) {
+        const BYTE *f = rt_ctx.faces + i * 20;
+        const WORD *v = (const WORD *)f;
+        UINT slot;
+        float uv[4][2], hue[3] = {0.5f, 0.5f, 0.5f};
+        if (!lb_tile(f, &slot, uv) || !lb_is_pad(lb_picture(slot, 0.25f * (uv[0][0] + uv[1][0] + uv[2][0] + uv[3][0]), 0.25f * (uv[0][1] + uv[1][1] + uv[2][1] + uv[3][1])))) continue;
+        for (UINT h = 0; h < 2; ++h) {
+            RtVec3 p[3] = {rt_tr_verts[v[0]], rt_tr_verts[v[1 + h]], rt_tr_verts[v[2 + h]]};
+            float w[3][2] = {{uv[0][0], uv[0][1]}, {uv[1 + h][0], uv[1 + h][1]}, {uv[2 + h][0], uv[2 + h][1]}};
+            lb_note(p, lb_pad_source(), 1000.0f, hue, slot, (const float (*)[2])w);
+        }
+    }
+}
+/* Each page's lamps, in a page of their own: what of it glows. */
+static void lb_lamp_pages(void) {
+    static DWORD page[256 * 256];
+    for (UINT slot = 0; slot < SHIP_SLOTS; ++slot) {
+        if (!lb_lamp_wanted[slot] || !lb_page[slot]) continue;
+        for (UINT i = 0; i < 256 * 256; ++i) page[i] = 0xff000000u;
+        for (UINT i = 0; i < mat_rects; ++i) {
+            const MatRect *r = mat_rect + i;
+            if (r->sheet != lb_sheet || !ship_page_source[slot].known || r->page != ship_page_source[slot].page || track_page_slot(ship_page_source[slot].name) != r->sheet) continue;
+            const LbSource *s = lb_source_of(r);
+            if (!s && lb_is_pad(r)) s = lb_pad_source();
+            if (!s || s->how == 2 || s->how == 4) continue;
+            for (UINT y = r->y; y < (UINT)r->y + r->h && y < 256; ++y) for (UINT x = r->x; x < (UINT)r->x + r->w && x < 256; ++x) {
+                const BYTE *c = lb_page[slot] + (y * 256u + x) * 4u;
+                BYTE top = c[0] > c[1] ? c[0] : c[1];
+                if (c[2] > top) top = c[2];
+                float lit = !c[3] ? 0 : s->how == 1 ? 1.0f : light_smoothstep((float)s->lo * 0.86f, (float)s->lo, (float)top);
+                page[y * 256u + x] = 0xff000000u | (DWORD)(lit * 255.0f + 0.5f) * 0x010101u;
+            }
+        }
+        if (!ui_hd_upload((const BYTE *)page, 256, 256, lb_lamp_page + slot)) wo_render_event("light_lamp_page_error", slot);
+    }
+}
+/* A board that is a screen is its own light: as bright as its picture is, with the bars beside
+ * it (which are a texel of it). Boards of their own objects; the others are lit as walls are. */
+static void lb_screens(UINT sets) {
+    UINT made = 0;
+    for (UINT oi = 0; oi < rt_scn_obj_count; ++oi) {
+        const RtScnObjRef *ref = rt_scn_objs + oi;
+        const ShadowList *lists = *(const ShadowList *const *)(ref->obj + 0x1c);
+        if (!lists || !ref->is_sign || ref->prop || ref->is_translucent || ref->vert_count > 4096) continue;
+        for (UINT k = 0; k < sets; ++k) for (UINT t = 0; lists[k].triangles && lists[k].count <= 4096 && t < lists[k].count; ++t) {
+            const ShadowTriangle *q = lists[k].triangles + t;
+            if (q->a >= ref->vert_count || q->b >= ref->vert_count || q->c >= ref->vert_count) continue;
+            const WORD id[3] = {q->a, q->b, q->c};
+            float u = 0, v = 0;
+            for (UINT j = 0; j < 3; ++j) { u += ref->verts[id[j]].u * (1.0f / 3.0f); v += ref->verts[id[j]].v * (1.0f / 3.0f); }
+            const LbSource *s = lb_source_of(lb_picture(k, u, v));
+            if (!s || s->how != 1) continue;
+            for (UINT j = 0; j < 3; ++j) {
+                DWORD was = rt_scn_orig_rgb[ref->orig_offset + id[j]], to = was & 0xff000000u;
+                to |= 0xffffffu; /* (all of it as bright: its bars are of it) */
+                ref->verts[id[j]].color = to;
+                ++made;
+            }
+        }
+    }
+    wo_render_event("light_screens", made);
+}
 static BOOL lb_bake(const SceneTrackProfile *p, UINT slot, UINT sets) {
     lm_forget();
     lb_valid = FALSE;
@@ -2045,20 +3072,27 @@ static BOOL lb_bake(const SceneTrackProfile *p, UINT slot, UINT sets) {
     lb_now = lb_track + slot;
     lb_sheet = slot;
     lb_reach = 0; /* (what they are worth is told from all they light) */
-    for (UINT i = 0; i < MAT_RECTS; ++i) lb_gain[i] = 0;
+    for (UINT i = 0; i < MAT_RECTS; ++i) lb_gain[i] = lb_bright[i] = 0;
     for (UINT i = 0; i < 256; ++i) lb_linear[i] = light_pow((float)i / 255.0f, 2.2f);
     for (UINT q = 0; q < 3; ++q) { lb_sky[q] = lb_now->sky[q]; lb_horizon[q] = lb_now->horizon[q]; lb_sun[q] = lb_now->sun[q]; }
     rt_paint_track(rt_ctx.faces, rt_ctx.face_count, (UINT)*(LONG *)*(BYTE **)(game + 0x65f794), TRUE);
     lb_own_light(sets);
+    lm_round = light_clamp(lb_now->round, 0, 1);
+    if (p->rt_board_gloss > 0) lb_boards_meet(sets);
     if (!lm_layout(sets)) return FALSE;
     for (UINT i = 0; i < SHIP_SLOTS; ++i) if (!lb_page[i] && ship_page_source[i].known && track_page_slot(ship_page_source[i].name) == slot) lb_page[i] = hd_native_page(ship_page_source[i].name, ship_page_source[i].page, ship_page_source[i].pages, 256);
+    if (p->rt_board_gloss > 0) lb_bars_corner(sets);
     lb_collect_road();
+    lb_road_natural();
+    lb_road_bends();
     float scale = 1.0f;
     UINT tries = 0;
     lm_lamp_fine = 1.0f;
     while (!lm_place(scale) || lm_texels > 2400000u) { scale *= 1.10f; if (++tries > 20) return FALSE; }
     if (!lb_anew && !lb_form_anew) lb_fine_lamps(scale); /* (to be kept: laid out as what is) */
     lb_map_triangles();
+    ground_make();
+    if (lb_now->photo > 0) { work_run(lb_road_open, 0, lm_face_count - lm_scene_faces, 16); lb_road_corners(); }
     lb_holed = FALSE;
     work_run(lb_tri_prepare, 0, rt_tri_count, 64);
     for (UINT t = 0; t < rt_tri_count; ++t) if (lb_tri_turn[t] & 2u) lb_holed = TRUE;
@@ -2122,13 +3156,22 @@ static BOOL lb_bake(const SceneTrackProfile *p, UINT slot, UINT sets) {
 #ifdef LB_SAVE
         if (lb_form_anew && lb_formed == 1 && lb_kept) lb_form_save(slot);
 #endif
+        lb_pads_find(p->rt_screens > 0);
         work_run(lb_face_show, 0, lm_face_count, 8);
+        lb_round_seams();
+        lm_sets = sets;
+        lb_past_forget();
+        lb_stand_make();
+        for (UINT o = 0; o < rt_scn_obj_count; ++o) lb_boards_stand(o, 0); /* (one by one: they add to one list) */
+        ground_forget();
         lb_kept_free();
         if (lm_work) { VirtualFree(lm_work, 0, MEM_RELEASE); lm_work = 0; }
         if (lb_about) { VirtualFree(lb_about, 0, MEM_RELEASE); lb_about = 0; }
+        lm_sat_full = 0.30f + 0.14f * light_clamp(p->rt_sat, 0, 1) * (lb_now->outside > 0); lm_sat_half = 0.14f + 0.08f * light_clamp(p->rt_sat, 0, 1) * (lb_now->outside > 0);
         lm_build_verts();
         work_run(lm_write_face, 0, lm_scene_faces, 8);
         work_run(lb_road_grid, 0, rt_ctx.face_count, 4);
+        lb_stand_forget();
         work_run(lb_write_road, 0, lm_face_count - lm_scene_faces, 8);
         for (UINT t = 0; t < rt_tri_count; ++t) for (UINT q = 0; q < 3; ++q) rt_tri_emit[t * 3 + q] = 0.45f * (lb_tri_dir[t][q] + lb_tri_ind[t][q]) / (1.0f + 0.45f * (lb_tri_dir[t][q] + lb_tri_ind[t][q]));
         ui_hd_release(&lm_spare);
@@ -2142,6 +3185,14 @@ static BOOL lb_bake(const SceneTrackProfile *p, UINT slot, UINT sets) {
     if (lb_dir) { VirtualFree(lb_dir, 0, MEM_RELEASE); lb_dir = 0; }
     lb_reach = lb_now->reach > 0 ? 1.0f / lb_now->reach : 0;
     if (ok) lb_find_places();
+    { float s = lb_sun[0] + lb_sun[1] + lb_sun[2]; ship_sun_share = ok && lb_now->outside > 0 ? (lb_by_day() ? 1.0f : light_clamp(s * 0.45f, 0, 0.6f)) : 0; }
+    if (ok) lb_check_bars(sets);
+    if (ok && p->rt_screens > 0) lb_screens(sets);
+    lb_emits = 0;
+    if (!lb_emit) lb_emit = (LbEmit *)rt_valloc(LB_EMITS * sizeof(LbEmit));
+    for (UINT i = 0; i < SHIP_SLOTS; ++i) { ui_hd_release(lb_lamp_page + i); lb_lamp_wanted[i] = FALSE; }
+    ++lb_lamp_serial;
+    if (ok && lb_emit && p->rt_bloom > 0) { lb_noting = TRUE; lb_find_lamps(sets); lb_note_pads(); lb_noting = FALSE; lb_lamp_pages(); wo_render_event("light_emits", lb_emits); }
     lb_valid = ok;
     if (ok) ref_bake(p);
     if (lm_lit) VirtualFree(lm_lit, 0, MEM_RELEASE);

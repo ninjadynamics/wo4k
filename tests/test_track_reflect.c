@@ -285,6 +285,25 @@ laid:
         mat_parse(list,length);
         if(mat_rects!=3 || mat_at(1,3,0.1f,0.6f)!=5 || mat_at(1,2,0.3f,0.1f)!=1 || mat_at(1,2,0.1f,0.1f)!=0 || mat_at(2,3,0.1f,0.6f)!=0 || mat_at(3,1,0.2f,0.2f)!=10)ExitProcess(472);
         if(!mat_mirrors(1) || !mat_mirrors(4) || mat_mirrors(5) || mat_mirrors(10) || mat_mirrors(20) || mat_mirrors(21))ExitProcess(473);
+        { /* What lies over a board, over rusted plate, over a rail and over plain metal. */
+            DWORD keep[3]={grain_handle,coat_handle,rough_handle};static SceneTrackProfile with;with=*p;with.rt_board_gloss=1;with.rt_track_rails=1;
+            if(mat_named("rust",4)!=MAT_RUST || mat_named("board",5)!=MAT_BOARD || mat_named("rail",4)!=MAT_RAIL || mat_mirrors(MAT_RUST))ExitProcess(830);
+            grain_handle=coat_handle=rough_handle=1;
+            if(ref_role(&with,MAT_BOARD,0)!=ROLE_GRAIN || ref_role(&with,MAT_BOARD,1)!=ROLE_MIRROR || ref_role(&with,MAT_BOARD,2)!=ROLE_COAT || ref_role(&with,MAT_BOARD,3)!=ROLE_NONE)ExitProcess(831);
+            if(ref_role(&with,MAT_RUST,0)!=ROLE_GRAIN || ref_role(&with,MAT_RUST,1)!=ROLE_DENT || ref_role(&with,MAT_RUST,2)!=ROLE_BUMP || ref_role(&with,MAT_RUST,3)!=ROLE_ROUGH)ExitProcess(832);
+            if(ref_role(&with,MAT_RAIL,0)!=ROLE_MIRROR || ref_role(&with,MAT_RAIL,1)!=ROLE_ROUGH || ref_role(&with,MAT_RAIL,2)!=ROLE_GLINT || ref_role(&with,1,0)!=ROLE_MIRROR || ref_role(&with,1,1)!=ROLE_NONE)ExitProcess(833);
+            if(ref_role_share(MAT_RUST,ROLE_ROUGH)>=ref_role_share(MAT_RAIL,ROLE_ROUGH) || ref_role_share(MAT_RAIL,ROLE_MIRROR)!=0.50f)ExitProcess(834);
+            with.rt_board_gloss=0;for(UINT l=0;l<4;++l)if(ref_role(&with,MAT_BOARD,l)!=ROLE_NONE || ref_role(&with,MAT_RUST,l)!=ROLE_NONE)ExitProcess(835);
+            grain_handle=coat_handle=rough_handle=0;with.rt_board_gloss=1;if(ref_role(&with,MAT_RUST,0)!=ROLE_NONE || ref_role(&with,MAT_BOARD,2)!=ROLE_NONE || ref_role(&with,MAT_RAIL,1)!=ROLE_NONE || ref_role(&with,MAT_RAIL,0)!=ROLE_MIRROR)ExitProcess(836);
+            { /* What is dark in a plate's relief lies towards the light: up on its picture, where that comes from above. */
+                RtVec3 at[3]={rv3(0,100,0),rv3(100,100,0),rv3(0,0,0)},kept_sun=rt_ctx.sun_dir;static const float uv[3][2]={{0,0},{0.5f,0},{0,0.5f}};float lean[2];
+                rt_ctx.sun_dir=rv3_norm(rv3(0.6f,0.7f,0.4f));ref_relief_lean(at,uv,rv3(0,0,1),lean);if(lean[1]>=0 || lean[0]<=0 || lean[0]>0.006f || lean[1]<-0.006f)ExitProcess(837);
+                ref_relief_lean(at,uv,rv3(0,0,-1),lean);if(lean[1]>=0)ExitProcess(838);
+                RtVec3 one[3]={at[0],at[0],at[0]};static const float none[3][2]={{0,0},{0,0},{0,0}};ref_relief_lean(one,none,rv3(0,0,1),lean);if(lean[0] || lean[1])ExitProcess(839);
+                rt_ctx.sun_dir=kept_sun;
+            }
+            grain_handle=keep[0];coat_handle=keep[1];rough_handle=keep[2];
+        }
         float light[3],dark[3],wood[3];
         mat_gloss_of(1,0.7f,0.7f,0.7f,light);mat_gloss_of(1,0.04f,0.04f,0.04f,dark);mat_gloss_of(10,0.7f,0.7f,0.7f,wood);
         if(light[0]<0.9f || dark[0]>0.1f || wood[0]>light[0]*0.3f)ExitProcess(474);

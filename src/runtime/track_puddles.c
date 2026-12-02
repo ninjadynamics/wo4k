@@ -53,7 +53,7 @@ static HRESULT puddle_error;           /* the last there was */
 static UINT puddle_frames[2];          /* with water in sight: with the mirror image, and with the pictures for it */
 static UINT puddle_failed;
 static PuddleView puddle_now;
-static BOOL puddle_wanted, frame_begun;
+static BOOL puddle_wanted, frame_begun, frame_submitted;
 static UINT frame_at;
 static UINT puddle_mirror_us;  /* the dearest there was */
 
@@ -353,14 +353,14 @@ static void water_matrices(UINT stage, float *view, float *projection) {
     float kx = v.sx / part->dvScaleX, ky = v.sy / part->dvScaleY;
     for (UINT i = 0; i < 4; ++i) { projection[i * 4] = v.m[i * 4] * kx; projection[i * 4 + 1] = v.m[i * 4 + 1] * ky; }
 }
-static void water_mirror(IDirect3DDevice *device, IDirect3DViewport *viewport) {
+static BOOL water_mirror(IDirect3DDevice *device, IDirect3DViewport *viewport) {
     IDirectDrawSurface *target = *(IDirectDrawSurface **)(game + 0xabd24);
     BOOL wanted = water_now.on && puddle_wanted && puddle_page.handle && puddle_handle == puddle_page.handle;
     puddle_wanted = water_now.on = FALSE;
-    if (!wanted || !target || !device || !viewport) return;
+    if (!wanted || !target || !device || !viewport) return FALSE;
     LARGE_INTEGER begin, end, each;
     QueryPerformanceCounter(&begin);
-    if (device->lpVtbl->EndScene(device) < 0) return;
+    if (device->lpVtbl->EndScene(device) < 0) return FALSE;
     D3DRECT drawn;
     drawn.x1 = water_now.drawn.left; drawn.y1 = water_now.drawn.top; drawn.x2 = water_now.drawn.right; drawn.y2 = water_now.drawn.bottom;
     HRESULT hr = viewport->lpVtbl->SetViewport(viewport, &water_now.part);
@@ -394,6 +394,7 @@ static void water_mirror(IDirect3DDevice *device, IDirect3DViewport *viewport) {
     if (us > puddle_mirror_us) puddle_mirror_us = us;
     static UINT shown;
     if (!(shown++ % 300u)) { wo_render_event("puddle_mirror_max_us", puddle_mirror_us); puddle_mirror_us = 0; }
+    return TRUE;
 }
 /* The game executes a frame's buffers one after another; before the first of them, the mirror's. */
 static double frame_us(LARGE_INTEGER a, LARGE_INTEGER b) {
@@ -401,25 +402,36 @@ static double frame_us(LARGE_INTEGER a, LARGE_INTEGER b) {
     if (!each.QuadPart) QueryPerformanceFrequency(&each);
     return each.QuadPart ? (double)(b.QuadPart - a.QuadPart) * 1000000.0 / (double)each.QuadPart : 0;
 }
+static void bloom_frame(IDirect3DDevice *device, IDirect3DViewport *viewport);
+static UINT bloom_wanted(void);
+static UINT bloom_screen_at;
 static HRESULT __stdcall frame_execute(IDirect3DDevice *device, IDirect3DExecuteBuffer *buffer, IDirect3DViewport *viewport, DWORD flags) {
     LARGE_INTEGER begin, mirrored, end;
-    UINT was = profile_phase;
-    profile_phase = 2;
+    UINT was=profile_into(2);
     QueryPerformanceCounter(&begin);
     mirrored = begin;
-    if (!frame_begun) { frame_begun = TRUE; water_mirror(device, viewport); QueryPerformanceCounter(&mirrored); frame_mirror_us += frame_us(begin, mirrored); }
-    profile_phase = 1;
+    if (!frame_begun) {
+        frame_begun = TRUE;
+        if (refresh_race) warm_draw(device, viewport);
+        frame_submitted = water_mirror(device, viewport);
+        if (frame_submitted) submit_now(); /* the mirror image, and what is next in the meantime */
+        QueryPerformanceCounter(&mirrored); frame_mirror_us += frame_us(begin, mirrored);
+    }
+    profile_into(1);
     UINT at = frame_at; /* the game's loop goes from the first of them to the last */
     if (at >= 256 || distance_execute[at] != (DWORD)(UINT_PTR)buffer) for (at = 0; at < 256 && distance_execute[at] != (DWORD)(UINT_PTR)buffer; ++at) {}
     frame_at = at + 1u;
+    if (!frame_submitted && refresh_race && *(DWORD *)(game + 0x8c98c) && at < 256 && at * 2u >= *(UINT *)(game + 0x8f8dc) && at) { frame_submitted = TRUE; submit_now(); } /* half of it */
     if (at < 256 && queue_drawn[at]) buffer = queue_drawn[at];
+    if (at < 256 && at == bloom_screen_at) bloom_frame(device, viewport);
     HRESULT hr = flags ? device->lpVtbl->Execute(device, buffer, viewport, flags) : DD_OK; /* none: nothing of it is seen (tl_patch.c) */
     QueryPerformanceCounter(&end);
     frame_execute_us += frame_us(mirrored, end);
-    profile_phase = was;
+    profile_into(was);
     return hr;
 }
-static void frame_presented(void) { frame_at = 0; for (UINT i = 0; i < 256; ++i) queue_drawn[i] = 0; frame_begun = puddle_wanted = tl_begun = water_now.on = FALSE; }
+static void frame_submit(void) { submit_now(); } /* all of it is drawn */
+static void frame_presented(void) { bloom_screen_at = 0xffffffffu; glow_nows = 0; glow_wanted = bloom_wanted() != 0; frame_at = 0; frame_submitted = FALSE; for (UINT i = 0; i < 256; ++i) queue_drawn[i] = 0; frame_begun = puddle_wanted = tl_begun = water_now.on = FALSE; }
 #define RVA_frame_execute 0x5c445
 static const BYTE entry_frame_execute[6] = {0x8b, 0x18, 0x47, 0xff, 0x53, 0x20}; /* mov ebx,[eax]; inc edi; call [ebx+20h] */
 static BOOL frame_patched;

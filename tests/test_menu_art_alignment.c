@@ -62,7 +62,17 @@ static void test_menu_art_alignment(BYTE *image,BYTE *buffer){
         if(!frame_near(v[0].x/widths[aspect],main_left/widths[aspect]) || !frame_near(v[1].x/widths[aspect],main_right/widths[aspect]) ||
            !frame_near(v[0].y/heights[aspect],menu_y(art.footer_bottom)) || !frame_near(v[2].y/heights[aspect],menu_y(art.footer_end)))ExitProcess(161);
         /* The START band meets the frame's caps, which move with the frame. */
+        /* After a race a flare's marks are still in the points the band is
+         * made of, and the menu's logo's: it is the band all the same. */
+        DWORD high_colour=*(DWORD *)(image+0x8ace0);*(DWORD *)(image+0x8ace0)=1; /* as it always is: its points have no u of their own */
+        for(UINT i=0;i<4;++i){TLVertex *stale=(TLVertex *)(buffer+0xa410)+i;*(DWORD *)&stale->u=FLARE_VERTEX_TAG;stale->specular=UI_HD_LOGO_TAG;}
         frame_fixture_flat(p,22,180,307,197,FALSE);frame_clear(image,buffer);flat_quad(.13f,p);v=(const TLVertex *)(buffer+0xa410);
+        {
+            const WORD band[4]={0,1,2,0};
+            if(effect_triangle_kind((const BYTE *)band,(const BYTE *)v,4,TRUE))ExitProcess(849);
+            if(v[0].specular==UI_HD_LOGO_TAG || v[3].specular==UI_HD_LOGO_TAG)ExitProcess(850);
+            *(DWORD *)(image+0x8ace0)=high_colour;
+        }
         if(*(UINT *)(buffer+0x39214)!=4 || !frame_near(v[0].x/widths[aspect],menu_frame_x(art.inner_left)) ||
            !frame_near(v[1].x/widths[aspect],menu_frame_x(art.inner_right)) || !frame_near(v[0].y/heights[aspect],menu_y(art.start_top)) ||
            !frame_near(v[2].y/heights[aspect],menu_y(art.footer_top)))ExitProcess(162);

@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <mmsystem.h>
 #include "audio_api.h"
+#include "music_play.h"
 
 #define VIRTUAL_CD 0x2097
 #define LAST_TRACK 25
@@ -139,9 +140,15 @@ static MCIERROR send(const WCHAR *s,WCHAR *answer,UINT size) {
     if(error) logevent("file_player_error",error);
     return error;
 }
+/* As a number: the word for it may be Windows' own language's. 0: unknown. */
+static DWORD music_mode(void) {
+    MCI_STATUS_PARMS status;
+    status.dwCallback=status.dwReturn=0;status.dwItem=MCI_STATUS_MODE;status.dwTrack=0;
+    MCIDEVICEID id=player?mciGetDeviceIDW(L"wo2097music"):0;
+    return id && !mciSendCommandA(id,MCI_STATUS,MCI_STATUS_ITEM|MCI_WAIT,(DWORD_PTR)&status)?(DWORD)status.dwReturn:0;
+}
 BOOL wo_audio_movie_pause(void) {
-    WCHAR mode[16];
-    BOOL playing=player && !send(L"status wo2097music mode",mode,16) && mode[0]==L'p' && mode[1]==L'l';
+    BOOL playing=music_mode()==MCI_MODE_PLAY;
     return playing && !send(L"pause wo2097music",0,0);
 }
 void wo_audio_movie_resume(BOOL playing) {if(playing && player)send(L"resume wo2097music",0,0);}
@@ -259,10 +266,9 @@ MCIERROR WINAPI wo_mci(MCIDEVICEID id,UINT msg,DWORD_PTR flags,DWORD_PTR paramet
                 result=fromms(format==MCI_FORMAT_TMSF?position:starts[current]+position,current,TRUE);
             }break;
         case MCI_STATUS_MODE:
-            result=MCI_MODE_STOP;
-            if(player && !send(L"status wo2097music mode",answer,40)) {
-                if(answer[0]==L'p') result=answer[1]==L'l'?MCI_MODE_PLAY:MCI_MODE_PAUSE;
-            }break;
+            result=music_mode();
+            if(result!=MCI_MODE_PLAY && result!=MCI_MODE_PAUSE)result=MCI_MODE_STOP;
+            break;
         case MCI_STATUS_MEDIA_PRESENT: case MCI_STATUS_READY: result=total?TRUE:FALSE;break;
         case MCI_STATUS_TIME_FORMAT: result=format;break;
         case MCI_STATUS_CURRENT_TRACK: result=current;break;
@@ -272,6 +278,13 @@ MCIERROR WINAPI wo_mci(MCIDEVICEID id,UINT msg,DWORD_PTR flags,DWORD_PTR paramet
     case MCI_PLAY:
         if(!total)return 0;
         track=current;
+        switch(music_play_means((flags&MCI_FROM)!=0,player,(flags&MCI_FROM)?0:music_mode())) {
+        case MUSIC_RESUME:
+            if(send(L"resume wo2097music",0,0))break;
+            logevent("music_resumed",track);
+            setvolume();return 0;
+        case MUSIC_LEAVE:return 0;
+        }
         if(flags&MCI_FROM) {
             position=toms(play->dwFrom);
             if(format==MCI_FORMAT_TMSF) track=play->dwFrom&255;

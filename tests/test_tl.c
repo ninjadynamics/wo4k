@@ -68,6 +68,18 @@ static __attribute__((noinline)) void test_tl(BYTE *image) {
     BYTE *kept[2];static const UINT at_rva[2]={0x631d54,0x63f820};for(UINT i=0;i<2;++i)kept[i]=*(BYTE **)(image+at_rva[i]);
     DWORD kept_n=*(DWORD *)(image+0x631d50),kept_index=*(DWORD *)(image+0x8f8dc),kept_on=*(DWORD *)(image+0x631d48),*keep_states=distance_states,*keep_execute=distance_execute;
     tl_rooms();if(!tl_scratch_made)ExitProcess(755);
+    { /* Each thread its own, in the first slots there are and in the others. */
+        DWORD was=scratch_slot,slot=was;
+        for(UINT i=0;i<2;++i) {
+            if(i)while(slot<64 && slot!=TLS_OUT_OF_INDEXES)slot=TlsAlloc();
+            if(slot==TLS_OUT_OF_INDEXES || !scratch_in(slot) || scratch_more!=(slot>=64) || scratch()!=&scratch_own)ExitProcess(772);
+            scratch_use(tl_scratch[1]);if(scratch()!=tl_scratch[1] || vertex_kind!=tl_scratch[1]->kind)ExitProcess(772);
+            scratch_use(0);if(scratch()!=&scratch_own)ExitProcess(772);
+        }
+        if(scratch_in(64+1024) || scratch_in(TLS_OUT_OF_INDEXES))ExitProcess(772);
+        /* the rest is done in one of the others, as the game does it */
+        scratch_in(slot);(void)was;
+    }
     static DWORD states[256],execute[256];distance_states=states;distance_execute=execute;
     for(UINT i=0;i<6;++i){fake[i].lpVtbl=&bt;execute[i]=(DWORD)(UINT_PTR)(fake+i);states[i]=9;}
     *(UINT *)(image+0x8f8dc)=0;*(DWORD *)(image+0x631d48)=1;tl_jobs=tl_drawns=0;tl_test_unlocked=tl_test_set=0;

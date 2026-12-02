@@ -17,13 +17,16 @@
  * names it: "textures-nured-cmp-1.png") in the authored folder or the
  * upscaled one; else the disc's own, with the debanded picture's colours
  * where there is one. */
+static UINT track_page_slot(const char *filename);
+static void logo_frame(void); /* turning.c */
 typedef void (__cdecl *BoardAdvertFn)(void);
 static BoardAdvertFn old_board_step;
-enum {BOARD_ADVERT_STEPS=20};
+/* Valparaiso's board is a screen: its logo goes by on it, one after the other, to the left. */
+enum {BOARD_ADVERT_STEPS=20,BOARD_LOGO_TRACK=3};
 /* live: on a page of ours. pictures: the logo and the slogan as the page's
  * pixels, `scale` to a texel. slogan: the disc's, a pixel to a texel. */
 typedef struct BoardAdvert {
-    BOOL live;UINT slot,x,y,width,height,scale,steps,shown,slogan_width,slogan_height;
+    BOOL live,logo_goes;UINT slot,x,y,width,height,scale,steps,shown,slogan_width,slogan_height;
     BYTE *slogan,*pictures[2];WCHAR png[48];
 } BoardAdvert;
 static BoardAdvert board_advert;
@@ -35,6 +38,8 @@ static const WCHAR *board_advert_letter(UINT track) {
     return 0;
 }
 static void board_advert_end(void) {
+    turn_end(TURN_ADVERT);
+    for(UINT i=0;i<4;++i)ui_hd_release(turn_own(TURN_LOGO,i));
     if(board_advert.slogan)VirtualFree(board_advert.slogan,0,MEM_RELEASE);
     for(UINT i=0;i<2;++i)if(board_advert.pictures[i])VirtualFree(board_advert.pictures[i],0,MEM_RELEASE);
     for(UINT i=0;i<sizeof(board_advert);++i)((BYTE *)&board_advert)[i]=0;
@@ -137,6 +142,8 @@ static BYTE *board_advert_page(const char *filename,UINT page,UINT pages,BYTE *p
     for(UINT y=0;y<h;++y)copy(board_advert.pictures[0]+y*w*4,pixels+((board_advert.y*scale+y)**width+board_advert.x*scale)*4,w*4);
     board_advert_slogan(board_advert.pictures[1],w,h);
     board_advert.scale=scale;board_advert.steps=board_advert.shown=0;board_advert.live=TRUE;
+    UINT track=track_page_slot(filename);
+    board_advert.logo_goes=track==BOARD_LOGO_TRACK && scene_profiles[track].rt_screens>0;
     wo_render_event("board_advert_page",board_advert.slot);
     return pixels;
 }
@@ -167,13 +174,33 @@ static void __cdecl board_advert_step(void) {
  * changes. */
 static void board_advert_present(void) {
     if(!board_advert.live)return;
+    logo_frame();
     UINT wanted=board_advert.steps/BOARD_ADVERT_STEPS&1;if(wanted==board_advert.shown)return;
     board_advert.shown=wanted;
+    if(turn_owns(TURN_ADVERT))return; /* they are drawn from the other */
     UiHdPage *page=ui_hd_pages+board_advert.slot,*opaque=ui_hd_opaque_pages+board_advert.slot;
     const BYTE *picture=board_advert.pictures[wanted];
     if(!page->surface || page->width!=board_advert.scale*256 || !board_advert_write(page->surface,picture,0) ||
        (opaque->surface && (opaque->width!=page->width || !board_advert_write(opaque->surface,picture,0xff000000u))))
         board_advert.live=FALSE;
+}
+/* The slogan's own pages, as the sheet has the logo's. */
+static void board_advert_make(UINT slot) {
+    UINT w=board_advert.width*board_advert.scale,h=board_advert.height*board_advert.scale;
+    if(!board_advert.live || slot!=board_advert.slot || w<128 || h<128 || (w&(w-1)) || (h&(h-1)) || ui_hd_pages[slot].width!=board_advert.scale*256)return;
+    BYTE *pixels=VirtualAlloc(0,w*h*4,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);if(!pixels)return;
+    for(UINT which=0;which<(board_advert.logo_goes?2u:1u);++which)for(UINT i=0;i<4;++i) {
+        UiHdPage *own=turn_own(which?TURN_LOGO:TURN_ADVERT,i);
+        if(!turn_pages(i)[slot].handle)continue;
+        ui_hd_saturate(board_advert.pictures[!which],pixels,w,h,i==2?1u:(i==3?2u:0u)); /* as the sheet's are */
+        if(i==1)for(UINT k=0;k<w*h;++k)pixels[k*4+3]=255;
+        if(ui_hd_upload(pixels,w,h,own))own->world=TRUE;
+    }
+    VirtualFree(pixels,0,MEM_RELEASE);
+    turn_place[TURN_ADVERT]=(TurnPlace){turn_own(TURN_ADVERT,0)->handle!=0,slot,board_advert.x,board_advert.y,board_advert.width,board_advert.height};
+    turn_forget();
+    wo_render_event("board_advert_logo_goes",turn_own(TURN_LOGO,0)->handle!=0);
+    wo_render_event("board_advert_own_pages",turn_own(TURN_ADVERT,0)->handle?w:0);
 }
 /* The game's scenery routine for the track, once every simulation step. */
 static void initialize_board_adverts(void) {

@@ -211,7 +211,9 @@ Keyboard input remains available.
 | F4 | Cycle exhaust trails: off / simple / full |
 | F5 | Switch exhaust trails: light / classic |
 | F6 | Autopilot on / off, for filming: the game flies your ship and shows no text for it |
+| Tab | Free camera: the race stands still until Tab is pressed again. The mouse looks, W A S D fly, E and Q go up and down, Shift is four times faster, Ctrl four times slower, the wheel sets the speed |
 | Shift + PrintScreen | Save a screenshot |
+| F12 | Start / stop recording a video |
 
 Full trails are the default. FPS visibility and trail selection are remembered.
 
@@ -219,6 +221,17 @@ Screenshots are saved as PNG files in the mod's `screenshots` folder, at
 display resolution. Each records where it was taken in its text metadata:
 the track, your ship, the game mode and the ship's and camera's coordinates
 on the track, which helps when reporting a visual problem.
+
+Videos are saved as MP4 files in the mod's `recordings` folder: H.264 at
+display resolution (up to 4096 pixels across), with the game's sound. The game
+runs at its full frame rate while it is recorded. The video has the display's
+refresh rate divided by a whole number, at most 60 frames per second, so that
+it moves evenly: 60 at 60, 120 or 240 Hz, 48 at 144 Hz, 55 at 165 Hz. Two rising
+notes say that it has begun, two falling ones that the file is saved;
+two low ones that it could not be; the newest file in `logs` says why. Only the
+game is recorded: while another program is in front, the recording waits. A 4K
+video takes about 10 MB per second. Recording uses the graphics card's video
+encoder, or Windows' own, at up to 1080p, where there is none.
 
 ## Updates and links
 

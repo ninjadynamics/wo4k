@@ -154,6 +154,11 @@ static void test_track_reflect(BYTE *image);
 #include "test_scene_lighting.c"
 #include "test_scene_light.c"
 #include "test_light_bake.c"
+#include "test_light_over.c"
+#include "test_light_meet.c"
+#include "test_light_photo.c"
+#include "test_pads.c"
+#include "test_ground.c"
 #include "test_track_reflect.c"
 #include "test_keyboard_focus.c"
 #include "test_native_transform_finish.c"
@@ -167,13 +172,19 @@ static void test_track_reflect(BYTE *image);
 #include "test_hd_retire.c"
 #include "test_dx_error.c"
 #include "test_screenshot.c"
+#include "test_recorder.c"
+#include "test_music_play.c"
+#include "test_free_camera.c"
+#include "test_fan_turn.c"
 #include "test_frame_motion.c"
 #include "test_profile_sampler.c"
 #include "test_video_memory.c"
 #include "test_emit.c"
 #include "test_autopilot.c"
+#include "test_quick_race.c"
 #include "test_tl.c"
 #include "test_queue.c"
+#include "test_turning.c"
 void wo_render_event(const char *name,DWORD value){
     const char *wanted="render_race_ui_clock";while(*name && *name==*wanted){++name;++wanted;}if(!*name && !*wanted)race_ui_event=value;
 }
@@ -339,8 +350,10 @@ void __stdcall test_entry(void){
     test_emit(image);
     test_layers();
     test_autopilot(image);
+    test_quick_race(image);
     test_tl(image);
     test_queue(image);
+    test_turning(image);
     test_board_adverts(image);
     test_ps1_native_emitters(image);
     /* Follow the actual patched race CALL target; emulate each native win.
@@ -592,6 +605,15 @@ void __stdcall test_entry(void){
     test_sd_regions();
     test_sd_region_assets();
     test_screenshot(image);
+    test_recorder();
+    test_music_play();
+    test_free_camera(image);
+    test_fan_turn(image);
+    test_light_over();
+    test_light_meet();
+    test_light_photo();
+    test_pads(image);
+    test_ground();
     test_projected_shadow_motion(image);
     ExitProcess(0);
 }

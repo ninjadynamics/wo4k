@@ -4,6 +4,7 @@ backups/
 exports/
 logs/
 screenshots/
+recordings/
 dist/
 src/runtime/build/*
 !src/runtime/build/render_hooks.h

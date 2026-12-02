@@ -109,6 +109,7 @@ static BOOL ship_upload_as(BYTE *pixels, UINT width, UINT levels, UiHdPage *page
     if (hr >= 0 && page->texture) hr = page->texture->lpVtbl->GetHandle(page->texture, device, &page->handle);
     if (hr < 0 || !page->handle) { wo_render_event("ship_metal_upload_error", (DWORD)hr); ui_hd_release(page); return FALSE; }
     page->width = width;
+    warm_made(page->handle);
     return TRUE;
 }
 static BOOL ship_upload(BYTE *pixels, UINT width, UINT levels, UiHdPage *page) { return ship_upload_as(pixels, width, levels, page, FALSE); }

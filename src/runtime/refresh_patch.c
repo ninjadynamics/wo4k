@@ -10,7 +10,8 @@ static int (__cdecl *old_refresh_present)(void);
 static LARGE_INTEGER menu_profile_last,menu_profile_window;
 static DWORD menu_profile_frames,menu_profile_max_us,menu_profile_late;
 static DWORD stall_present_max_us,stall_frame_max_us,stall_frame_count,stall_present_count;
-static double profile_work_us,profile_present_us;
+static double profile_work_us,profile_present_us,profile_cost_max;
+static DWORD profile_cost_over; /* frames that took more of the processor than a 165th of a second */
 static LARGE_INTEGER profile_frame_end;
 static BOOL profile_frame_valid;
 /* Race pacing, once a second: the typical interval between presentations
@@ -24,6 +25,7 @@ static LARGE_INTEGER pacing_last;
 static BOOL pacing_last_valid;
 static RefreshVoidFn old_refresh_reset,old_refresh_input;
 static RefreshSkeletonFn old_refresh_skeleton;
+static float refresh_frame_delta; /* seconds, the last frame's; none while the race stands still */
 static LARGE_INTEGER refresh_frequency,refresh_last_time,refresh_measure_time;
 static double refresh_phase;
 static float refresh_alpha;
@@ -235,6 +237,9 @@ static int __cdecl refresh_present(void) {
     startup_present();
     LARGE_INTEGER begin,end;QueryPerformanceCounter(&begin);
     BOOL race=refresh_race && *(DWORD *)(game+0x8c98c);
+    static BOOL raced;
+    if(race!=raced){raced=race;SetThreadPriority(GetCurrentThread(),race?THREAD_PRIORITY_HIGHEST:THREAD_PRIORITY_NORMAL);} /* it has one processor alone (DDrawCompat): not to be shared with what else there is */
+    quick_frame(race);
     profile_frame(race);
     if(!race)profile_frame_valid=FALSE;
     else if(profile_frame_valid) {
@@ -245,13 +250,16 @@ static int __cdecl refresh_present(void) {
     }
     title_overlay_present();
     if(race && !*(UINT *)(game+0x8f8dc))++pacing_empty;
-    profile_phase=3;
+    if(race)frame_submit();
+    profile_into(3);
     int result=old_refresh_present();QueryPerformanceCounter(&end);
-    profile_phase=0;
+    profile_into(0);
     frame_presented();
     ui_hd_presented();
     screenshot_poll();
+    recorder_poll();
     double ui_seconds=ui_last_time.QuadPart?(double)(end.QuadPart-ui_last_time.QuadPart)/refresh_frequency.QuadPart:0;
+    if(free_camera_on)ui_seconds=0;
     ui_last_time=end;advance_ui_clock(ui_seconds);
     *(DWORD *)(game+0x664824)=ui_ticks*2;
     *(DWORD *)(game+0x65f684)=(ui_ticks*2)%30<20;
@@ -277,6 +285,15 @@ static int __cdecl refresh_present(void) {
         DWORD us=refresh_elapsed_us(begin,end);
         if(us>stall_present_max_us)stall_present_max_us=us;
         profile_present_us+=us;
+        {
+            static double execute_was,mirror_was;
+            double execute=frame_execute_us-execute_was,mirror=frame_mirror_us-mirror_was,work=profile_frame_valid?refresh_elapsed_us(profile_frame_end,begin):0;
+            if(execute<0 || mirror<0){execute=frame_execute_us;mirror=frame_mirror_us;} /* (they begin anew once a second) */
+            execute_was=frame_execute_us;mirror_was=frame_mirror_us;
+            double cost=work+execute+mirror;
+            if(profile_frame_valid){if(cost>profile_cost_max)profile_cost_max=cost;if(cost>6060)++profile_cost_over;}
+            profile_frame_was(work,execute,mirror,us,pacing_last_valid?refresh_elapsed_us(pacing_last,end):0,*(UINT *)(game+0x8f8dc));
+        }
         if(us>=50000)++stall_present_count;
         if(pacing_last_valid) {
             DWORD interval=refresh_elapsed_us(pacing_last,end),bucket=interval/PACING_BUCKET_US;
@@ -330,6 +347,11 @@ static void sample_refresh_pose(void) {
             ship_wing_current[ship][i]=value;
         }
     }
+    for(UINT ship=0;ship<15;++ship) { /* (shadow_patch.c) */
+        const BYTE *section=*(const BYTE *const *)(ships+ship*240+4);
+        ship_section_previous[ship]=continuous?ship_section_current[ship]:section;
+        ship_section_current[ship]=section;
+    }
     if(continuous) {
         float cdist2=0;
         for(UINT i=0;i<3;++i) {float d=camera_current[i]-camera_previous[i];cdist2+=d*d;}
@@ -341,6 +363,7 @@ static void sample_refresh_pose(void) {
                 ship_previous[ship][i]=ship_current[ship][i];
                 ship_nose_previous[ship][i]=ship_nose_current[ship][i];
                 ship_wing_previous[ship][i]=ship_wing_current[ship][i];
+                ship_section_previous[ship]=ship_section_current[ship];
             }
         }
     }
@@ -430,6 +453,7 @@ static void interpolate_rigid_matrix(float *out,const float *prev,const float *c
 }
 static void interpolate_render_matrix_core(float *matrix,const BYTE *skeleton,BOOL apply_track_delta) {
     if(!refresh_active || !refresh_race || !*(DWORD *)(game+0x8c98c))return;
+    if(free_camera_matrix(matrix,skeleton,apply_track_delta))return;
     BYTE *motion_camera=refresh_camera();
     BOOL camera_root=motion_camera && skeleton==*(BYTE **)(motion_camera+0x44);
     DWORD raw_hash=camera_root?motion_hash(matrix,(LONG *)(motion_camera+0x14)):0;
@@ -495,7 +519,7 @@ static void __cdecl __attribute__((noinline)) refresh_input(void) {
 static void __cdecl __attribute__((noinline)) refresh_reset(void) {
     old_refresh_reset();
     if(!refresh_active || __builtin_return_address(0)!=game+0x2ab07)return;
-    refresh_race=TRUE;refresh_phase=0;refresh_alpha=1;
+    refresh_race=TRUE;refresh_phase=0;refresh_alpha=1;free_camera_on=FALSE;
     apply_race_preferences();
     target_animation_valid=FALSE;
     refresh_epoch=refresh_frame=refresh_pose_epoch=0;
@@ -512,7 +536,7 @@ static void refresh_forget_time(void) { if(refresh_active)QueryPerformanceCounte
 static int __cdecl __attribute__((noinline)) refresh_clock(int unused) {
     if(!refresh_active || !refresh_race || __builtin_return_address(0)!=game+0x2b870)return old_refresh_clock(unused);
     if(simulation_active) {
-        if(refresh_phase>=.5 && wo_sim_wants_half_tick()) {
+        if(!free_camera_on && refresh_phase>=.5 && wo_sim_wants_half_tick()) {
             old_refresh_input();wo_sim_latch_input();wo_sim_half_tick();
         }
         DWORD serial=wo_sim_extra_serial(),ticks=serial-refresh_extra_serial;
@@ -523,6 +547,8 @@ static int __cdecl __attribute__((noinline)) refresh_clock(int unused) {
     LARGE_INTEGER now;QueryPerformanceCounter(&now);
     double delta=(double)(now.QuadPart-refresh_last_time.QuadPart)/(double)refresh_frequency.QuadPart;
     refresh_last_time=now;
+    delta=free_camera_frame(delta); /* none, while it flies: no step is scheduled */
+    refresh_frame_delta=(float)(delta<0?0:(delta>0.1?0.1:delta));
     autopilot_frame((float)delta);
     if(scene_light_capture)delta=0; /* held still: no step is scheduled */
     /* The loop has consumed the steps scheduled LAST time. Its completed
@@ -553,6 +579,9 @@ static int __cdecl __attribute__((noinline)) refresh_clock(int unused) {
         }
         profile_work_us=profile_present_us=0;frame_execute_us=frame_mirror_us=0;
         wo_render_event("profile_work_max_us",stall_frame_max_us);
+        wo_render_event("profile_cost_max_us",(DWORD)profile_cost_max);
+        wo_render_event("profile_cost_over",profile_cost_over);
+        profile_cost_max=0;profile_cost_over=0;
         wo_render_event("profile_present_over_50ms",stall_present_count);
         wo_render_event("profile_work_over_50ms",stall_frame_count);
         if(pacing_frames) {

@@ -7,6 +7,69 @@ static void light_face_of(LmFace *f,const float p[4][3],UINT corners){
     for(UINT k=0;k<corners;++k)f->p[k]=rv3(p[k][0],p[k][1],p[k][2]);
     f->n=rv3_norm(rv3_cross(rv3_sub(f->p[1],f->p[0]),rv3_sub(f->p[2],f->p[0])));
 }
+/* A board and its bar through whole bakes: lit anew by day and by night, where the artists' paint
+ * is followed, and on an object that is listed as an unpainted lamp. Where they meet they are as
+ * bright as each other: no bake may tell them apart by the bar's being one texel. */
+static __attribute__((noinline)) void test_light_bars(BYTE *image,BYTE *wall,LitVertex *wv){
+    static const char *const lists[4]={
+        "[nrace01] a\nsky 0.8 0.9 1.2\nhorizon 0.8 0.9 1.0\nsun 5 4.8 4\nlift 4\nhang 0\n",
+        "[nrace01] a\nfill 0.06 0.06 0.06\nsky 0.02 0.02 0.03\nlift 1.5\n",
+        "[nrace01] a\nfill 0.05 0.05 0.05\nsky 0.2 0.2 0.3\nmoon 0.4 0.4 0.5\nfollow 0.9\npaint 0.5\nraise 1.2\nleast 0.05\nform 1\ntint 0.2\nhang 0\n",
+        "[nrace01] a\nfill 0.06 0.06 0.06\nsky 0.3 0.3 0.4\nhang 0\nplain wall 6 100\n"};
+    static const char yaml[]="defaults:\n  rt_mode: night_local\n  exposure: 1.7\n",day[]="defaults:\n  rt_mode: day_full\n  sun_dir: [0.44, 1.0, 0.02]\n";
+    static BYTE board[128],skeleton[80];static LitVertex v[8];static ShadowTriangle t[4];static ShadowList l[32];
+    static const float at[8][3]={{-2200,-1500,3000},{-2200,-1500,4000},{-2200,-500,3000},{-2200,-500,4000},
+        {-2200,-1500,4000},{-2200,-1500,4400},{-2200,-500,4000},{-2200,-500,4400}}; /* the picture; its bar */
+    static const char name[]="nrace01.tga";
+    static ShipPageSource keep_source;copy((BYTE *)&keep_source,(const BYTE *)&ship_page_source[3],sizeof(keep_source));
+    WORD sets=*(WORD *)(image+0xc8620);
+    DWORD wall_colour=0xffe02020u;
+    *(WORD *)(image+0xc8620)=4;
+    rt_zero(&ship_page_source[3],sizeof(ship_page_source[3]));
+    for(UINT k=0;name[k];++k)ship_page_source[3].name[k]=name[k];
+    ship_page_source[3].known=TRUE;ship_page_source[3].page=2;ship_page_source[3].pages=11;ship_page_small_state[3]=2;
+    mat_rects=1;mat_read=TRUE;lb_read=TRUE;lb_anew=TRUE;lb_rays.hemi=64;lb_rays.lamp=4;lb_rays.sun=8;
+    mat_rect[0]=(MatRect){.sheet=1,.page=2,.kind='S',.number=1,.x=64,.y=64,.w=64,.h=64};
+    for(UINT k=0;k<4;++k){
+        const char *text=lists[k],*profile=k?yaml:day;
+        DWORD colour=k==3?0xffd0d0d0u:0xff5f5f5fu;
+        light_quad(v,t,0,colour,at);light_quad(v+4,t+2,4,colour,at+4);
+        light_object(board,skeleton,v,8,l,t,0,k==3?"wallboard":"gantry");
+        l[0].count=0;l[3].count=4;l[3].triangles=t;
+        for(UINT c=0;c<4;++c){v[c].u=(c&1?126.5f:65.5f)/256.0f;v[c].v=(c&2?126.5f:65.5f)/256.0f;v[4+c].u=v[4+c].v=73.5f/256.0f;}
+        *(BYTE **)(wall+0x3c)=board;
+        for(UINT c=0;c<4;++c)wv[c].color=wall_colour;
+        lb_page[3]=VirtualAlloc(0,256*256*4,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);if(!lb_page[3])ExitProcess(806);
+        for(UINT i=0;i<256*256*4;++i)lb_page[3][i]=255;
+        UINT n=0;while(profile[n])++n;
+        if(!scene_light_parse_yaml(profile,n))ExitProcess(806);
+        n=0;while(text[n])++n;
+        lb_parse(text,n);
+        rt_baked_scn_head=0;rt_baked_valid=FALSE;++scene_yaml_gen;rt_prepare_track(1);
+        if(!rt_baked_valid || !lb_valid || rt_scn_obj_count!=2)ExitProcess(807);
+        if(lb_bars.bars<1)ExitProcess(808); /* it was looked at */
+        if(lb_bars.off || lb_bars.worst>0.08f)ExitProcess(809+(int)k);
+        if(k==3)for(UINT i=0;i<lb_lights;++i)if(lb_light[i].at.x<-1500)ExitProcess(813); /* nor is it a lamp */
+        if(k==3 && (rt_scn_emissive[rt_scn_objs[1].orig_offset+4] || rt_scn_emissive[rt_scn_objs[1].orig_offset]))ExitProcess(814);
+    }
+    /* The check itself: a bar that is not as its picture is found out. */
+    {
+        static LmFace faces[2];LmFace *keep=lm_faces;UINT keep_scene=lm_scene_faces;float *keep_lit=lm_lit,*lit=(float *)VirtualAlloc(0,4096,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
+        if(!lit)ExitProcess(806);
+        for(UINT f=0;f<2;++f){rt_zero(faces+f,sizeof(LmFace));faces[f].object=1;faces[f].slot=3;faces[f].corners=4;faces[f].w=faces[f].h=2;faces[f].at=f*4;for(UINT c=0;c<4;++c)faces[f].v[c]=(WORD)(f*4+c);}
+        lb_page[3]=(BYTE *)lit;lm_faces=faces;lm_scene_faces=2;lm_lit=lit;
+        for(UINT i=0;i<24;++i)lit[i]=i<12?0.5f:0.49f;
+        lb_check_bars(5);if(lb_bars.bars!=1 || lb_bars.off)ExitProcess(815);
+        for(UINT i=12;i<24;++i)lit[i]=0.3f;
+        lb_check_bars(5);if(lb_bars.off!=1 || lb_bars.object!=1 || lb_bars.worst<0.3f)ExitProcess(816);
+        lb_page[3]=0;lm_faces=keep;lm_scene_faces=keep_scene;lm_lit=keep_lit;VirtualFree(lit,0,MEM_RELEASE);
+    }
+    *(BYTE **)(wall+0x3c)=0;*(WORD *)(image+0xc8620)=sets;
+    for(UINT c=0;c<4;++c)wv[c].color=wall_colour;
+    copy((BYTE *)&ship_page_source[3],(const BYTE *)&keep_source,sizeof(keep_source));ship_page_small_state[3]=0;
+    lb_anew=FALSE;lb_sources=0;for(UINT i=0;i<SCENE_TRACK_SLOTS;++i)lb_track[i].listed=FALSE;
+    lb_read=FALSE;mat_rects=0;mat_read=FALSE;lb_valid=FALSE;rt_baked_valid=FALSE;rt_baked_scn_head=0;
+}
 static void test_light_bake(BYTE *image,BYTE *wall,LitVertex *wv){
     /* The list. */
     {
@@ -179,6 +242,30 @@ static void test_light_bake(BYTE *image,BYTE *wall,LitVertex *wv){
         lb_anew=FALSE;lb_sources=0;for(UINT i=0;i<SCENE_TRACK_SLOTS;++i)lb_track[i].listed=FALSE;
         lb_read=FALSE;mat_rects=0;mat_read=FALSE;lb_valid=FALSE;rt_baked_valid=FALSE;
     }
+    /* A board's bar is a texel of its picture all over a face: lit as the picture is. Plain is
+     * what no page goes with, or has no picture there. */
+    {
+        static BYTE page[4];static LitVertex v[4];
+        ShipPageSource keep_source;copy((BYTE *)&keep_source,(const BYTE *)&ship_page_source[3],sizeof(keep_source));
+        LitVertex *keep_verts=rt_scn_objs[0].verts;BYTE *keep_page=lb_page[3],*keep_page4=lb_page[4];
+        static LmFace face;rt_zero(&face,sizeof(face));
+        rt_scn_objs[0].verts=v;face.corners=4;for(UINT k=0;k<4;++k)face.v[k]=(WORD)k;
+        rt_zero(&ship_page_source[3],sizeof(ship_page_source[3]));
+        static const char name[]="nrace01.tga";for(UINT k=0;name[k];++k)ship_page_source[3].name[k]=name[k];
+        ship_page_source[3].known=TRUE;ship_page_source[3].page=2;ship_page_source[3].pages=11;
+        mat_rects=1;mat_rect[0]=(MatRect){.sheet=(BYTE)track_page_slot("nrace01.tga"),.page=2,.kind='S',.number=1,.x=64,.y=64,.w=64,.h=64};
+        lb_page[3]=page;face.slot=3;
+        for(UINT k=0;k<4;++k){v[k].u=73.5f/256.0f;v[k].v=73.5f/256.0f;}
+        if(lb_is_plain(&face))ExitProcess(798);
+        for(UINT k=0;k<4;++k){v[k].u=(k&1?120.0f:70.0f)/256.0f;v[k].v=(k&2?120.0f:70.0f)/256.0f;}
+        if(lb_is_plain(&face))ExitProcess(798); /* as the piece of it beside */
+        for(UINT k=0;k<4;++k)v[k].u=v[k].v=10.0f/256.0f;
+        if(!lb_is_plain(&face))ExitProcess(799); /* not on a picture */
+        face.slot=4;lb_page[4]=0;for(UINT k=0;k<4;++k)v[k].u=v[k].v=0;
+        if(!lb_is_plain(&face))ExitProcess(799);
+        lb_page[3]=keep_page;lb_page[4]=keep_page4;rt_scn_objs[0].verts=keep_verts;mat_rects=0;
+        copy((BYTE *)&ship_page_source[3],(const BYTE *)&keep_source,sizeof(keep_source));
+    }
     /* The light that shapes: what is lit stays about as it was, what is not goes darker, and a
      * road only where a shadow falls; of it, inside, as much as is said. */
     {
@@ -214,4 +301,5 @@ static void test_light_bake(BYTE *image,BYTE *wall,LitVertex *wv){
         UINT n=0;while(yaml[n])++n;
         if(!scene_light_parse_yaml(yaml,n) || scene_profiles[0].rt_track_metal || scene_profiles[0].rt_scene_metal || scene_profiles[7].rt_track_metal!=0.5f || scene_profiles[7].rt_scene_metal!=1)ExitProcess(545);
     }
+    test_light_bars(image,wall,wv);
 }

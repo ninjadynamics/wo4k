@@ -247,19 +247,58 @@ static void __cdecl weapon_effects(BYTE *weapons,BYTE *ships) {
     old_weapon_effects(weapons,ships);
     for(UINT w=0;w<MOTION_WEAPONS;++w)for(UINT i=0;i<3;++i)((LONG *)(weapons+w*MOTION_WEAPON+0x2c))[i]=kept[w][i];
 }
+/* An arc is three triangles; the tips of two lead a little way (a fortieth, an eightieth) towards
+ * corners that have yet to be made: those of the arc before it, in an array that many share. All
+ * arcs round a ship are as far from each other as they are long, and thin. But the first one drawn
+ * finds what others left there, a corner of some ship's shadow anywhere on the track, and was as
+ * wide as that is far. Now it finds where the last arc of its own had them. */
+typedef struct BoltTips {LONG tip[2][3];} BoltTips;
+static BoltTips bolt_tips[15+MOTION_WEAPONS]; /* from the place they are round */
+static const LONG *bolt_last;
+static DWORD bolt_serial; /* its frame */
+static float bolt_left[2][3];
+static float *bolt_corner(UINT k) {return (float *)(game+(k?0x6db700:0x6db6c0));}
+static int bolt_victim(const BYTE *at) {
+    const BYTE *ships=*(const BYTE *const *)(game+0x518030),*weapons=*(const BYTE *const *)(game+0x518290);
+    if(ships && at>=ships && at<ships+15*240)return (int)((at-ships)/240);
+    if(weapons && at>=weapons && at<weapons+MOTION_WEAPONS*MOTION_WEAPON)return 15+(int)((at-weapons)/MOTION_WEAPON);
+    return -1;
+}
+static const BYTE *bolt_eye(void) {
+    const BYTE *const *lens=*(const BYTE *const *const *)(game+0x665110);
+    return lens?*lens:0;
+}
+static void bolt_before(const LONG *at,int victim,const BYTE *eye,const float *delta) {
+    if(at==bolt_last && bolt_serial==ui_present_serial && equal((const BYTE *)bolt_corner(0),(const BYTE *)bolt_left[0],12) && equal((const BYTE *)bolt_corner(1),(const BYTE *)bolt_left[1],12))return;
+    for(UINT k=0;k<2;++k)for(UINT i=0;i<3;++i)
+        bolt_corner(k)[i]=(float)(at[i]+motion_round(delta[i])+*(const LONG *)(eye+0x14+i*4)+(victim<0?0:bolt_tips[victim].tip[k][i]))*(1.0f/4096.0f);
+}
+static void bolt_after(const LONG *at,int victim,const BYTE *eye,const float *delta) {
+    bolt_last=at;bolt_serial=ui_present_serial;
+    for(UINT k=0;k<2;++k)for(UINT i=0;i<3;++i) {
+        bolt_left[k][i]=bolt_corner(k)[i];
+        if(victim>=0)bolt_tips[victim].tip[k][i]=motion_round(bolt_corner(k)[i]*4096.0f)-*(const LONG *)(eye+0x14+i*4)-at[i]-motion_round(delta[i]);
+    }
+}
 static void __cdecl bolt(LONG *at,int kind) { /* its two ends were laid out round a ship or a weapon at a tick */
     UINT slot=(UINT)(*(const int *)(game+0x899f0)+1);
-    const BYTE *ships=*(const BYTE *const *)(game+0x518030);
+    const BYTE *ships=*(const BYTE *const *)(game+0x518030),*eye=bolt_eye();
     float delta[3]={0,0,0};
-    if(!motion_frame() || slot>=64u) {old_bolt(at,kind);return;}
-    motion_sample();
-    if(ships && (const BYTE *)at>=ships && (const BYTE *)at<ships+15*240)refresh_ship_delta((int)(((const BYTE *)at-ships)/240),delta);
-    else motion_weapon((const BYTE *)at,delta);
+    if(slot>=64u || !eye) {old_bolt(at,kind);return;}
+    BOOL moves=motion_frame();
+    if(moves) {
+        motion_sample();
+        if(ships && (const BYTE *)at>=ships && (const BYTE *)at<ships+15*240)refresh_ship_delta((int)(((const BYTE *)at-ships)/240),delta);
+        else motion_weapon((const BYTE *)at,delta);
+    }
     LONG *ends=(LONG *)(game+0x666730+slot*188u),kept[7];
+    int victim=bolt_victim((const BYTE *)at);
+    bolt_before(at,victim,eye,delta);
     for(UINT i=0;i<7;++i)kept[i]=ends[i];
     for(UINT i=0;i<3;++i) {ends[i]+=motion_round(delta[i]);ends[4+i]+=motion_round(delta[i]);}
     old_bolt(at,kind);
     for(UINT i=0;i<7;++i)ends[i]=kept[i];
+    bolt_after(at,victim,eye,delta);
 }
 /* --- The HUD's bars --- the speed, the thrust and the shield between the last two ticks. */
 static LONG motion_hud_kept[3];

@@ -1141,6 +1141,7 @@ static void level_space(void) {
 static void ship_mesh_forget_props(void);
 static void prop_preload(void);
 static void lm_draw(UINT o, int before);
+static void lb_past_draw(UINT o, int before);
 static BOOL prop_named(const char *name);
 static void ref_scene_draw(UINT o, int before);
 static void rt_forget_level(void) {
@@ -1277,6 +1278,7 @@ static void rt_prepare_track(UINT slot) {
         const BYTE *obj = ref->obj;
         char oname[20]; copy((BYTE *)oname, obj, 16); oname[16] = 0;
         BOOL non_caster = ref->is_translucent || rt_is_non_caster(oname);
+        BOOL turns = oname[0] == 'f' && oname[1] == 'a' && oname[2] == 'n'; /* (a shadow kept of it would stand still) */
         ref->prop = prop_named(oname);
         const BYTE *skel = *(const BYTE *const *)(obj + 0x30);
         float m[16];
@@ -1326,7 +1328,7 @@ static void rt_prepare_track(UINT slot) {
                     rt_push_source.face = 0xffffffffu;
                     rt_push_source.object = (WORD)oi; rt_push_source.slot = (BYTE)s;
                     rt_push_source.a = (WORD)ia; rt_push_source.b = (WORD)ib; rt_push_source.c = (WORD)ic;
-                    if (!non_caster) rt_push_tri(p0, p1, p2, 0.52f, 0);
+                    if (!non_caster && !turns) rt_push_tri(p0, p1, p2, 0.52f, 0);
 
                     /* Orient face normal toward nearest road center + sky so cave/cliff walls never invert */
                     RtVec3 fc = rv3_mul(rv3_add(p0, rv3_add(p1, p2)), 1.0f / 3.0f);
@@ -1500,7 +1502,9 @@ static void track_far_layers(BYTE *entry, UINT face_start, UINT face_count, RtVe
 static BOOL track_far_shines(void);
 static BOOL track_far_lit(void);
 static void track_metal_scenery(UINT o, int before);
+static void pads_section(const BYTE *entry, UINT face_start, UINT face_count);
 static void rt_subdivide_track_entry(BYTE *entry, UINT face_start, UINT face_count) {
+    if (rt_baked_valid && entry) pads_section(entry, face_start, face_count);
     if (rt_baked_valid) ship_track_tints(entry, face_start, face_count);
     if (rt_baked_valid && entry && track_metal_section(entry, face_start, face_count)) return;
     if (!rt_baked_valid || !entry || !face_count || face_start + face_count > rt_baked_face_count) return;
@@ -1813,6 +1817,22 @@ static UINT rt_near_lamps(RtVec3 probe, UINT max_nl, RtVec3 *nl_dir, float (*nl_
     return nl_count;
 }
 static int prop_metal_draw(int before, const BYTE *object, const RtScnObjRef *ref, const BYTE *skel, const LitVertex *verts, UINT count);
+/* What gives light and moves, as this frame has it, for its glow (bloom.c): before the eye's own matrix. */
+typedef struct GlowNow { RtVec3 p[3]; float level; } GlowNow;
+#define GLOW_NOWS 1024u
+static GlowNow glow_now[GLOW_NOWS];
+static volatile LONG glow_nows; /* (frame_presented) taken by whichever thread */
+static void glow_add(const LitVertex *a, const LitVertex *b, const LitVertex *c, const float *m, float level) {
+    LONG i = level > 0.03f && glow_nows < (LONG)GLOW_NOWS ? InterlockedExchangeAdd(&glow_nows, 1) : (LONG)GLOW_NOWS;
+    const LitVertex *v[3] = {a, b, c};
+    if (i >= (LONG)GLOW_NOWS) return;
+    for (UINT k = 0; k < 3; ++k) {
+        float x = v[k]->x, y = v[k]->y, z = v[k]->z;
+        glow_now[i].p[k] = m ? rv3(x * m[0] + y * m[4] + z * m[8] + m[12], x * m[1] + y * m[5] + z * m[9] + m[13], x * m[2] + y * m[6] + z * m[10] + m[14]) : rv3(x, y, z);
+    }
+    glow_now[i].level = level;
+}
+static void prop_screens(const BYTE *entry, const ShadowList *lists, LitVertex *v, UINT count, BOOL start);
 
 static void rt_light_ship_entry(const BYTE *object, int before) {
     if (!rt_baked_valid || !rt_ship_verts || !object || before < 0) return;
@@ -1853,7 +1873,7 @@ static void rt_light_ship_entry(const BYTE *object, int before) {
                 child = diff < 1e-4f; /* unmoved child-skeleton scenery */
             }
         }
-        if (scn_ref->is_sign && !scn_ref->prop && (still || child)) return; /* (one that turns has a frame of metal) */
+        if (scn_ref->is_sign && !scn_ref->prop && (still || child)) { if (still) ref_scene_draw((UINT)scn_i, before); return; } /* (one that turns has a frame of metal) */
         /* What moves, or is there to, is metal as the ships are; a sign's boards stay their own light. */
         int metal = scn_ref->prop || (!still && !child) ? prop_metal_draw(before, object, scn_ref, skel, src_v, vc) : 0;
         if (metal == 1 || scn_ref->is_sign) return;
@@ -1861,6 +1881,7 @@ static void rt_light_ship_entry(const BYTE *object, int before) {
             if (metal) return;
             if (still) track_metal_scenery((UINT)scn_i, before);
             lm_draw((UINT)scn_i, before);
+            lb_past_draw((UINT)scn_i, before);
             if (still) ref_scene_draw((UINT)scn_i, before);
             return;
         }
@@ -1868,6 +1889,7 @@ static void rt_light_ship_entry(const BYTE *object, int before) {
 
     /* Check if this is one of the 15 race ships */
     int matched_ship = -1;
+    BOOL screens = FALSE; /* the droid with the signs and the start lights */
     if (!scn_ref) {
         const BYTE *ships = *(const BYTE **)(game + 0x518030);
         const BYTE *const *models = (const BYTE *const *)(game + 0x517d00);
@@ -1891,10 +1913,28 @@ static void rt_light_ship_entry(const BYTE *object, int before) {
         /* For non-ship, non-SCENE.PRM dynamic objects (weapons, rescue droid, debris), skip self-lit FX */
         if (matched_ship < 0) {
             char oname[20]; copy((BYTE *)oname, object, 16); oname[16] = 0;
+            if (rt_ctx.prof && rt_ctx.prof->rt_screens > 0 && rt_ci_has(oname, "light1")) { /* the lamps of the start: as the game paints them, and full on */
+                LitVertex *lit = rt_ship_verts + rt_ship_vert_used;
+                rt_ship_vert_used += vc;
+                copy((BYTE *)lit, (const BYTE *)src_v, vc * sizeof(LitVertex));
+                prop_screens(entry, *(const ShadowList *const *)(entry + 0x50), lit, vc, TRUE);
+                *(LitVertex **)(entry + 0x48) = lit;
+                return;
+            }
             if (rt_is_self_lit_fx(oname)) return;
             if (!skel || !rt_skeleton_matrix(obj_m, skel, 0)) return;
             have_obj_m = TRUE;
-            if (!rt_ci_has(oname, "sphere") && prop_metal_draw(before, object, 0, skel, src_v, vc) == 1) return; /* (but a ball of lightning) */
+            screens = rt_ctx.prof && rt_ctx.prof->rt_screens > 0 && rt_ci_has(oname, "screen");
+            int metal = rt_ci_has(oname, "sphere") ? 0 : prop_metal_draw(before, object, 0, skel, src_v, vc); /* (but a ball of lightning) */
+            if (metal == 1) return;
+            if (metal && screens) { /* all that is left of it is its own light */
+                LitVertex *lit = rt_ship_verts + rt_ship_vert_used;
+                rt_ship_vert_used += vc;
+                copy((BYTE *)lit, (const BYTE *)src_v, vc * sizeof(LitVertex));
+                prop_screens(entry, *(const ShadowList *const *)(entry + 0x50), lit, vc, FALSE);
+                *(LitVertex **)(entry + 0x48) = lit;
+                return;
+            }
         }
     }
 
@@ -2107,6 +2147,8 @@ static void rt_light_ship_entry(const BYTE *object, int before) {
                          ((DWORD)(c[1] * 255.0f + 0.5f) << 8) | (DWORD)(c[2] * 255.0f + 0.5f);
         dst_v[v].reserved = rt_tag_for_tier(sat_tier);
     }
-
+    if (screens) {
+        prop_screens(entry, *(const ShadowList *const *)(entry + 0x50), dst_v, vc, FALSE);
+    }
     *(LitVertex **)(entry + 0x48) = dst_v;
 }

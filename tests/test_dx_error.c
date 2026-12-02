@@ -44,6 +44,16 @@ static void test_dx_error(BYTE *image){
     if(dx_error_native_calls!=2 || *result!=(HRESULT)0x887601c2)ExitProcess(245);
     *line=1667;((RefreshVoidFn)(image+RVA_dx_error))();
     if(dx_error_native_calls!=3 || dx_restore_calls!=3)ExitProcess(246);
-    *primary_slot=saved_primary;dx_error_dropped=dx_error_streak=0;
+    /* In front and minimized: not at once, then again and again till it is. */
+    dx_error_iconic_since=0;
+    if(dx_error_unminimize(FALSE,1001) || dx_error_unminimize(TRUE,1001) || dx_error_unminimize(TRUE,1201) ||
+       !dx_error_unminimize(TRUE,1301) || dx_error_unminimize(TRUE,1401) || !dx_error_unminimize(TRUE,1601) ||
+       dx_error_unminimize(FALSE,1701) || dx_error_iconic_since)ExitProcess(851);
+    /* It is not given up for frames, but for time, and all of that in front. */
+    dx_error_since=0;
+    for(UINT i=0;i<5000;++i)if(dx_error_hopeless(TRUE,1001+i))ExitProcess(852);
+    if(dx_error_hopeless(TRUE,30900) || !dx_error_hopeless(TRUE,31100) || dx_error_hopeless(FALSE,31200) ||
+       dx_error_hopeless(TRUE,31300) || dx_error_hopeless(TRUE,61200) || !dx_error_hopeless(TRUE,61400))ExitProcess(853);
+    *primary_slot=saved_primary;dx_error_dropped=dx_error_since=0;
     *result=saved_result;*line=saved_line;old_dx_error=native;old_dx_error_text=native_text;
 }

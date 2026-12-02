@@ -4,6 +4,8 @@
  * Application Error event for the game process.
  *
  *   Play.exe [--refresh-only] [--no-error-dialog] [--root <mod folder>]
+ *            [--race <track>[:<class>]] [--race-seconds <n>] (testing: straight to a race,
+ *            on autopilot; and out of it again)
  *
  * --root runs against another mod folder (for testing and measurements). */
 #include "core/wo_win.h"
@@ -46,6 +48,10 @@ static void parse_arguments(PlayOptions *options) {
             options->no_dialog = true;
         } else if (wcscmp(argv[i], L"--purge") == 0) {
             options->purge = true;
+        } else if (wcscmp(argv[i], L"--race") == 0 && i + 1 < argc) {
+            SetEnvironmentVariableW(L"WO2097_RACE", argv[++i]); /* quick_race.c */
+        } else if (wcscmp(argv[i], L"--race-seconds") == 0 && i + 1 < argc) {
+            SetEnvironmentVariableW(L"WO2097_RACE_SECONDS", argv[++i]);
         } else if (wcscmp(argv[i], L"--root") == 0 && i + 1 < argc && !options->root) {
             i++;
             char *given = wo_utf8(argv[i], NULL);
@@ -299,6 +305,7 @@ static void save_game_logs(const WoMod *mod) {
                 {"video-intro.log", false, NULL}, {"video-xtro1.log", false, NULL},
                 {"video-xtro2.log", false, NULL}, {"video-xtro3.log", false, NULL},
                 {"video-xtro4.log", false, NULL}, {"video-error.log", false, NULL},
+                {"record.log", false, NULL},
                 {"controller.log", false, NULL},  {"game.log", false, "title_left "}};
     char *paths[WO_COUNT(logs)] = {0};
     size_t present = 0;

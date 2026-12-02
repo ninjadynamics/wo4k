@@ -3,6 +3,8 @@
 static LitVertex backdrop_vertices[2048];
 static UINT backdrop_count;
 static const ShadowList *backdrop_lists;
+static BOOL lb_backdrop_lit(void);
+static float lb_backdrop_light(float x,float y,float z);
 /* Lightning lights the track and what stands round it, vertex by vertex, but a night
  * sky's picture is black, and above the sky's ring of faces there is only the screen's
  * clear colour. So the sky itself flashes: a sheet of light over all of it, behind the
@@ -43,7 +45,18 @@ static void capture_backdrop(int before) {
     UINT count=*(UINT *)(entry+0x4c);
     if(!count || count>2048 || *(UINT *)(entry+0x40))return;
     copy((BYTE *)backdrop_vertices,*(const BYTE **)(entry+0x48),count*32);
-    for(UINT i=0;i<count;++i)backdrop_vertices[i].reserved=SKY_VERTEX_TAG;
+    BOOL lit=lb_backdrop_lit();
+    for(UINT i=0;i<count;++i) {
+        LitVertex *v=backdrop_vertices+i;
+        v->reserved=SKY_VERTEX_TAG;
+        if(!lit)continue;
+        float k=lb_backdrop_light(v->x,v->y,v->z);DWORD colour=v->color&0xff000000u;
+        for(UINT shift=0;shift<24;shift+=8) {
+            UINT to=(UINT)((float)(v->color>>shift&255)*k+0.5f);
+            colour|=(to>255?255:to)<<shift;
+        }
+        v->color=colour;
+    }
     *(void **)(entry+0x48)=backdrop_vertices;backdrop_count=count;
     backdrop_lists=*(const ShadowList *const *)(entry+0x50);
 }

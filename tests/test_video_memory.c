@@ -29,6 +29,33 @@ static void test_video_memory(void) {
     /* Once; nothing that is not it; nothing at all. */
     if(video_memory_lift(image) || video_memory_lift(0))ExitProcess(699);
     copy(at,was,sizeof(was));at[20]^=1;if(video_memory_lift(image) || *(const DWORD *)(at+VIDEO_CAP_TAKEN)!=VIDEO_CAP_OWN)ExitProcess(699);
-    image[0]=0;if(video_memory_lift(image))ExitProcess(699);
+    /* early_submit.c: that function is there as well, there alone, and its list of devices. */
+    found=0;
+    for(UINT i=0;i+sizeof(submit_code)<=nt->OptionalHeader.SizeOfImage;++i)if(image[i]==submit_code[0] && submit_is(image+i))++found;
+    if(found!=1 || !submit_find(image) || submit_at!=image+SUBMIT_RVA)ExitProcess(775);
+    DWORD list=*(const DWORD *)(image+SUBMIT_RVA+SUBMIT_MAP);
+    if(list<=nt->OptionalHeader.ImageBase || list+8>nt->OptionalHeader.ImageBase+nt->OptionalHeader.SizeOfImage || list&3)ExitProcess(775);
+    static DWORD entry[5]={0,0,0,0,0x1234},head[1],map[2];
+    head[0]=(DWORD)(UINT_PTR)entry;map[0]=(DWORD)(UINT_PTR)head;map[1]=1;
+    *(DWORD *)(image+SUBMIT_RVA+SUBMIT_MAP)=(DWORD)(UINT_PTR)map; /* (elsewhere, and still it) */
+    if(!submit_find(image) || submit_device(submit_at)!=(HANDLE)(UINT_PTR)0x1234)ExitProcess(776);
+    map[1]=2;if(submit_device(submit_at))ExitProcess(776);map[1]=0;if(submit_device(submit_at))ExitProcess(776);
+    image[SUBMIT_RVA+SUBMIT_MAP-1]^=1;if(submit_find(image) || submit_at)ExitProcess(777);image[SUBMIT_RVA+SUBMIT_MAP-1]^=1;
+    if(submit_find(0))ExitProcess(777);
+    image[0]=0;if(video_memory_lift(image) || submit_find(image))ExitProcess(699);
     VirtualFree(image,0,MEM_RELEASE);VirtualFree(file,0,MEM_RELEASE);
+    /* page_warm.c: each once, those that are there still. */
+    static BYTE buffer[512];UINT was_pages=warm_pages,was_cold=warm_cold,point;const DWORD two[2]={71,72};
+    warm_made(0x70000001);warm_made(0x70000002);warm_made(0x70000003);warm_gone(0x70000002);warm_gone(0x7000000f);
+    if(warm_pages!=was_pages+2 || warm_cold!=was_cold+2)ExitProcess(778);
+    for(UINT i=0;i<warm_pages;++i)if(warm_page[i].handle==0x70000001){warm_page[i].warm=TRUE;--warm_cold;}
+    warm_made(0x70000001);if(warm_pages!=was_pages+2 || warm_cold!=was_cold+2)ExitProcess(778); /* anew */
+    warm_gone(0x70000001);warm_gone(0x70000003);if(warm_pages!=was_pages || warm_cold!=was_cold)ExitProcess(778);
+    UINT length=warm_make(buffer,two,2,&point),triangles=0;DWORD page=0;
+    if(point!=96 || length!=96+20+2*24+4 || buffer[point]!=9 || *(DWORD *)(buffer+length-4)!=11)ExitProcess(779);
+    for(const BYTE *p=buffer+point;p[0]!=11;p+=4+p[1]*(UINT)*(const WORD *)(p+2)){
+        if(p[0]==8)page=*(const DWORD *)(p+8);
+        if(p[0]==3 && (page!=two[triangles++] || *(const WORD *)(p+4)>2))ExitProcess(779);
+    }
+    if(triangles!=2)ExitProcess(779);
 }

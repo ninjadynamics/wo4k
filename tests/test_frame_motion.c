@@ -7,7 +7,8 @@ static void __cdecl motion_test_particles(BYTE *d,BYTE *c,int n){(void)c;(void)n
     for(UINT p=0;p<MOTION_PARTICLES;++p)for(UINT i=0;i<3;++i)((LONG *)(d+p*MOTION_PARTICLE+28))[i]=((LONG *)(d+p*MOTION_PARTICLE+16))[i];} /* (as the game does) */
 static void __cdecl motion_test_flock_draw(void){++motion_test_calls;copy(motion_test_birds,motion_test_flock,sizeof(motion_test_birds));}
 static void __cdecl motion_test_effects(BYTE *w,BYTE *s){(void)s;++motion_test_calls;copy(motion_test_weapons,w,sizeof(motion_test_weapons));}
-static void __cdecl motion_test_bolt(LONG *at,int kind){(void)at;(void)kind;++motion_test_calls;copy((BYTE *)motion_test_ends,game+0x666730+(UINT)(*(int *)(game+0x899f0)+1)*188u,28);++*(int *)(game+0x899f0);}
+static float motion_test_found[2][3],motion_test_made[2][3];static BOOL motion_test_makes;
+static void __cdecl motion_test_bolt(LONG *at,int kind){(void)at;(void)kind;for(UINT k=0;k<2;++k)for(UINT i=0;i<3;++i){motion_test_found[k][i]=bolt_corner(k)[i];if(motion_test_makes)bolt_corner(k)[i]=motion_test_made[k][i];}++motion_test_calls;copy((BYTE *)motion_test_ends,game+0x666730+(UINT)(*(int *)(game+0x899f0)+1)*188u,28);++*(int *)(game+0x899f0);}
 static int motion_test_blend;static BYTE motion_test_colour;
 static void __cdecl motion_test_quad(float z,const BYTE *p,int blend){(void)z;motion_test_blend=blend;motion_test_colour=p[4];}
 static void __cdecl motion_test_set(BYTE *s){(void)s;for(UINT i=0;i<9;++i)((SHORT *)(game+0x4e1ed0))[i]=77;}
@@ -88,6 +89,33 @@ static void test_frame_motion(BYTE *image){
     for(UINT i=0;i<3;++i){ship_previous[4][i]=0;ship_current[4][i]=i==2?800.0f:0;}
     bolt((LONG *)(ships+4*240+0x40),1);
     if(((LONG *)motion_test_ends)[2]==0 && motion_test_ends[6]==0)ExitProcess(663);
+    /* An arc's tips: what others left is not what they lead to. */
+    {
+        LONG *own=(LONG *)(ships+4*240+0x40),*other=(LONG *)(ships+5*240+0x40),*weapon=(LONG *)(weapons+0x2c);
+        for(UINT i=0;i<3;++i){ship_previous[4][i]=ship_current[4][i]=ship_previous[5][i]=ship_current[5][i]=0;own[i]=(LONG)(20000+i*1000);other[i]=-30000;}
+        for(UINT i=0;i<sizeof(bolt_tips);++i)((BYTE *)bolt_tips)[i]=0;
+        bolt_last=0;motion_test_makes=TRUE;
+        for(UINT k=0;k<2;++k)for(UINT i=0;i<3;++i){bolt_corner(k)[i]=500.0f;motion_test_made[k][i]=((float)own[i]+(float)(1000*(i+1))+(float)(64*(k+1)))/4096.0f;}
+        *(int *)(image+0x899f0)=3;bolt(own,0); /* none yet: to the ship itself */
+        for(UINT k=0;k<2;++k)for(UINT i=0;i<3;++i)if(rt_fabs(motion_test_found[k][i]-((float)own[i]+(float)(1000*(i+1)))/4096.0f)>0.001f)ExitProcess(800);
+        *(int *)(image+0x899f0)=3;bolt(own,1); /* the next of them: as it was left */
+        if(!equal((const BYTE *)motion_test_found,(const BYTE *)motion_test_made,sizeof(motion_test_made)))ExitProcess(801);
+        *(int *)(image+0x899f0)=3;bolt(other,0); /* another ship's, far off: not to this one's */
+        for(UINT i=0;i<3;++i)if(rt_fabs(motion_test_found[0][i]-((float)other[i]+(float)(1000*(i+1)))/4096.0f)>0.001f)ExitProcess(802);
+        for(UINT k=0;k<2;++k)for(UINT i=0;i<3;++i)bolt_corner(k)[i]=-70.0f; /* a shadow's */
+        own[0]+=4096;
+        *(int *)(image+0x899f0)=3;bolt(own,0); /* as its last, where it is now */
+        for(UINT k=0;k<2;++k)for(UINT i=0;i<3;++i)if(rt_fabs(motion_test_found[k][i]-((float)own[i]+(float)(1000*(i+1))+(float)(64*(k+1)))/4096.0f)>0.001f)ExitProcess(803);
+        for(UINT k=0;k<2;++k)for(UINT i=0;i<3;++i)bolt_corner(k)[i]=-70.0f;
+        *(int *)(image+0x899f0)=3;bolt(weapon,0); /* a weapon's have their own */
+        for(UINT i=0;i<3;++i)if(motion_test_found[0][i]<-20.0f)ExitProcess(804);
+        refresh_pose_valid=FALSE; /* and where nothing is moved between ticks */
+        for(UINT k=0;k<2;++k)for(UINT i=0;i<3;++i)bolt_corner(k)[i]=-70.0f;
+        *(int *)(image+0x899f0)=3;bolt(own,0);
+        for(UINT i=0;i<3;++i)if(motion_test_found[0][i]<-20.0f)ExitProcess(805);
+        refresh_pose_valid=TRUE;motion_test_makes=FALSE;bolt_last=0;
+        for(UINT k=0;k<2;++k)for(UINT i=0;i<3;++i)bolt_corner(k)[i]=0;
+    }
     /* The HUD's bars. */
     BYTE *s=ships+2*240;*(WORD *)(s+0x94)=1000;*(SHORT *)(s+0x98)=-200;*(LONG *)(image+0x519320+8)=10;
     ++refresh_epoch;motion_sample();++refresh_epoch;

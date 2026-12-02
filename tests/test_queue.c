@@ -20,6 +20,15 @@ static HRESULT __stdcall queue_test_create(IDirect3DDevice *d,LPD3DEXECUTEBUFFER
 static UINT queue_test_matrices;
 static HRESULT __stdcall queue_test_matrix(IDirect3DDevice *d,D3DMATRIXHANDLE *h){(void)d;*h=100+ ++queue_test_matrices;return DD_OK;}
 static HRESULT __stdcall queue_test_set(IDirect3DDevice *d,D3DMATRIXHANDLE h,D3DMATRIX *m){(void)d;(void)h;(void)m;return DD_OK;}
+/* (in place of 1c900: each a square, its two triangles after whatever the untextured page's table has) */
+static void __cdecl queue_test_sprites(UINT n,const BYTE *list,const BYTE *entry) {
+    (void)list;(void)entry;
+    UINT *count=(UINT *)(game+0x5e0ed4+22*0x3848);
+    for(UINT i=0;i<n;++i) {
+        for(UINT k=0;k<4;++k){LitVertex *v=(LitVertex *)(game+0x537490)+i*4+k;v->x=(float)(k&1);v->y=(float)(k>>1);v->z=5;v->reserved=0;v->color=0xff00ff00u;v->specular=0;v->u=v->v=0;}
+        for(UINT k=0;k<2;++k){WORD *t=(WORD *)(count+1)+(*count)++*4u;t[0]=(WORD)(i*4);t[1]=(WORD)(i*4+1+k);t[2]=(WORD)(i*4+3-k);t[3]=k?31:1;}
+    }
+}
 typedef struct QueueDrawn { DWORD page,blended; LitVertex v[3]; } QueueDrawn;
 static __attribute__((noinline)) void test_queue(BYTE *image) {
     enum { ENTRIES=60, MOST=24000 };
@@ -93,6 +102,25 @@ static __attribute__((noinline)) void test_queue(BYTE *image) {
         }
     }
     if(seen!=count || blended!=1 || !equal((const BYTE *)drawn,(const BYTE *)wanted,count*sizeof(*wanted)))ExitProcess(767);
+    /* An entry's sprites are its own alone: what others left in the table they are made in is not drawn with them. */
+    {
+        BYTE code[5];UINT *table=(UINT *)(image+0x5e0ed4+22*0x3848),table_was=*table,made_was=*(UINT *)(image+0x631d4c);
+        copy(code,image+0x1c900,5);
+        image[0x1c900]=0xe9;*(DWORD *)(image+0x1c901)=(DWORD)(UINT_PTR)queue_test_sprites-(DWORD)(UINT_PTR)(image+0x1c905);
+        UINT jobs=tl_jobs,index=*(UINT *)(image+0x8f8dc);
+        BYTE x[96];copy(x,distance_ordered,96);
+        for(UINT i=0x40;i<96;++i)distance_ordered[i]=0;
+        *(UINT *)(distance_ordered+0x40)=2;
+        *table=30;for(UINT i=0;i<120;++i)((WORD *)(table+1))[i]=(WORD)i;
+        if(!queue_batch(0,1,FALSE) || tl_jobs!=jobs+1)ExitProcess(773);
+        TlJob *job=tl_job+jobs;
+        queue_fill(job,tl_scratch[0]);
+        UINT squares=0;
+        for(const BYTE *p=job->start;p<job->start+job->length;p+=4+p[1]*(UINT)*(const WORD *)(p+2))if(p[0]==3)squares+=*(const WORD *)(p+2);
+        if(squares!=4 || job->count!=8 || *table)ExitProcess(774);
+        copy(distance_ordered,x,96);copy(image+0x1c900,code,5);*table=table_was;*(UINT *)(image+0x631d4c)=made_was;
+        tl_jobs=jobs;*(UINT *)(image+0x8f8dc)=index;
+    }
     /* It is the game's when it cannot be had: a buffer that cannot be locked, no room, a fade of the game's own. */
     UINT jobs=tl_jobs,runs=queue_runs,owns=queue_owns,index=*(UINT *)(image+0x8f8dc);
     queue_test_fail=queue_test_locked+2u;queue_test_unlocked=0;queue_owns=0;

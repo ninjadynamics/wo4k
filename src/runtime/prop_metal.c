@@ -2,8 +2,8 @@
  * the trains, turning signs and fans, the droids, missiles and mines. Their
  * metal faces go through the ships' own pages, probes and lamps (ship_metal.c); lamps,
  * boards, what is cut out and what is no metal stay as they were. */
-#define PROP_FAR 16000.0f
-#define PROP_MOST 10u /* in a frame: the first that are drawn */
+#define PROP_FAR 140000.0f /* as far as they are drawn: what is made of metal only when it is near is seen to turn into it */
+#define PROP_MOST 20u /* in a frame: the first that are drawn, and may be seen */
 static struct { const BYTE *object, *skel; DWORD used; } prop_slot[PROP_SLOTS];
 static DWORD prop_frame;
 static UINT prop_drawn;
@@ -28,8 +28,75 @@ static void prop_page_build(UINT slot, const BYTE *pixels, UINT width) {
     ship_metal_build(slot, SHIP_NO_PAINT, small, size);
     VirtualFree(small, 0, MEM_RELEASE);
 }
+/* The droid that shows the start, the checkpoints and the finish: its sign, and the lamps
+ * beside it, which are faces without a picture that the game paints red, orange and green. */
+static BOOL prop_screen; /* it is that one's mesh that is cut */
+static BOOL prop_panel(UINT slot, float u, float v) {
+    if (slot >= SHIP_SLOTS || !ship_page_source[slot].known || !startup_name(ship_page_source[slot].name, "menuhf.tga")) return FALSE;
+    UINT page = ship_page_source[slot].page;
+    return page == 3 ? u > 0.66f && v < 0.80f : page == 1 ? u > 0.66f && v > 0.18f && v < 0.52f : page == 0 && u > 0.18f && u < 0.57f && v > 0.62f;
+}
+/* And the lamps of the start (light.prm), a row of them over the road: each a white spot that the
+ * game paints red, orange and green, as strong as the PlayStation shows it: 128 is all of it. */
+static BOOL prop_lamp(UINT slot, float u, float v) {
+    return slot < SHIP_SLOTS && ship_page_source[slot].known && startup_name(ship_page_source[slot].name, "menuhf.tga") && ship_page_source[slot].page == 0 && u > 0.215f && u < 0.30f && v > 0.31f && v < 0.43f;
+}
+/* A lamp's picture is no more than grey: it is laid over itself, as light is. */
+static void prop_lamps_again(const BYTE *entry, const ShadowList *lists, const LitVertex *v, UINT count, UINT sets) {
+    static ShadowTriangle tris[2][64];
+    static ShadowList list[2][32];
+    static LitVertex points[2][192];
+    static UINT turn;
+    UINT made = 0, n = 0, w = turn ^= 1u; /* (two frames' worth: the queue reads them when it is drawn) */
+    int at = *(int *)(game + 0x53f19c);
+    if (at < 1 || at + 1 > 4096) return;
+    for (UINT s = 0; s < 32; ++s) { list[w][s].count = 0; list[w][s].triangles = tris[w] + made; if (s < sets) for (UINT i = 0; lists[s].triangles && i < lists[s].count && made < 64 && n + 3u <= 192; ++i) {
+        const ShadowTriangle *t = lists[s].triangles + i;
+        if (t->a >= count || t->b >= count || t->c >= count || !prop_lamp(s, (v[t->a].u + v[t->b].u + v[t->c].u) * (1.0f / 3.0f), (v[t->a].v + v[t->b].v + v[t->c].v) * (1.0f / 3.0f))) continue;
+        points[w][n] = v[t->a]; points[w][n + 1] = v[t->b]; points[w][n + 2] = v[t->c];
+        for (UINT k = 0; k < 3; ++k) points[w][n + k].reserved = PS1_ADD_VERTEX_TAG;
+        tris[w][made++] = (ShadowTriangle){(WORD)n, (WORD)(n + 1u), (WORD)(n + 2u), t->flags};
+        ++list[w][s].count; n += 3u;
+    } }
+    if (!made) return;
+    BYTE *extra = render_entries + at * 96;
+    copy(extra, entry, 96);
+    *(UINT *)(extra + 0x40) = 0;
+    *(const LitVertex **)(extra + 0x48) = points[w];
+    *(UINT *)(extra + 0x4c) = n;
+    *(const ShadowList **)(extra + 0x50) = list[w];
+    *(int *)(game + 0x53f19c) = at + 1;
+}
+/* Those as their own light, and noted for their glow. `v`: a copy, of this frame. */
+static void prop_screens(const BYTE *entry, const ShadowList *lists, LitVertex *v, UINT count, BOOL start) {
+    const float *m = (const float *)entry;
+    UINT sets = *(const WORD *)(game + 0xc8620) + 1u;
+    if (!lists || sets > 32) return;
+    for (UINT s = 0; s < sets; ++s) for (UINT i = 0; lists[s].triangles && i < lists[s].count; ++i) {
+        const ShadowTriangle *t = lists[s].triangles + i;
+        if (t->a >= count || t->b >= count || t->c >= count) continue;
+        LitVertex *c[3] = {v + t->a, v + t->b, v + t->c};
+        float u = (c[0]->u + c[1]->u + c[2]->u) * (1.0f / 3.0f), w = (c[0]->v + c[1]->v + c[2]->v) * (1.0f / 3.0f);
+        BOOL spot = start && prop_lamp(s, u, w), lamp = spot || (!start && s + 1u == sets);
+        if (!lamp && (start || !prop_panel(s, u, w))) continue;
+        UINT top = 0;
+        for (UINT k = 0; k < 3; ++k) for (UINT b = 0; b < 24; b += 8) if ((c[k]->color >> b & 255u) > top) top = c[k]->color >> b & 255u;
+        if (lamp && top < (spot ? 12u : 90u)) continue; /* one that is off */
+        for (UINT k = 0; k < 3; ++k) {
+            if (spot && c[k]->reserved == 1u) continue; /* (two triangles have it: once) */
+            DWORD was = c[k]->color, rgb = 0xffffffu;
+            if (lamp) { UINT to = spot ? (top * 2u > 255u ? 255u : top * 2u) : 255u; rgb = 0; for (UINT b = 0; b < 24; b += 8) rgb |= ((was >> b & 255u) * to / top) << b; }
+            c[k]->color = (was & 0xff000000u) | rgb; /* (done twice for what two triangles share: the same) */
+            c[k]->reserved = spot ? 1u : 0;
+        }
+        glow_add(c[0], c[1], c[2], m, spot ? light_clamp((float)top * (1.0f / 128.0f), 0, 1) : lamp ? 1.0f : 0.90f);
+    }
+    if (start) for (UINT i = 0; i < count; ++i) if (v[i].reserved == 1u) v[i].reserved = 0;
+    if (start) prop_lamps_again(entry, lists, v, count, sets);
+}
 /* Is a triangle metal? ref: of the scenery, whose materials are known; 0: a thing of its own. */
 static BOOL prop_takes(const RtScnObjRef *ref, UINT slot, UINT sets, const LitVertex *const *c, const WORD *v) {
+    if (!ref && prop_screen && (slot + 1u == sets || prop_panel(slot, (c[0]->u + c[1]->u + c[2]->u) * (1.0f / 3.0f), (c[0]->v + c[1]->v + c[2]->v) * (1.0f / 3.0f)))) return FALSE;
     if (slot + 1u == sets) return !ref && ship_icon_handle != 0; /* a plain colour: on scenery, a lamp */
     if (!ship_metal_ready(slot)) return FALSE;
     float lo[2] = {1, 1}, hi[2] = {0, 0}, u = 0, w = 0;
@@ -77,7 +144,11 @@ static int prop_metal_draw(int before, const BYTE *object, const RtScnObjRef *re
     if (prop_frame != ui_present_serial + 1u) { prop_frame = ui_present_serial + 1u; prop_drawn = 0; }
     if (prop_drawn >= PROP_MOST) return 0;
     BYTE *entry = render_entries + before * 96;
+    char name[20];
+    copy((BYTE *)name, object, 16); name[16] = 0;
+    prop_screen = !ref && p->rt_screens > 0 && rt_ci_has(name, "screen");
     const ShipMesh *m = ship_mesh_prop(object, verts, count, ref, FALSE);
+    prop_screen = FALSE;
     if (!m || !ship_mesh_pages(m)) return 0;
     ShipLight lights[2];
     ShipShade s;
@@ -88,7 +159,8 @@ static int prop_metal_draw(int before, const BYTE *object, const RtScnObjRef *re
     RtVec3 away = rv3_mul(ship_to_world(&s, rv3(m->mid.x * x[0] + m->mid.y * x[4] + m->mid.z * x[8] + x[12], m->mid.x * x[1] + m->mid.y * x[5] + m->mid.z * x[9] + x[13],
                                                 m->mid.x * x[2] + m->mid.y * x[6] + m->mid.z * x[10] + x[14] - s.eye_z)), 4096.0f);
     float d = light_sqrt(rv3_dot(away, away)), size = m->radius * 4096.0f;
-    if (d - size > PROP_FAR + size * 4.0f) return 0;
+    if (d - size > PROP_FAR) return 0;
+    if (d > size * 3.0f && rv3_dot(track_ahead, track_ahead) > 0.5f && rv3_dot(away, track_ahead) < d * 0.30f - size * 1.5f) return 1; /* it is not seen: as it is */
     RtVec3 from = rv3_add(rv3_add(eye, away), rv3(0, size * 0.3f < 120.0f ? size * 0.3f : 120.0f, 0)), lamp_dir[6];
     float lamp[6][3];
     BOOL night = p->rt_mode == SCENE_RT_NIGHT_LOCAL;

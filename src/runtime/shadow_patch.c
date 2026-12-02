@@ -21,13 +21,158 @@ static ShadowList shadow_lists[23];
 static DWORD shadow_draws;
 static volatile LONG shadow_material_batches;
 static BYTE shadow_render_ships[15*240];
+static float refresh_alpha;
+static float ship_current[15][3];
 
+/* Under a sun a ship's shadow is where the sun throws it, darker and with a sharper edge; where
+ * the sun does not come it is what the hull keeps from the sky, straight below, as it always was.
+ * The game's quads lie on the track, under the hull: from there its height is known. */
+static float lb_sun_spark(void);
+static float ship_sun[15];
+static BOOL ship_sun_dir(float *toward,float *share);
+static float ship_sun_seen(int ship);
+typedef struct SunShadow {float seen;} SunShadow;
+static SunShadow sun_shadow_of(int ship) { /* in the sun a ship's shadow is darker, and its edge sharper; where it is stays */
+    SunShadow s={0};
+    float d[3],share;
+    if(ship<0 || !refresh_race || !ship_sun_dir(d,&share))return s;
+    s.seen=ship_sun_seen(ship)*share;
+    if(s.seen<=0.004f)s.seen=0;
+    return s;
+}
+/* The game lays a ship's shadow on the plane of the piece of road it is on, with the ship as the
+ * physics has it, thirty times a second, in whole units: it jumped forward at each tick, and from
+ * plane to plane. It is laid here as the hull is drawn, between the planes of the pieces it was on
+ * at the last two ticks as far as it is between those ticks. Where it is, is all the game's. */
+static float refresh_frame_delta; /* refresh_patch.c */
+static float ship_ease(float time) { float k=refresh_frame_delta/time; return k<=0?0:k/(1.0f+k); } /* the same at any rate */
+static int shadow_quad_ship[15];
+static UINT shadow_quads;
+static const BYTE *ship_section_previous[15],*ship_section_current[15];
+static BOOL refresh_ship_pose(int ship,float *position,float *nose,float *wing);
+static void refresh_ship_delta(int ship,float *delta);
+static BOOL shadow_plane(const BYTE *section,float *at,float *n) { /* its first face of road, as DrawShadow takes it */
+    const BYTE *track=*(const BYTE *const *)(game+0x65f794);
+    if(!section || !track || !*(const BYTE *const *)(track+0xc) || !*(const BYTE *const *)(track+0x10))return FALSE;
+    const BYTE *face=*(const BYTE *const *)(track+0x10)+(UINT)(*(const SHORT *)(section+0x8e))*20u;
+    for(UINT k=0;k<64 && !(face[0xf]&1);++k)face+=20;
+    if(!(face[0xf]&1))return FALSE;
+    const LONG *point=(const LONG *)(*(const BYTE *const *)(track+0xc)+(UINT)(*(const SHORT *)face)*16u);
+    float l=0;
+    for(UINT q=0;q<3;++q){at[q]=(float)point[q];n[q]=(float)*(const SHORT *)(face+8+q*2);l+=n[q]*n[q];}
+    if(l<1.0f)return FALSE;
+    l=1.0f/light_sqrt(l);for(UINT q=0;q<3;++q)n[q]*=l; /* (as the game's sums do) */
+    return TRUE;
+}
+static void shadow_on_plane(const float *corner,const float *at,const float *n,float *to) {
+    float d=(corner[0]-at[0])*n[0]+(corner[1]-at[1])*n[1]+(corner[2]-at[2])*n[2];
+    for(UINT q=0;q<3;++q)to[q]=corner[q]-n[q]*d;
+}
+/* Where the road is over the plane (a bank, a hump) it hid the shadow: there it lies on the road.
+ * Nine points to a quad; how far each is lifted, along the plane's normal (light_bake.c). */
+static float ship_shadow_rise(const float *at,const float *up);
+#define SHADOW_POINTS 9u
+static LitVertex shadow_laid[15u*SHADOW_POINTS*SHADOW_LAYERS];
+static ShadowTriangle shadow_laid_triangles[15u*8u*SHADOW_LAYERS];
+static float shadow_grid[15][SHADOW_POINTS][3]; /* as the game has its axes, before the eye */
+static float shadow_up[15][3];
+/* The four corners of a ship's, as the game makes them, where they are now. */
+static BOOL shadow_corners(int ship,const LONG *eye,LitVertex *quad,float (*grid)[3],float *up) {
+    float unused[3],nose[3],wing[3],delta[3],at[2][3],n[2][3];
+    if(ship<0 || ship>=15 || !refresh_ship_pose(ship,unused,nose,wing))return FALSE;
+    if(!shadow_plane(ship_section_previous[ship],at[0],n[0]) || !shadow_plane(ship_section_current[ship],at[1],n[1]))return FALSE;
+    refresh_ship_delta(ship,delta);
+    static const float along[4][2]={{1,-1},{1,1},{-1,-1},{-1,1}}; /* nose and wing: the game's order */
+    float lie=0;
+    for(UINT i=0;i<3;++i){up[i]=n[0][i]+(n[1][i]-n[0][i])*refresh_alpha;lie+=up[i]*(ship_current[ship][i]+delta[i]-at[1][i]);}
+    if(lie<0)for(UINT i=0;i<3;++i)up[i]=-up[i]; /* toward the ship */
+    for(UINT k=0;k<4;++k) {
+        float c[3],p[3],q[3];
+        for(UINT i=0;i<3;++i)c[i]=ship_current[ship][i]+delta[i]+along[k][0]*nose[i]*0.125f+along[k][1]*wing[i]*0.0625f;
+        shadow_on_plane(c,at[0],n[0],p);shadow_on_plane(c,at[1],n[1],q);
+        for(UINT i=0;i<3;++i)p[i]+=(q[i]-p[i])*refresh_alpha;
+        for(UINT i=0;i<3;++i)grid[k==0?0:(k==1?2:(k==2?6:8))][i]=p[i];
+        quad[k].x=(p[0]+(float)eye[0])*(1.0f/4096.0f);
+        quad[k].y=(p[1]+(float)eye[1])*(1.0f/4096.0f)-0.005f; /* (the game's, over the road) */
+        quad[k].z=(p[2]+(float)eye[2])*(1.0f/4096.0f);
+    }
+    for(UINT i=0;i<3;++i) {
+        grid[1][i]=0.5f*(grid[0][i]+grid[2][i]);grid[7][i]=0.5f*(grid[6][i]+grid[8][i]);
+        grid[3][i]=0.5f*(grid[0][i]+grid[6][i]);grid[5][i]=0.5f*(grid[2][i]+grid[8][i]);grid[4][i]=0.5f*(grid[3][i]+grid[5][i]);
+    }
+    return TRUE;
+}
+/* Its quads, of nine points each, in twelve layers; FALSE: as the game has them. */
+static BOOL shadow_on_road(void **vertices,int *count,void **triangles,const LitVertex *input,const BOOL *grid,const LONG *eye,const SunShadow *sun) {
+    const ShadowList *lists=*triangles;
+    UINT quads=(UINT)*count/4u,laid=0,made=0,points=quads*SHADOW_POINTS;
+    for(UINT layer=0;layer<SHADOW_LAYERS;++layer)for(UINT q=0;q<quads;++q) {
+        const LitVertex *in=input+q*4;
+        float p[SHADOW_POINTS][3],c[3]={0,0,0},scale=1+shadow_expansion*(1.0f-0.15f*sun[q].seen)*layer/(SHADOW_LAYERS-1);
+        UINT alpha=shadow_alpha+(UINT)(0.35f*(float)shadow_alpha*sun[q].seen+((float)(layer*5u%SHADOW_LAYERS)+0.5f)/SHADOW_LAYERS);
+        for(UINT i=0;i<SHADOW_POINTS;++i) {
+            float s=(float)(i%3)*0.5f,t=(float)(i/3)*0.5f;
+            if(grid[q]) {
+                p[i][0]=(shadow_grid[q][i][0]+(float)eye[0])*(1.0f/4096.0f);
+                p[i][1]=(shadow_grid[q][i][1]+(float)eye[1])*(1.0f/4096.0f)-0.005f;
+                p[i][2]=(shadow_grid[q][i][2]+(float)eye[2])*(1.0f/4096.0f);
+            } else {
+                p[i][0]=(in[0].x*(1-s)+in[1].x*s)*(1-t)+(in[2].x*(1-s)+in[3].x*s)*t;
+                p[i][1]=(in[0].y*(1-s)+in[1].y*s)*(1-t)+(in[2].y*(1-s)+in[3].y*s)*t;
+                p[i][2]=(in[0].z*(1-s)+in[1].z*s)*(1-t)+(in[2].z*(1-s)+in[3].z*s)*t;
+            }
+            for(UINT a=0;a<3;++a)c[a]+=p[i][a]*(1.0f/SHADOW_POINTS);
+        }
+        for(UINT i=0;i<SHADOW_POINTS;++i) {
+            LitVertex *v=shadow_laid+laid++;
+            float s=(float)(i%3)*0.5f,t=(float)(i/3)*0.5f;
+            *v=in[0];
+            v->x=c[0]+(p[i][0]-c[0])*scale;v->y=c[1]+(p[i][1]-c[1])*scale;v->z=c[2]+(p[i][2]-c[2])*scale;
+            v->u=(in[0].u*(1-s)+in[1].u*s)*(1-t)+(in[2].u*(1-s)+in[3].u*s)*t;
+            v->v=(in[0].v*(1-s)+in[1].v*s)*(1-t)+(in[2].v*(1-s)+in[3].v*s)*t;
+            v->color=(v->color&0xffffff)|((alpha>255u?255u:alpha)<<24);
+        }
+    }
+    for(UINT material=0;material<23;++material) {
+        UINT done=0;
+        shadow_lists[material].triangles=shadow_laid_triangles+made;
+        for(UINT n=0;n<lists[material].count;++n) {
+            const ShadowTriangle *t=lists[material].triangles+n;
+            UINT q=t->a/4u;
+            if(q>=quads || t->b/4u!=q || t->c/4u!=q)return FALSE;
+            if(done&1u<<q)continue;
+            done|=1u<<q;
+            for(UINT layer=0;layer<SHADOW_LAYERS;++layer)for(UINT cell=0;cell<4;++cell) {
+                WORD o=(WORD)(layer*points+q*SHADOW_POINTS+(cell>>1)*3u+(cell&1u));
+                shadow_laid_triangles[made++]=(ShadowTriangle){o,(WORD)(o+1u),(WORD)(o+4u),t->flags};
+                shadow_laid_triangles[made++]=(ShadowTriangle){o,(WORD)(o+4u),(WORD)(o+3u),t->flags};
+            }
+        }
+        shadow_lists[material].count=(UINT)(shadow_laid_triangles+made-shadow_lists[material].triangles);
+    }
+    *vertices=shadow_laid;*triangles=shadow_lists;*count=(int)laid;
+    ++shadow_draws;return TRUE;
+}
 static BOOL soften_shadow(void **vertices,int *count,void **triangles) {
     if(!shadows_active || !shadow_depth || *count<=0 || *count>60 || (*count%4))return FALSE;
     LitVertex *input=*vertices;ShadowList *lists=*triangles;
     if(!input || !lists)return FALSE;
+    static LitVertex laid[SHADOW_MAX_VERTICES];
+    const BYTE *const *lens=*(const BYTE *const *const *)(game+0x665110),*eye=lens?*lens:0;
+    BOOL ours=eye && refresh_race && (UINT)*count==shadow_quads*4u,grid[15]={0},rises=FALSE;
+    if(ours) {
+        copy((BYTE *)laid,(const BYTE *)input,(UINT)*count*sizeof(LitVertex));
+        for(UINT q=0;q<shadow_quads;++q)if(shadow_corners(shadow_quad_ship[q],(const LONG *)(eye+0x14),laid+q*4,shadow_grid[q],shadow_up[q])) { /* (one that cannot be is the game's) */
+            for(UINT i=0;i<SHADOW_POINTS;++i) {
+                float rise=ship_shadow_rise(shadow_grid[q][i],shadow_up[q]);
+                for(UINT a=0;a<3;++a)shadow_grid[q][i][a]+=shadow_up[q][a]*rise;
+                rises|=rise>0;
+            }
+            grid[q]=TRUE;
+        }
+        input=laid;
+    }
     for(UINT material=0;material<23;++material) {
-        if(lists[material].count>30)return FALSE;
         shadow_lists[material].count=lists[material].count*SHADOW_LAYERS;
         shadow_lists[material].triangles=shadow_triangles[material];
         for(UINT layer=0;layer<SHADOW_LAYERS;++layer)
@@ -38,16 +183,20 @@ static BOOL soften_shadow(void **vertices,int *count,void **triangles) {
                 shadow_triangles[material][layer*lists[material].count+n]=triangle;
             }
     }
+    SunShadow sun[SHADOW_MAX_VERTICES/4];
+    for(int quad=0;quad<*count;quad+=4)sun[quad/4]=sun_shadow_of((UINT)quad/4u<shadow_quads && (UINT)*count==shadow_quads*4u?shadow_quad_ship[quad/4]:-1);
+    if(ours && rises && shadow_on_road(vertices,count,triangles,input,grid,(const LONG *)(eye+0x14),sun))return TRUE;
     for(UINT layer=0;layer<SHADOW_LAYERS;++layer) {
-        float scale=1+shadow_expansion*layer/(SHADOW_LAYERS-1);
         for(int quad=0;quad<*count;quad+=4) {
-            float x=0,y=0,z=0;
+            const SunShadow *s=sun+quad/4;
+            float x=0,y=0,z=0,scale=1+shadow_expansion*(1.0f-0.15f*s->seen)*layer/(SHADOW_LAYERS-1);
+            UINT alpha=shadow_alpha+(UINT)(0.35f*(float)shadow_alpha*s->seen+((float)(layer*5u%SHADOW_LAYERS)+0.5f)/SHADOW_LAYERS); /* (what is less than one step, in some of them) */
             for(UINT c=0;c<4;++c) {x+=input[quad+c].x;y+=input[quad+c].y;z+=input[quad+c].z;}
             x*=0.25f;y*=0.25f;z*=0.25f;
             for(UINT c=0;c<4;++c) {
                 LitVertex v=input[quad+c];
                 v.x=x+(v.x-x)*scale;v.y=y+(v.y-y)*scale;v.z=z+(v.z-z)*scale;
-                v.color=(v.color&0xffffff)|(shadow_alpha<<24);
+                v.color=(v.color&0xffffff)|(alpha<<24);
                 shadow_vertices[layer*(*count)+quad+c]=v;
             }
         }
@@ -70,6 +219,15 @@ static void __cdecl draw_shadow(void *shapes,void *ships) {
             for(UINT axis=0;axis<3;++axis)position[axis]+=(LONG)delta[axis];
         }
         render_ships=shadow_render_ships;
+    }
+    /* Whose shadows the game draws, as it tells, and in that order. */
+    shadow_quads=0;
+    if(refresh_active && refresh_race && ships)for(UINT ship=0;ship<15;++ship) {
+        const BYTE *s=(const BYTE *)ships+ship*240,*now=*(const BYTE *const *)(s+4),*next=*(const BYTE *const *)(s+8);
+        DWORD flags=*(const DWORD *)(s+12);
+        if(!now || !next || (*(const DWORD *)(game+0x65c364)==1 && *(const SHORT *)(game+0x664820)==(SHORT)ship))continue;
+        if((flags&0x400) || !(flags&0x200) || (game[0x8e670+ship*2]&0x10) || ((next[0x96]&1) && !(now[0x96]&1)) || (*(const WORD *)(s+0xac)&0x8080))continue;
+        shadow_quad_ship[shadow_quads++]=(int)ship;
     }
     ++shadow_depth;old_draw_shadow(shapes,render_ships);--shadow_depth;
 }
@@ -97,7 +255,7 @@ static BYTE tag_kind(DWORD tag) {
     case TRAIL_VERTEX_TAG:return KIND_TRAIL;
     case SKY_VERTEX_TAG:return KIND_SKY;
     case SPRITE_VERTEX_TAG:return KIND_SPRITE;
-    case PS1_ADD_VERTEX_TAG:return 7;
+    case PS1_ADD_VERTEX_TAG:case SCENE_PAST_TAG:return 7;
     case PS1_SUB_VERTEX_TAG:return 8;
     case SHIP_MIRROR_TAG:return 9;
     case SHIP_GLEAM_TAG:return 10;
@@ -120,6 +278,8 @@ static BYTE tag_kind(DWORD tag) {
     case RING_TAG:return KIND_RING;
     case RING_LIT_TAG:return KIND_RING_LIT;
     case SCENE_MIRROR_TAG:return KIND_SHEEN;
+    case SCENE_GRAIN_TAG:return KIND_GRAIN;
+    case SCENE_COAT_TAG:return KIND_COAT;
     case SCENE_LAMP_TAG:return KIND_LAMP;
     case SHIP_BUMP_TAG:return KIND_BUMP;
     case SHIP_DENT_TAG:return KIND_DENT;
@@ -267,7 +427,18 @@ static UINT effect_rewrite_failed(void){InterlockedIncrement(&effect_rewrite_fai
 #define LAYER_RANKS 13u
 static const BYTE layer_rank[KIND_OVER+1]={ /* from 1; 0: of no known order */
     [KIND_NONE]=1,[KIND_MIRROR]=2,[KIND_MIRROR2]=3,[KIND_CLOUD]=4,[KIND_GLOSS]=5,[KIND_OVER]=6,
-    [KIND_LIGHT]=7,[KIND_DAMP]=8,[KIND_SHEEN]=9,[KIND_LAMP]=10,[KIND_RAIL]=11,[KIND_DENT]=12,[KIND_BUMP]=13}; /* as they are queued: track_plan_order, and scenery after it */
+    [KIND_LIGHT]=7,[KIND_DAMP]=8,[KIND_GRAIN]=8,[KIND_COAT]=9,[KIND_SHEEN]=9,[KIND_LAMP]=10,[KIND_RAIL]=11,[KIND_DENT]=12,[KIND_BUMP]=13}; /* as they are queued: track_plan_order, and scenery after it */
+/* Flames, sparks and trails, for their glow (bloom.c): as bright as they are painted. */
+static BOOL glow_wanted;
+static void glow_add(const LitVertex *a,const LitVertex *b,const LitVertex *c,const float *m,float level); /* rt_lighting.c */
+static void glow_triangles(const BYTE *triangles,UINT n,const BYTE *vertices,UINT count,UINT kind) {
+    for(UINT i=0;i<n;++i) {
+        const WORD *t=(const WORD *)(triangles+i*8);UINT top=0;
+        if(t[0]>=count || t[1]>=count || t[2]>=count || ((const LitVertex *)(vertices+t[0]*32))->reserved==SCENE_PAST_TAG)continue;
+        for(UINT k=0;k<3;++k){DWORD c=((const LitVertex *)(vertices+t[k]*32))->color;for(UINT b=0;b<24;b+=8)if((c>>b&255u)>top)top=c>>b&255u;}
+        glow_add((const LitVertex *)(vertices+t[0]*32),(const LitVertex *)(vertices+t[1]*32),(const LitVertex *)(vertices+t[2]*32),0,(float)top*(kind==14?0.45f:0.65f)*(1.0f/255.0f));
+    }
+}
 /* The list by layers, or 0 when it is so already, or must not be. */
 static const BYTE *group_layers(const BYTE *triangles,UINT n,const BYTE *vertices,UINT count) {
     UINT at[LAYER_RANKS+1],last=0;BOOL turns=FALSE;
@@ -366,6 +537,7 @@ static UINT rewrite_effect_material_ps1(const BYTE *input,UINT length,BYTE *outp
                     }
                     touched=TRUE;first=last;continue;
                 }
+                if(glow_wanted && !screen && (kind==KIND_TRAIL || kind==KIND_SPRITE || kind==7 || kind==14))glow_triangles(list+first*8,last-first,vertices,vertex_count,kind);
                 if(kind==14){
                     /* Light in the air: colours alone, screened. */
                     UINT run=(last-first)*8;
@@ -386,6 +558,17 @@ static UINT rewrite_effect_material_ps1(const BYTE *input,UINT length,BYTE *outp
                     output[written]=3;output[written+1]=8;*(WORD *)(output+written+2)=(WORD)(last-first);
                     copy(output+written+4,triangle,run);written+=4+run;
                     if(!ship_filter(output,&written,capacity,filter,TRUE,FALSE))return effect_rewrite_failed();
+                    touched=TRUE;first=last;continue;
+                }
+                if(kind==KIND_GRAIN || (kind==KIND_COAT && !screen)){
+                    UINT run=(last-first)*8;DWORD own=kind==KIND_COAT?coat_handle:grain_handle;
+                    if(own){
+                        if(!ps1_texture_state(output,&written,capacity,own) || !ship_filter(output,&written,capacity,6,FALSE,FALSE) ||
+                           !emit_material(output,&written,capacity,effective,kind==KIND_COAT?light_screen_values:scene_light_values) || written+4+run>capacity)return effect_rewrite_failed();
+                        output[written]=3;output[written+1]=8;*(WORD *)(output+written+2)=(WORD)(last-first);
+                        copy(output+written+4,triangle,run);written+=4+run;
+                        if(!ship_filter(output,&written,capacity,filter,FALSE,FALSE) || !ps1_texture_state(output,&written,capacity,texture))return effect_rewrite_failed();
+                    }
                     touched=TRUE;first=last;continue;
                 }
                 if(kind>=KIND_LIGHT && kind<=KIND_RING_LIT){
@@ -499,18 +682,18 @@ static void __cdecl finish_transform(void) {
     BYTE fading=game[0x519290];BOOL flashed=FALSE;UINT was=profile_phase;
     UINT index=*(UINT *)(game+0x8f8dc);
     Finishing f={*(BYTE **)(game+0x53f190),*(BYTE **)(game+0x53f1a0),*(BYTE **)(game+0x631d54),*(UINT *)(game+0xc8610),*(UINT *)(game+0x631d50)};
-    profile_phase=6;
+    profile_into(6);
     if(f.buffer && f.start && f.end>=f.start && f.start>=f.buffer && f.end<f.buffer+f.size && f.count<=(UINT)(f.start-f.buffer)/32) {
         FinishHow how={shadows_active?((DWORD *)(game+0xc7910))[15]:0,shadows_active?((DWORD *)(game+0xc7910))[16]:0,
             scene_lighting_wanted(),fading && *(DWORD *)(game+0x8ace0),layers_grouped};
         /* (the game's own sums, of a fade, are done to what it transforms) */
-        if((!fading || how.flash) && tl_defer(&f,&how)){profile_phase=was;return;}
+        if((!fading || how.flash) && tl_defer(&f,&how)){profile_into(was);return;}
         finish_chain(&f,&how);
         layers_grouped=how.grouped;
         *(BYTE **)(game+0x631d54)=f.end;*(UINT *)(game+0x631d50)=f.count;
         flashed=how.flash;
     }
-    profile_phase=was;
+    profile_into(was);
     if(flashed)game[0x519290]=0;
     old_finish_transform();
     if(flashed)game[0x519290]=fading;

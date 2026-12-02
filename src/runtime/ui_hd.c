@@ -102,6 +102,7 @@ static void ui_hd_presented(void) {
     board_advert_present();
 }
 static void ui_hd_release(UiHdPage *page) {
+    warm_gone(page->handle);
     ui_hd_retire((IUnknown *)page->texture);
     ui_hd_retire((IUnknown *)page->surface);
     page->texture=0;page->surface=0;page->handle=0;page->width=0;
@@ -144,7 +145,7 @@ static BOOL ui_hd_upload(const BYTE *pixels,UINT width,UINT height,UiHdPage *pag
             }
             if(hr>=0)hr=page->surface->lpVtbl->QueryInterface(page->surface,&ui_hd_texture_iid,(void **)&page->texture);
             if(hr>=0 && page->texture)hr=page->texture->lpVtbl->GetHandle(page->texture,device,&page->handle);
-            if(hr>=0 && page->handle)page->width=width;
+            if(hr>=0 && page->handle){page->width=width;warm_made(page->handle);}
             else hr=E_FAIL;
         }
     }
@@ -166,28 +167,41 @@ static BYTE *ui_hd_join_logo(const BYTE *atlas,UINT size,UINT *width,UINT *heigh
     }
     return joined;
 }
-typedef struct UiHdShade {const BYTE *src;BYTE *dst;UINT width;float sat;} UiHdShade;
+/* Colours by how much light there is, as the eye has them: full in the light, paler in half
+ * shade and paler still in shade. With the curve (rt_sat) what is coloured gains in the light, and
+ * loses less in the shade; with rt_sat_hold the strongest are held back, the more so the darker. */
+static float ui_sat_curve,ui_sat_hold; /* the track's: 0, the same for all colours; to 1 */
+enum {UI_SAT_LIGHT=0,UI_SAT_SHADE=1,UI_SAT_HALF=2};
+typedef struct UiHdShade {const BYTE *src;BYTE *dst;UINT width;float k[3];} UiHdShade;
+static void ui_sat_gain(UINT level,float *k) {
+    static const float flat[3]={1.0f,0.82f,0.91f},more[3][3]={{0.15f,0.06f,-0.12f},{0.08f,0.02f,-0.06f},{0.11f,0.04f,-0.09f}},hold[3]={0.14f,0.20f,0.17f};
+    for(UINT i=0;i<3;++i)k[i]=(i?0.0f:flat[level])+more[level][i]*ui_sat_curve-(i==2?hold[level]*ui_sat_hold:0.0f);
+}
 static void ui_hd_shade_row(UINT row,void *arg) {
     const UiHdShade *w=(const UiHdShade *)arg;
     const __m128i low=_mm_set1_epi32(255),alpha=_mm_set1_epi32((int)0xff000000u);
-    const __m128 top=_mm_set1_ps(255.0f),half=_mm_set1_ps(0.5f),sat=_mm_set1_ps(w->sat);
+    const __m128 top=_mm_set1_ps(255.0f),half=_mm_set1_ps(0.5f),k0=_mm_set1_ps(w->k[0]),k1=_mm_set1_ps(w->k[1]),k2=_mm_set1_ps(w->k[2]);
     const BYTE *src=w->src+row*w->width*4;BYTE *dst=w->dst+row*w->width*4;
     for(UINT x=0;x<w->width;x+=4) { /* D3D 32-bit BGRA */
         __m128i c=_mm_loadu_si128((const __m128i *)(src+x*4)),out=_mm_and_si128(c,alpha);
         __m128 r=_mm_cvtepi32_ps(_mm_and_si128(_mm_srli_epi32(c,16),low)),g=_mm_cvtepi32_ps(_mm_and_si128(_mm_srli_epi32(c,8),low)),b=_mm_cvtepi32_ps(_mm_and_si128(c,low));
         __m128 y=_mm_add_ps(_mm_add_ps(_mm_mul_ps(_mm_set1_ps(0.299f),r),_mm_mul_ps(_mm_set1_ps(0.587f),g)),_mm_mul_ps(_mm_set1_ps(0.114f),b));
+        __m128 most=_mm_max_ps(_mm_max_ps(r,g),b),least=_mm_min_ps(_mm_min_ps(r,g),b),own=_mm_mul_ps(_mm_sub_ps(most,least),_mm_rcp_ps(_mm_max_ps(most,_mm_set1_ps(1.0f))));
+        __m128 sat=_mm_add_ps(k0,_mm_mul_ps(own,_mm_add_ps(k1,_mm_mul_ps(own,k2))));
         r=_mm_add_ps(y,_mm_mul_ps(sat,_mm_sub_ps(r,y)));g=_mm_add_ps(y,_mm_mul_ps(sat,_mm_sub_ps(g,y)));b=_mm_add_ps(y,_mm_mul_ps(sat,_mm_sub_ps(b,y)));
         r=_mm_add_ps(_mm_max_ps(_mm_min_ps(r,top),_mm_setzero_ps()),half);g=_mm_add_ps(_mm_max_ps(_mm_min_ps(g,top),_mm_setzero_ps()),half);b=_mm_add_ps(_mm_max_ps(_mm_min_ps(b,top),_mm_setzero_ps()),half);
         out=_mm_or_si128(out,_mm_or_si128(_mm_slli_epi32(_mm_cvttps_epi32(r),16),_mm_or_si128(_mm_slli_epi32(_mm_cvttps_epi32(g),8),_mm_cvttps_epi32(b))));
         _mm_storeu_si128((__m128i *)(dst+x*4),out);
     }
 }
-static void ui_hd_scale_saturation(const BYTE *src,BYTE *dst,UINT width,float sat) { /* a page, width a multiple of 4 */
-    UiHdShade w={src,dst,width,sat};
-    work_run(ui_hd_shade_row,&w,width,64);
+static void ui_hd_saturate(const BYTE *src,BYTE *dst,UINT width,UINT rows,UINT level) { /* width a multiple of 4 */
+    UiHdShade w={src,dst,width,{0,0,0}};
+    ui_sat_gain(level,w.k);
+    work_run(ui_hd_shade_row,&w,rows,64);
 }
 static void ship_page_loaded(UINT slot,const char *filename,UINT page,UINT pages);
 static void ship_page_fallback(UINT slot);
+static UINT track_page_slot(const char *filename);
 static BOOL ship_paint_sheet(const char *filename,UINT page);
 static BOOL ship_icon_sheet(const char *filename);
 #define SHIP_NO_PAINT 0xffu /* a sheet without ships on it */
@@ -222,7 +236,11 @@ static BOOL ui_hd_load(UINT slot,const char *filename,UINT index,UINT pages,BOOL
     mat_lamp_build(slot,filename,index,pixels,width);
     track_relief_build(slot,filename,index,pixels,width);
     if(startup_name(filename,"testmenu.tga"))ui_hd_measure_frame(pixels,width,index,&page->frame_art);
-    BOOL ok=ui_hd_upload(pixels,width,width,page);
+    UINT of=track_page_slot(filename);
+    if(of){ui_sat_curve=scene_profiles[of].rt_sat;ui_sat_hold=scene_profiles[of].rt_sat_hold;}
+    BYTE *lively=of && (ui_sat_curve>0 || ui_sat_hold>0) && !ship_paint_sheet(filename,index)?VirtualAlloc(0,width*width*4,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE):0;
+    if(lively)ui_hd_saturate(pixels,lively,width,width,UI_SAT_LIGHT);
+    BOOL ok=ui_hd_upload(lively?lively:pixels,width,width,page);
     if(ok && ship_paint_sheet(filename,index))ship_metal_build(slot,index,pixels,width);
     else if(ok && ship_icon_sheet(filename))ship_metal_build(slot,SHIP_NO_PAINT,pixels,width);
     else if(ok && prop_page(filename,index))prop_page_build(slot,pixels,width);
@@ -232,15 +250,16 @@ static BOOL ui_hd_load(UINT slot,const char *filename,UINT index,UINT pages,BOOL
         if(width<=2048 && scene_any_dynamic_sat()) {
             BYTE *variant=VirtualAlloc(0,width*width*4,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
             if(variant) {
-                ui_hd_scale_saturation(pixels,variant,width,0.82f);
+                ui_hd_saturate(pixels,variant,width,width,UI_SAT_SHADE);
                 if(ui_hd_upload(variant,width,width,shade))shade->world=TRUE;
-                ui_hd_scale_saturation(pixels,variant,width,0.91f);
+                ui_hd_saturate(pixels,variant,width,width,UI_SAT_HALF);
                 if(ui_hd_upload(variant,width,width,sun))sun->world=TRUE;
                 VirtualFree(variant,0,MEM_RELEASE);
             }
         }
-        for(UINT i=0;i<width*width;++i)pixels[i*4+3]=255;
-        ok=ui_hd_upload(pixels,width,width,opaque);opaque->world=TRUE;
+        BYTE *whole=lively?lively:pixels;
+        for(UINT i=0;i<width*width;++i)whole[i*4+3]=255;
+        ok=ui_hd_upload(whole,width,width,opaque);opaque->world=TRUE;
         if(!ok){ui_hd_release(page);ui_hd_release(opaque);ui_hd_release(shade);ui_hd_release(sun);}
     }
     if(ok && startup_name(filename,"hud2.tga"))page->hud_coverage=hud_coverage_create(pixels,width);
@@ -251,6 +270,7 @@ static BOOL ui_hd_load(UINT slot,const char *filename,UINT index,UINT pages,BOOL
             wo_render_event("ui_hd_joined_logo",ui_hd_logo.handle!=0);
         }
     }
+    if(lively)VirtualFree(lively,0,MEM_RELEASE);
     VirtualFree(pixels,0,MEM_RELEASE);return ok;
 }
 static void ui_hd_commit_page(UINT slot,const UiHdPage *fresh) {
@@ -276,6 +296,8 @@ static void __cdecl ui_native_load(int unused,const char *filename,SHORT first,S
         ui_hd_release(ui_hd_opaque_pages+(UINT)first+i);ui_hd_opaque_pages[(UINT)first+i]=opaque;
         ui_hd_release(ui_hd_shade_pages+(UINT)first+i);ui_hd_shade_pages[(UINT)first+i]=shade;
         ui_hd_release(ui_hd_sun_pages+(UINT)first+i);ui_hd_sun_pages[(UINT)first+i]=sun;
+        if((int)i==cycled)palette_cycle_make((UINT)first+i);
+        if((int)i==advert)board_advert_make((UINT)first+i);
     }
     IDirect3DDevice *device=*(IDirect3DDevice **)(game+0xc8d10);
     if(loaded && device)ui_hd_capture_states(device);
@@ -458,6 +480,7 @@ static __attribute__((noinline)) UINT ui_hd_rewrite(const BYTE *input,UINT lengt
                         ++tc[tier];
                     }
                     DWORD th[3]={handle,ui_hd_shade_pages[slot].handle,ui_hd_sun_pages[slot].handle};
+                    for(UINT t=0;t<3;++t)if(tc[t])turn_drawn(slot,t?t+1:0,ui_present_serial);
                     if(tc[0]==count) {
                         if(bytes>capacity-written)return 0;
                         copy(out+written,input+offset,bytes);written+=bytes;
@@ -488,6 +511,7 @@ static __attribute__((noinline)) UINT ui_hd_rewrite(const BYTE *input,UINT lengt
                         if(current!=handle && !ui_hd_texture(out,&written,capacity,handle))return 0;
                     }
                 } else if(dyn_sat) {
+                    for(UINT t=0;t<4;++t)turn_drawn(slot,t,ui_present_serial);
                     DWORD current=handle;
                     for(UINT first=0;first<count;) {
                         UINT tier=ui_hd_world_sat_tier(input+offset+4+first*8,vertices,vertex_count);
@@ -502,6 +526,7 @@ static __attribute__((noinline)) UINT ui_hd_rewrite(const BYTE *input,UINT lengt
                     }
                     if(current!=handle && !ui_hd_texture(out,&written,capacity,handle))return 0;
                 } else {
+                    turn_drawn(slot,texture==handle?0:1,ui_present_serial);
                     if(texture!=handle && !ui_hd_texture(out,&written,capacity,texture))return 0;
                     if(bytes>capacity-written)return 0;copy(out+written,input+offset,bytes);written+=bytes;
                     if(texture!=handle && !ui_hd_texture(out,&written,capacity,handle))return 0;

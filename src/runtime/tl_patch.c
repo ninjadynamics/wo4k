@@ -175,6 +175,7 @@ static void tl_rooms(void) { /* once */
     tl_store = (BYTE *)rt_valloc(TL_STORE);
     tl_scratch_made = tl_store && scratch_ready();
     for (UINT i = 0; i < TL_AT_ONCE && tl_scratch_made; ++i) if (!(tl_scratch[i] = scratch_make())) tl_scratch_made = FALSE;
+    wo_render_event("tl_threads", tl_scratch_made ? 1u + scratch_slot : 0);
 }
 /* Once a frame, before its batches. */
 static void tl_prepare(void) {
@@ -213,7 +214,8 @@ static IDirect3DExecuteBuffer *tl_write(const BYTE *from, UINT points, UINT byte
     if (tl_buffers >= tl_buffers_made) {
         D3DEXECUTEBUFFERDESC make = {0};
         make.dwSize = sizeof(make);
-        make.dwFlags = D3DDEB_BUFSIZE;
+        make.dwFlags = D3DDEB_BUFSIZE | D3DDEB_CAPS;
+        make.dwCaps = D3DDEBCAPS_SYSTEMMEMORY;
         make.dwBufferSize = size;
         IDirect3DExecuteBuffer *b = 0;
         if (device->lpVtbl->CreateExecuteBuffer(device, &make, &b, 0) < 0 || !b) return 0;
@@ -325,7 +327,8 @@ static void tl_item(UINT i, void *arg) {
 static void tl_flush(void) {
     tl_view.ready = FALSE; /* (what comes after is not the world's) */
     if (!tl_jobs) return;
-    work_run_by(TL_AT_ONCE, tl_item, 0, tl_jobs, 1);
+    work_run_as(TRUE, TL_AT_ONCE, tl_item, 0, tl_jobs, 1);
+    profile_into(4); /* and closed */
     for (UINT i = 0; i < tl_jobs; ++i) {
         TlJob *j = tl_job + i;
         if (j->native) { tl_for_water((IDirect3DExecuteBuffer *)(UINT_PTR)distance_execute[j->index], distance_states[j->index], FALSE, j); continue; }

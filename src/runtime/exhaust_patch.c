@@ -8,6 +8,7 @@ typedef void (__cdecl *TrailFn)(void *,void *,int);
 static FlareFn old_draw_flare;
 static TrailFn old_draw_trail;
 static FinishFn old_finish_render;
+static UINT bloom_screen_at; /* bloom.c */
 static int flare_depth,trail_depth;
 static BOOL trail_hidden; /* a ship with a trail of light (ship_trail.c): of the native one only the star shows */
 static int flare_integer_x,flare_integer_y;
@@ -299,6 +300,7 @@ static void __cdecl __attribute__((noinline)) draw_flare(int x,int y,int distanc
 }
 static void __cdecl finish_render(void) {
     /* The screen pass follows the world's queue: its trails are drawn. */
+    if(bloom_screen_at==0xffffffffu)bloom_screen_at=*(UINT *)(game+0x8f8dc);
     clear_trail_marks();
     if(exhaust_active) {
         BYTE *start=*(BYTE **)(game+0x53f1a0),*end=*(BYTE **)(game+0x631d54);

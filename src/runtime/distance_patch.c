@@ -158,14 +158,14 @@ static void order_render_effects(UINT total) {
 }
 static void __cdecl render_queue(void) {
     if(!distance_active) {old_render_queue();return;}
-    profile_phase=5;
+    profile_into(5);
     UINT total=*(UINT *)(game+0x53f19c),start=0;
     BOOL ordered=(exhaust_active || sprites_active) && total<=DISTANCE_QUEUE_CAPACITY;
     if(ordered)order_render_effects(total);
     DWORD fade_before=*(DWORD *)(game+0x8b2d0);
     if(!tl_begun){tl_begun=TRUE;tl_prepare();} /* (the first of a frame's: the world's) */
     if(!total) {
-        retain_current_matrices();old_render_queue();have_matrices=TRUE;profile_phase=0;return;
+        retain_current_matrices();old_render_queue();have_matrices=TRUE;profile_into(0);return;
     }
     while(start<total) {
         UINT end=start,vertices=0,billboard_vertices=0,triangles[32];
@@ -208,9 +208,9 @@ static void __cdecl render_queue(void) {
         layers_grouped=FALSE;
         ++distance_batches;start=end;
     }
-    profile_phase=7;
+    profile_into(7);
     tl_flush(); /* all that was left open */
-    profile_phase=0;
+    profile_into(0);
     *(UINT *)(game+0x53f19c)=total;
 }
 static void __cdecl release_matrices(void) {

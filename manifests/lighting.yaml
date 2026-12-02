@@ -115,6 +115,9 @@ defaults:
 tracks:
   # TRACK01 — Talon's Reach
   talons_reach:
+    rt_board_gloss: 1.0
+    rt_screens: 1.0
+    rt_bloom: 0
     shadows: 65
     exposure: 1.72
     contrast: 1.00
@@ -134,13 +137,16 @@ tracks:
 
   # TRACK08 — Sagarmatha
   sagarmatha:
+    rt_board_gloss: 1.0
+    rt_screens: 1.0
+    rt_bloom: 0
     shadows: 80
     exposure: 1.78
     contrast: 1.00
     gamma: 0.86
-    sky_exposure: 1.95
+    sky_exposure: 2.35
     track_boost: 1.18
-    sun_dir: [0.64, 0.60, 0.48]
+    sun_dir: [0.612, 0.707, 0.354]
     sun_strength: 0.42
     sky_strength: 0.22
     shadow_depth: 0.82
@@ -164,13 +170,17 @@ tracks:
 
   # TRACK13 — Valparaiso
   valparaiso:
+    rt_board_gloss: 1.0
+    rt_screens: 1.0
+    rt_bloom: 0
+    rt_sat_hold: 1.0
     shadows: 95
     exposure: 1.78
     contrast: 1.00
     gamma: 0.84
     sky_exposure: 2.15
     track_boost: 1.15
-    sun_dir: [0.60, 0.62, -0.50]
+    sun_dir: [-0.324, 0.643, -0.694]
     sun_strength: 0.38
     sky_strength: 0.22
     shadow_depth: 0.82
@@ -189,6 +199,9 @@ tracks:
 
   # TRACK20 — Phenitia Park
   phenitia_park:
+    rt_board_gloss: 1.0
+    rt_screens: 1.0
+    rt_bloom: 0
     shadows: 85
     exposure: 1.75
     contrast: 1.00
@@ -212,6 +225,9 @@ tracks:
 
   # TRACK02 — Gare d'Europa
   gare_deuropa:
+    rt_board_gloss: 1.0
+    rt_screens: 1.0
+    rt_bloom: 0
     shadows: 60
     exposure: 1.74
     contrast: 1.00
@@ -230,6 +246,9 @@ tracks:
 
   # TRACK17 — Odessa Keys
   odessa_keys:
+    rt_board_gloss: 1.0
+    rt_screens: 1.0
+    rt_bloom: 0
     shadows: 60
     exposure: 1.74
     contrast: 1.00
@@ -247,6 +266,9 @@ tracks:
 
   # TRACK06 — Vostok Island
   vostok_island:
+    rt_board_gloss: 1.0
+    rt_screens: 1.0
+    rt_bloom: 0
     shadows: 70
     exposure: 1.76
     contrast: 1.00
@@ -268,6 +290,9 @@ tracks:
 
   # TRACK07 — Spilskinanke
   spilskinanke:
+    rt_board_gloss: 1.0
+    rt_screens: 1.0
+    rt_bloom: 0
     shadows: 70
     exposure: 1.76
     contrast: 1.00
