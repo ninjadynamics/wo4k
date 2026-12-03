@@ -101,11 +101,16 @@ static bool has_video_device(void)
     HMODULE module = LoadLibraryW(L"d3d11.dll");
     CreateFn create = module != NULL ? (CreateFn)(AnyFunction)GetProcAddress(module, "D3D11CreateDevice") : NULL;
     ID3D11Device *device = NULL;
+    ID3D11DeviceContext *context = NULL;
+    /* The very device the recorder makes (record_capture.c): a build machine's display adapter
+     * may give one for video alone and refuse it with BGRA as well. */
     if (create == NULL || LoadLibraryW(L"mfplat.dll") == NULL || LoadLibraryW(L"mfreadwrite.dll") == NULL ||
-        FAILED(create(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, NULL, 0,
-            D3D11_SDK_VERSION, &device, NULL, NULL))) {
+        FAILED(create(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT, NULL, 0,
+            D3D11_SDK_VERSION, &device, NULL, &context))) {
         return false;
     }
+    ID3D11DeviceContext_Release(context);
     ID3D11Device_Release(device);
     return true;
 }
