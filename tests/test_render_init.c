@@ -4,6 +4,13 @@
 /* The fixture links no C library; newer clang turns some zeroing into memset calls. */
 void *memset(void *to,int value,size_t count);
 void *memset(void *to,int value,size_t count){volatile BYTE *p=(volatile BYTE *)to;while(count--)*p++=(BYTE)value;return to;}
+/* ...and calls __alloca to touch each page of a frame past 4 KB (newer clang's lb_face_show here):
+ * libgcc's i386 routine. EAX is the size; it moves ESP down itself. */
+__asm__(".text\n.globl __alloca\n__alloca:\n"
+        "  pushl %ecx\n  leal 8(%esp),%ecx\n  cmpl $0x1000,%eax\n  jb 2f\n"
+        "1: subl $0x1000,%ecx\n  orl $0,(%ecx)\n  subl $0x1000,%eax\n  cmpl $0x1000,%eax\n  ja 1b\n"
+        "2: subl %eax,%ecx\n  orl $0,(%ecx)\n  movl %esp,%eax\n  movl %ecx,%esp\n"
+        "  movl (%eax),%ecx\n  movl 4(%eax),%eax\n  pushl %eax\n  ret\n");
 static UINT race_ui_event=99;
 static UINT native_effect_calls;
 static SHORT observed_native_key;
