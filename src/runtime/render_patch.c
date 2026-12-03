@@ -56,7 +56,6 @@ static UINT profile_into(UINT phase) { /* what it was at */
     profile_phase=phase;return was;
 }
 static double frame_execute_us,frame_mirror_us; /* what the buffers, and the water's, have taken since that was last asked for */
-static UINT screen_wide,screen_high; /* as it is, and not as the game has it (DDrawCompat) */
 static void ref_reserve(void);
 static void motion_draw_begin(void);
 static void motion_draw_end(void);
@@ -608,7 +607,7 @@ void wo_render_initialize(BYTE *image,const WCHAR *root) {
     installed=TRUE;
     update_projection();
     wo_render_event("render_patch_version",44);
-    screen_wide=(UINT)width;screen_high=(UINT)height;ref_reserve();
+    ref_reserve();
     wo_render_event("render_display_width",width);wo_render_event("render_display_height",height);
     wo_render_event("render_geometry_width_percent",geometry_width);
     initialize_menu();
