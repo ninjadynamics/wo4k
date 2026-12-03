@@ -300,7 +300,8 @@ static void tl_item(UINT i, void *arg) {
     tl_finish_by(j, tl_scratch[which]);
     if (j->mirrored) {
         LONG from = 0;
-        BOOL ok = tl_store && tl_make(k, tl_mirror + (j->stage == QUEUE_STAGE_SKY), (const LitVertex *)j->data, j->count, j->start, j->length, QUEUE_OWN_POINTS, QUEUE_OWN_BYTES - 4u, &n, &bytes, &at);
+        UINT cap = QUEUE_OWN_POINTS > 4096u ? 4096u : QUEUE_OWN_POINTS;
+        BOOL ok = tl_store && tl_make(k, tl_mirror + (j->stage == QUEUE_STAGE_SKY), (const LitVertex *)j->data, j->count, j->start, j->length, cap, QUEUE_OWN_BYTES - 4u, &n, &bytes, &at);
         if (ok && n) { from = InterlockedExchangeAdd(&tl_store_used, (LONG)(n * 32u + bytes)); ok = (DWORD)from + n * 32u + bytes <= TL_STORE; }
         j->mirror = ok ? tl_store + from : 0;
         if (ok) {
@@ -309,7 +310,9 @@ static void tl_item(UINT i, void *arg) {
         }
     }
     /* What the water could not have of its own it has of the game's: so that stays as it is. */
-    if ((!j->mirrored || j->mirror) && tl_make(k, &tl_view, (const LitVertex *)j->data, j->count, j->start, j->length, (UINT)(j->start - j->data) / 32u, (UINT)(j->data + j->size - j->start) - 4u, &n, &bytes, &at)) {
+    UINT main_cap = (UINT)(j->start - j->data) / 32u;
+    if (main_cap > 4096u) main_cap = 4096u;
+    if ((!j->mirrored || j->mirror) && tl_make(k, &tl_view, (const LitVertex *)j->data, j->count, j->start, j->length, main_cap, (UINT)(j->data + j->size - j->start) - 4u, &n, &bytes, &at)) {
         copy(j->data, (const BYTE *)k->out, n * 32u);
         copy(j->start, k->in, bytes);
         tl_processed(j->start + at, n);

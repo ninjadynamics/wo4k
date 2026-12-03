@@ -328,13 +328,15 @@ static void ref_look(RtVec3 o, RtVec3 d, float *rgb, float *near_by) {
     BOOL lamp = ref->is_sign || (rt_scn_emissive[ref->orig_offset + s->a] && rt_scn_emissive[ref->orig_offset + s->b] && rt_scn_emissive[ref->orig_offset + s->c]);
     const float *lit = 0;
     int lf = ref_lit ? ref_lit[tri] : -1;
+    UINT lf_tex = 0;
     if (lf >= 0) {
         const LmFace *f = lm_faces + lf;
         float part[4] = {0, 0, 0, 0};
         for (UINT k = 0; k < f->corners; ++k) part[k] = f->v[k] == s->a ? b0 : (f->v[k] == s->b ? b1 : (f->v[k] == s->c ? b2 : 0));
         float fs = part[1] + part[3], ft = part[2] + part[3];
         UINT px = (UINT)(light_clamp(fs, 0, 1) * (float)(f->w - 1u) + 0.5f), py = (UINT)(light_clamp(ft, 0, 1) * (float)(f->h - 1u) + 0.5f);
-        lit = lm_lit + ((UINT)f->at + py * f->w + px) * 3u;
+        lf_tex = ((UINT)f->at + py * f->w + px) * 3u;
+        lit = lm_lit + lf_tex;
         lamp = FALSE;
     }
     if (s->slot < SHIP_SLOTS && mat_lamp[s->slot].handle && picture[0] + picture[1] + picture[2] > 1.8f && ship_page_source[s->slot].known &&
@@ -347,6 +349,10 @@ static void ref_look(RtVec3 o, RtVec3 d, float *rgb, float *near_by) {
     for (UINT q = 0; q < 3; ++q) {
         float c = lit ? lit[q] : ((float)((v[0]->color >> (16 - q * 8)) & 255) * b0 + (float)((v[1]->color >> (16 - q * 8)) & 255) * b1 + (float)((v[2]->color >> (16 - q * 8)) & 255) * b2) / 255.0f;
         rgb[q] = track_decoded(picture[q] * c) * (lamp ? (ref->is_sign ? 2.6f : 7.0f) : REF_VEIL);
+    }
+    if (lf >= 0 && lb_ref_glow && lb_now && lb_now->refred > 0) {
+        const float *rg = lb_ref_glow + lf_tex;
+        for (UINT q = 0; q < 3; ++q) rgb[q] += rg[q] * lb_now->refred * (0.30f + 0.70f * picture[q]);
     }
     float light;
     if (texel && lit && ref_lights(lf, texel, &light)) {
@@ -699,11 +705,11 @@ static void ref_scene_collect(const SceneTrackProfile *p) {
                 /* Its own tone there: a dark one mirrors little. */
                 if (ship_page_colour(f->slot, c->u + (u - c->u) * 0.3f, c->v + (v - c->v) * 0.3f, small)) for (UINT q = 0; q < 3; ++q) rgb[q] = light_pow(small[q], 1.0f / 2.2f);
                 mat_gloss_of(what, rgb[0], rgb[1], rgb[2], s->rgb);
-                if (what == MAT_BOARD) s->rgb[0] = s->rgb[1] = s->rgb[2] = REF_BOARD * p->rt_board_gloss; /* a clear coat, over whatever is printed */
+                if (what == MAT_BOARD) s->rgb[0] = s->rgb[1] = s->rgb[2] = (lb_baked_active ? 0.62f : REF_BOARD) * p->rt_board_gloss; /* a clear coat, over whatever is printed */
                 s->at = f->p[k];
                 s->n = rv3_dot(n, f->n) > 0.75f ? n : f->n; /* round where it is smooth */
                 s->pic = (WORD)pic; s->rough = (WORD)role; s->light = light;
-                s->straight = ref_role_share(what, role);
+                s->straight = (lb_baked_active && what == MAT_BOARD && role == ROLE_MIRROR) ? 0.11f : ref_role_share(what, role);
                 *d = *c;
                 d->reserved = lamps ? SCENE_LAMP_TAG : ref_role_tag[role]; /* (what its lamps are on it, through its picture: colours alone were even grey over a post, or a hull) */
                 d->specular = 0;
@@ -724,22 +730,42 @@ static void ref_scene_collect(const SceneTrackProfile *p) {
         }
         }
     }
-    /* Boards that are no part of the light (signs): their pictures. */
+    /* Boards that are no part of the light (signs): their pictures and glass side bars. */
     for (UINT o = 0; o < rt_scn_obj_count && p->rt_board_gloss > 0 && p->rt_scene_gloss > 0 && ref_handle; ++o) {
         const RtScnObjRef *ref = rt_scn_objs + o;
         const ShadowList *own = *(const ShadowList *const *)(ref->obj + 0x1c);
         if (!ref->is_sign || ref->prop || ref->is_translucent || !own || ref_object[o].count) continue;
-        ref_object[o].first = ref_scene_verts;
-        for (UINT k = 0; k < 32 && k < SHIP_SLOTS; ++k) for (UINT layer = 0; layer < 4; ++layer) {
+        BOOL has_board = FALSE;
+        for (UINT k = 0; !has_board && k < 32 && k < SHIP_SLOTS; ++k) {
             UINT sheet = ship_page_source[k].known ? track_page_slot(ship_page_source[k].name) : 0;
-            for (UINT t = 0; sheet && own[k].triangles && own[k].count <= 4096 && t < own[k].count; ++t) {
+            for (UINT t = 0; !has_board && sheet && own[k].triangles && own[k].count <= 4096 && t < own[k].count; ++t) {
+                const ShadowTriangle *q = own[k].triangles + t;
+                if (q->a >= ref->vert_count || q->b >= ref->vert_count || q->c >= ref->vert_count) continue;
+                float u = (ref->verts[q->a].u + ref->verts[q->b].u + ref->verts[q->c].u) * (1.0f / 3.0f);
+                float v = (ref->verts[q->a].v + ref->verts[q->b].v + ref->verts[q->c].v) * (1.0f / 3.0f);
+                if (mat_at(sheet, ship_page_source[k].page, u, v) == MAT_BOARD) has_board = TRUE;
+            }
+        }
+        ref_object[o].first = ref_scene_verts;
+        for (UINT k = 0; k < 32 && k < lm_sets; ++k) for (UINT layer = 0; layer < 4; ++layer) {
+            BOOL untex_bar = has_board && lb_baked_active && k + 1u == lm_sets;
+            UINT sheet = (!untex_bar && k < SHIP_SLOTS && ship_page_source[k].known) ? track_page_slot(ship_page_source[k].name) : 0;
+            for (UINT t = 0; (sheet || untex_bar) && own[k].triangles && own[k].count <= 4096 && t < own[k].count; ++t) {
                 const ShadowTriangle *q = own[k].triangles + t;
                 if (q->a >= ref->vert_count || q->b >= ref->vert_count || q->c >= ref->vert_count || ref_scene_verts + 3u > REF_SCENE_VERTS || tris >= REF_SCENE_VERTS || ref_object[o].count + 3u > 5000 || ref_scene_l[o * 32u + k].count > 1700) continue;
                 const WORD id[3] = {q->a, q->b, q->c};
-                float u = 0, v = 0;
-                for (UINT j = 0; j < 3; ++j) { u += ref->verts[id[j]].u * (1.0f / 3.0f); v += ref->verts[id[j]].v * (1.0f / 3.0f); }
-                UINT what = mat_at(sheet, ship_page_source[k].page, u, v), role = what == MAT_BOARD || what == MAT_RUST ? ref_role(p, what, layer) : ROLE_NONE;
-                if (role == ROLE_NONE || ((role == ROLE_DENT || role == ROLE_BUMP) && !ship_relief_ready(k))) continue;
+                UINT what = MAT_BOARD, role;
+                if (untex_bar) {
+                    /* Untextured glass side bars share the screen's mirror + clear coat (no paper grain) */
+                    role = ref_role(p, MAT_BOARD, layer);
+                    if (role == ROLE_GRAIN || role == ROLE_GRIT) role = ROLE_NONE;
+                } else {
+                    float u = 0, v = 0;
+                    for (UINT j = 0; j < 3; ++j) { u += ref->verts[id[j]].u * (1.0f / 3.0f); v += ref->verts[id[j]].v * (1.0f / 3.0f); }
+                    what = mat_at(sheet, ship_page_source[k].page, u, v);
+                    role = what == MAT_BOARD || what == MAT_RUST ? ref_role(p, what, layer) : ROLE_NONE;
+                }
+                if (role == ROLE_NONE || ((role == ROLE_DENT || role == ROLE_BUMP) && (k >= SHIP_SLOTS || !ship_relief_ready(k)))) continue;
                 RtVec3 w[3], mid = rv3(0, 0, 0);
                 for (UINT j = 0; j < 3; ++j) { w[j] = rt_scn_world[ref->orig_offset + id[j]]; mid = rv3_add(mid, rv3_mul(w[j], 1.0f / 3.0f)); }
                 RtVec3 n = rv3_norm(rv3_cross(rv3_sub(w[1], w[0]), rv3_sub(w[2], w[0])));
@@ -757,8 +783,9 @@ static void ref_scene_collect(const SceneTrackProfile *p) {
                 for (UINT j = 0; j < 3; ++j) {
                     RefScene *s = ref_scene + ref_scene_verts + j;
                     LitVertex *d = ref_scene_v + ref_scene_verts + j;
-                    s->at = w[j]; s->n = n; s->pic = (WORD)pic; s->rough = (WORD)role; s->light = light; s->straight = ref_role_share(what, role);
-                    s->rgb[0] = s->rgb[1] = s->rgb[2] = REF_BOARD * p->rt_board_gloss;
+                    s->at = w[j]; s->n = n; s->pic = (WORD)pic; s->rough = (WORD)role; s->light = light;
+                    s->straight = (lb_baked_active && what == MAT_BOARD && role == ROLE_MIRROR) ? 0.11f : ref_role_share(what, role);
+                    s->rgb[0] = s->rgb[1] = s->rgb[2] = (lb_baked_active && what == MAT_BOARD ? 0.62f : REF_BOARD) * p->rt_board_gloss;
                     *d = ref->verts[id[j]];
                     d->reserved = ref_role_tag[role]; d->specular = 0;
                     if (role == ROLE_DENT || role == ROLE_BUMP) { UINT c8 = (UINT)((role == ROLE_DENT ? REF_RELIEF : REF_RELIEF / (1.0f - 0.5f * REF_RELIEF)) * 255.0f); /* even at middle height */ d->color = 0xff000000u | c8 << 16 | c8 << 8 | c8; d->u += lean[0]; d->v += lean[1]; }
@@ -1030,10 +1057,12 @@ static void ref_point(RefPoint *o, RtVec3 at, RtVec3 n, const RefFace *f, float 
     if (facing < 0.015f) { n = track_unit(rv3_add(n, rv3_mul(look, -(0.015f - facing)))); facing = 0.015f; }
     RtVec3 r = rv3_add(look, rv3_mul(n, 2.0f * facing));
     float k = ref_share(1.0f - facing, p->rt_track_wet, wet, p->rt_track_dry);
-    float fine = 1.0f - light_smoothstep(ref_fine_from, ref_fine_from + REF_FINE, dist), own = 1.0f - REF_DRY_SHARE * wet, open = ref_open(facing, n.y, own), dull = own * (1.0f - DRY_OPEN * open), shown = dull * ref_textured(own) * fine, clouds = 1.0f - DRY_CLEAR * open;
+    float fine_near = lb_baked_active ? 12000.0f : ref_fine_from, fine_far = lb_baked_active ? 20000.0f : (ref_fine_from + REF_FINE);
+    float one_near = lb_baked_active ? 10000.0f : REF_ONE_NEAR, one_far = lb_baked_active ? 16000.0f : REF_ONE_FAR;
+    float fine = 1.0f - light_smoothstep(fine_near, fine_far, dist), own = 1.0f - REF_DRY_SHARE * wet, open = ref_open(facing, n.y, own), dull = own * (1.0f - DRY_OPEN * open), shown = dull * ref_textured(own) * fine, clouds = 1.0f - DRY_CLEAR * open;
     k = ref_mirrored(k) * (1.0f - (1.0f - fine) * clouds * cloud_keeps) * (1.0f - (dull - shown) * (1.0f - f->gloss)) * (1.0f + DRY_MADE_UP * open) * track_metal_share * (255.0f / REF_HEADROOM);
     float second = f->second ? 1.0f - w : w;
-    second *= 1.0f - light_smoothstep(REF_ONE_NEAR, REF_ONE_FAR, dist);
+    second *= 1.0f - light_smoothstep(one_near, one_far, dist);
     for (UINT i = 0; i < 2; ++i) {
         o->c[i] = light_clamp(k * (i ? second : 1.0f - second), 0, 255.0f);
         if (!i || both) ref_uv((UINT)(i != f->second ? f->b : f->a), at, r, o->u + i, o->v + i); else o->u[1] = o->v[1] = 0;
@@ -1082,8 +1111,10 @@ static BYTE ref_layers(UINT face, UINT slot, const LitVertex *quad) {
     float reach = light_sqrt(nearest);
     if (r->rail) return rough_handle && ref_profile->rt_track_rails > 0 && reach < REF_RAIL_FAR ? 64 : 0;
     BYTE has = 1;
-    if (reach < REF_ONE_FAR && (r->w[0] > 0 || r->w[1] > 0 || r->w[2] > 0 || r->w[3] > 0) && (r->w[0] < 1 || r->w[1] < 1 || r->w[2] < 1 || r->w[3] < 1)) has |= 2;
-    if (reach < ref_fine_from + REF_FINE) {
+    float one_far = lb_baked_active ? 16000.0f : REF_ONE_FAR;
+    float fine_far = lb_baked_active ? 20000.0f : (ref_fine_from + REF_FINE);
+    if (reach < one_far && (r->w[0] > 0 || r->w[1] > 0 || r->w[2] > 0 || r->w[3] > 0) && (r->w[0] < 1 || r->w[1] < 1 || r->w[2] < 1 || r->w[3] < 1)) has |= 2;
+    if (reach < fine_far) {
         has |= 4;
         if (dry) has |= 8;
         if (rained && wet_track > 0) has |= 16;
@@ -1097,7 +1128,8 @@ static void ref_scene_draw(UINT o, int before) {
     RtVec3 gone = rv3_sub(track_object_at[o], track_eye);
     int at = *(int *)(game + 0x53f19c);
     if (at < 1 || at + 1 > 4096) return;
-    if (light_sqrt(rv3_dot(gone, gone)) - track_object_size[o] > REF_SCENE_FAR || !track_metal_seen(track_object_at[o], track_object_size[o], REF_SCENE_FAR)) mirrors = FALSE;
+    float scene_far = lb_baked_active ? 42000.0f : REF_SCENE_FAR;
+    if (light_sqrt(rv3_dot(gone, gone)) - track_object_size[o] > scene_far || !track_metal_seen(track_object_at[o], track_object_size[o], scene_far)) mirrors = FALSE;
     if (!mirrors && !ref_object[o].lamps) return;
     UINT shown = 0;
     /* The far ones in turn. */
@@ -1122,7 +1154,8 @@ static void ref_scene_draw(UINT o, int before) {
             if (f2 < 0) f2 = 0;
             RtVec3 thrown = rv3_add(to, rv3_mul(s->n, 2.0f * f2)), side = rt_fabs(s->n.y) > 0.95f ? rv3(1, 0, 0) : rv3_norm(rv3_cross(rv3(0, 1, 0), s->n));
             v->u = rv3_dot(thrown, side) * 0.80f; v->v = thrown.y * 0.80f;
-            float k = 255.0f * REF_COAT * ref_profile->rt_board_gloss * track_metal_share * (ref_profile->rt_mode == SCENE_RT_NIGHT_LOCAL ? 0.40f : 1.0f) * (0.55f + 0.45f * (1.0f - f2) * (1.0f - f2)) * light_smoothstep(0, 0.10f, f2) * (1.0f - light_smoothstep(9000.0f, 24000.0f, dd * rr));
+            float coat_night = lb_baked_active ? 0.85f : (ref_profile->rt_mode == SCENE_RT_NIGHT_LOCAL ? 0.40f : 1.0f);
+            float k = 255.0f * REF_COAT * ref_profile->rt_board_gloss * track_metal_share * coat_night * (0.55f + 0.45f * (1.0f - f2) * (1.0f - f2)) * light_smoothstep(0, 0.10f, f2) * (1.0f - light_smoothstep(9000.0f, 24000.0f, dd * rr));
             DWORD c = (DWORD)light_clamp(k, 0, 255.0f);
             v->color = 0xff000000u | c << 16 | c << 8 | c;
             if (c > 7u) ++shown;
@@ -1131,7 +1164,7 @@ static void ref_scene_draw(UINT o, int before) {
         RtVec3 away = rv3_sub(s->at, track_eye);
         float d2 = rv3_dot(away, away), near_by = track_rsqrt(d2 > 1.0f ? d2 : 1.0f);
         RtVec3 look = rv3_mul(away, near_by);
-        float facing = -rv3_dot(look, s->n), far_off = light_smoothstep(0.55f * REF_SCENE_FAR, REF_SCENE_FAR, d2 * near_by);
+        float facing = -rv3_dot(look, s->n), far_off = light_smoothstep(0.55f * scene_far, scene_far, d2 * near_by);
         if (facing < 0) facing = 0;
         if (s->rough == 2) {
             float lit[3];

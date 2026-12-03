@@ -67,8 +67,113 @@ static void prop_lamps_again(const BYTE *entry, const ShadowList *lists, const L
     *(const ShadowList **)(extra + 0x50) = list[w];
     *(int *)(game + 0x53f19c) = at + 1;
 }
-/* Those as their own light, and noted for their glow. `v`: a copy, of this frame. */
-static void prop_screens(const BYTE *entry, const ShadowList *lists, LitVertex *v, UINT count, BOOL start) {
+/* Dielectric glass panel reflection + clear-coat sheen over the S/C/F screen face (prop_panel). */
+static void prop_screen_glass(const BYTE *entry, const ShadowList *lists, const LitVertex *v, UINT count, UINT sets) {
+    static ShadowTriangle tris[2][64];
+    static ShadowList list[2][32];
+    static LitVertex points[2][192];
+    static UINT turn;
+    if (!lb_baked_active || !ref_handle || !ref_count || !ref_profile || ref_profile->rt_board_gloss <= 0 || ref_profile->rt_scene_gloss <= 0) return;
+    if (!track_metal_begin() || !track_metal_ready || !ref_frame()) return;
+    RtVec3 eye;
+    if (!ship_shine_eye(&eye)) return;
+    int at = *(int *)(game + 0x53f19c);
+    if (at < 1 || at + 1 > 4096) return;
+    ShipShade sh;
+    ship_shade_setup(&sh, entry, (const float *)(game + 0x8b210), refresh_camera());
+    const float *x = sh.m;
+    UINT made = 0, n = 0, w = turn ^= 1u;
+    float all = ref_profile->rt_scene_gloss * track_metal_share * (255.0f / REF_HEADROOM) * REF_RANGE_SHOWN;
+    float board_rgb = 0.62f * ref_profile->rt_board_gloss;
+    for (UINT s = 0; s < 32; ++s) {
+        list[w][s].count = 0; list[w][s].triangles = tris[w] + made;
+        if (s >= sets || !lists[s].triangles) continue;
+        for (UINT i = 0; i < lists[s].count && made + 2u <= 64 && n + 6u <= 192; ++i) {
+            const ShadowTriangle *t = lists[s].triangles + i;
+            if (t->a >= count || t->b >= count || t->c >= count) continue;
+            const LitVertex *src[3] = {v + t->a, v + t->b, v + t->c};
+            float uc = (src[0]->u + src[1]->u + src[2]->u) * (1.0f / 3.0f);
+            float vc = (src[0]->v + src[1]->v + src[2]->v) * (1.0f / 3.0f);
+            if (!prop_panel(s, uc, vc)) continue;
+            RtVec3 away[3], wp[3], mid = rv3(0, 0, 0);
+            for (UINT k = 0; k < 3; ++k) {
+                float px = src[k]->x, py = src[k]->y, pz = src[k]->z;
+                away[k] = rv3_mul(ship_to_world(&sh, rv3(px * x[0] + py * x[4] + pz * x[8] + x[12],
+                                                         px * x[1] + py * x[5] + pz * x[9] + x[13],
+                                                         px * x[2] + py * x[6] + pz * x[10] + x[14] - sh.eye_z)), 4096.0f);
+                wp[k] = rv3_add(eye, away[k]);
+                mid = rv3_add(mid, rv3_mul(wp[k], 1.0f / 3.0f));
+            }
+            RtVec3 N = rv3_cross(rv3_sub(wp[1], wp[0]), rv3_sub(wp[2], wp[0]));
+            float nlen = light_sqrt(rv3_dot(N, N));
+            if (nlen < 1e-4f) continue;
+            N = rv3_mul(N, 1.0f / nlen);
+            RtVec3 mid_away = rv3_sub(mid, eye);
+            if (rv3_dot(N, mid_away) > 0) N = rv3_mul(N, -1.0f);
+            UINT pic = 0;
+            float best = 1e30f;
+            for (UINT r = 0; r < ref_count; ++r) { RtVec3 d = rv3_sub(ref_at[r], mid); float d2 = rv3_dot(d, d); if (d2 < best) { best = d2; pic = r; } }
+            /* Pass 1: Fresnel environment reflection over the emissive glass panel */
+            BOOL any_m = FALSE;
+            for (UINT k = 0; k < 3; ++k) {
+                float d2 = rv3_dot(away[k], away[k]), inv_d = track_rsqrt(d2 > 1.0f ? d2 : 1.0f), dist = d2 * inv_d;
+                RtVec3 look = rv3_mul(away[k], inv_d);
+                float facing = -rv3_dot(look, N); if (facing < 0) facing = 0;
+                float graze = 1.0f - facing;
+                float far_off = light_smoothstep(18000.0f, 38000.0f, dist);
+                float km = all * (1.0f - far_off) * (0.12f + 0.88f * graze * graze * graze) * light_smoothstep(0, 0.06f, facing) * board_rgb;
+                DWORD c8 = (DWORD)light_clamp(km, 0, 255.0f);
+                LitVertex *dst = points[w] + n + k;
+                *dst = *src[k];
+                ref_uv(pic, wp[k], rv3_add(look, rv3_mul(N, 2.0f * facing)), &dst->u, &dst->v);
+                dst->color = 0xff000000u | c8 << 16 | c8 << 8 | c8;
+                dst->specular = 0;
+                dst->reserved = SCENE_MIRROR_TAG;
+                if (c8 > 4u) any_m = TRUE;
+            }
+            if (any_m) {
+                tris[w][made++] = (ShadowTriangle){(WORD)n, (WORD)(n + 1u), (WORD)(n + 2u), t->flags};
+                ++list[w][s].count; n += 3u;
+            }
+            /* Pass 2: Crisp diagonal specular clear-coat glass streak */
+            if (coat_handle && made < 64 && n + 3u <= 192) {
+                RtVec3 side = rt_fabs(N.y) > 0.95f ? rv3(1, 0, 0) : rv3_norm(rv3_cross(rv3(0, 1, 0), N));
+                BOOL any_c = FALSE;
+                for (UINT k = 0; k < 3; ++k) {
+                    float d2 = rv3_dot(away[k], away[k]), inv_d = track_rsqrt(d2 > 1.0f ? d2 : 1.0f), dist = d2 * inv_d;
+                    RtVec3 look = rv3_mul(away[k], inv_d);
+                    float f2 = -rv3_dot(look, N); if (f2 < 0) f2 = 0;
+                    RtVec3 thrown = rv3_add(look, rv3_mul(N, 2.0f * f2));
+                    float kc = 255.0f * REF_COAT * ref_profile->rt_board_gloss * track_metal_share * 0.85f * (0.55f + 0.45f * (1.0f - f2) * (1.0f - f2)) * light_smoothstep(0, 0.10f, f2) * (1.0f - light_smoothstep(9000.0f, 24000.0f, dist));
+                    DWORD c8 = (DWORD)light_clamp(kc, 0, 255.0f);
+                    LitVertex *dst = points[w] + n + k;
+                    *dst = *src[k];
+                    dst->u = rv3_dot(thrown, side) * 0.80f;
+                    dst->v = thrown.y * 0.80f;
+                    dst->color = 0xff000000u | c8 << 16 | c8 << 8 | c8;
+                    dst->specular = 0;
+                    dst->reserved = SCENE_COAT_TAG;
+                    if (c8 > 5u) any_c = TRUE;
+                }
+                if (any_c) {
+                    tris[w][made++] = (ShadowTriangle){(WORD)n, (WORD)(n + 1u), (WORD)(n + 2u), t->flags};
+                    ++list[w][s].count; n += 3u;
+                }
+            }
+        }
+    }
+    if (!made) return;
+    BYTE *extra = render_entries + at * 96;
+    copy(extra, entry, 96);
+    *(UINT *)(extra + 0x40) = 0;
+    *(const LitVertex **)(extra + 0x48) = points[w];
+    *(UINT *)(extra + 0x4c) = n;
+    *(const ShadowList **)(extra + 0x50) = list[w];
+    *(UINT *)(extra + 0x58) = 0;
+    *(int *)(game + 0x53f19c) = at + 1;
+}
+/* Those as their own light, and noted for their glow. `v`: a copy, of this frame; `orig`: unlit source colours (or 0 to read `v`). */
+static void prop_screens(const BYTE *entry, const ShadowList *lists, LitVertex *v, const LitVertex *orig, UINT count, BOOL start) {
     const float *m = (const float *)entry;
     UINT sets = *(const WORD *)(game + 0xc8620) + 1u;
     if (!lists || sets > 32) return;
@@ -76,15 +181,16 @@ static void prop_screens(const BYTE *entry, const ShadowList *lists, LitVertex *
         const ShadowTriangle *t = lists[s].triangles + i;
         if (t->a >= count || t->b >= count || t->c >= count) continue;
         LitVertex *c[3] = {v + t->a, v + t->b, v + t->c};
+        const LitVertex *src[3] = {orig ? orig + t->a : c[0], orig ? orig + t->b : c[1], orig ? orig + t->c : c[2]};
         float u = (c[0]->u + c[1]->u + c[2]->u) * (1.0f / 3.0f), w = (c[0]->v + c[1]->v + c[2]->v) * (1.0f / 3.0f);
         BOOL spot = start && prop_lamp(s, u, w), lamp = spot || (!start && s + 1u == sets);
         if (!lamp && (start || !prop_panel(s, u, w))) continue;
         UINT top = 0;
-        for (UINT k = 0; k < 3; ++k) for (UINT b = 0; b < 24; b += 8) if ((c[k]->color >> b & 255u) > top) top = c[k]->color >> b & 255u;
+        for (UINT k = 0; k < 3; ++k) for (UINT b = 0; b < 24; b += 8) if ((src[k]->color >> b & 255u) > top) top = src[k]->color >> b & 255u;
         if (lamp && top < (spot ? 12u : 90u)) continue; /* one that is off */
         for (UINT k = 0; k < 3; ++k) {
             if (spot && c[k]->reserved == 1u) continue; /* (two triangles have it: once) */
-            DWORD was = c[k]->color, rgb = 0xffffffu;
+            DWORD was = src[k]->color, rgb = 0xffffffu;
             if (lamp) { UINT to = spot ? (top * 2u > 255u ? 255u : top * 2u) : 255u; rgb = 0; for (UINT b = 0; b < 24; b += 8) rgb |= ((was >> b & 255u) * to / top) << b; }
             c[k]->color = (was & 0xff000000u) | rgb; /* (done twice for what two triangles share: the same) */
             c[k]->reserved = spot ? 1u : 0;
@@ -93,6 +199,7 @@ static void prop_screens(const BYTE *entry, const ShadowList *lists, LitVertex *
     }
     if (start) for (UINT i = 0; i < count; ++i) if (v[i].reserved == 1u) v[i].reserved = 0;
     if (start) prop_lamps_again(entry, lists, v, count, sets);
+    else prop_screen_glass(entry, lists, v, count, sets);
 }
 /* Is a triangle metal? ref: of the scenery, whose materials are known; 0: a thing of its own. */
 static BOOL prop_takes(const RtScnObjRef *ref, UINT slot, UINT sets, const LitVertex *const *c, const WORD *v) {
@@ -164,19 +271,29 @@ static int prop_metal_draw(int before, const BYTE *object, const RtScnObjRef *re
     RtVec3 from = rv3_add(rv3_add(eye, away), rv3(0, size * 0.3f < 120.0f ? size * 0.3f : 120.0f, 0)), lamp_dir[6];
     float lamp[6][3];
     BOOL night = p->rt_mode == SCENE_RT_NIGHT_LOCAL;
-    UINT lamps = night ? rt_near_lamps(from, size > 180.0f ? 6u : 3u, lamp_dir, lamp) : 0;
+    UINT lamps = lb_baked_active ? lb_near_lights(from, size > 180.0f ? 6u : 3u, lamp_dir, lamp)
+                                 : (night ? rt_near_lamps(from, size > 180.0f ? 6u : 3u, lamp_dir, lamp) : 0);
     for (UINT i = 0; i < lamps; ++i) for (UINT q = 0; q < 3; ++q) lamp[i][q] *= 0.85f;
     UINT slot = prop_slot_of(object, skel);
     s.probe = ship_probe_update((int)(17u + slot), p, from, lamp_dir, lamp, lamps, d < 3000.0f + size ? 8 : 4);
     if (!night) {
-        float k = p->rt_sun_boost * (p->rt_mode == SCENE_RT_DAY_PRESERVE ? 0.5f : 1.7f);
-        ShipLight *l = lights + s.light_count++;
-        l->at = rt_ctx.sun_dir; l->sun = TRUE;
-        l->rgb[0] = k; l->rgb[1] = k * 0.96f; l->rgb[2] = k * 0.88f;
+        if (lb_baked_active) {
+            float sky_c[3], sun_c[3];
+            lb_baked_sky(sky_c, sun_c);
+            ShipLight *l = lights + s.light_count++;
+            l->at = rt_ctx.sun_dir; l->along = rv3(0, 0, 0); l->sun = TRUE;
+            for (UINT q = 0; q < 3; ++q) l->rgb[q] = sun_c[q] * 0.9f;
+        } else {
+            float k = p->rt_sun_boost * (p->rt_mode == SCENE_RT_DAY_PRESERVE ? 0.5f : 1.7f);
+            ShipLight *l = lights + s.light_count++;
+            l->at = rt_ctx.sun_dir; l->along = rv3(0, 0, 0); l->sun = TRUE;
+            l->rgb[0] = k; l->rgb[1] = k * 0.96f; l->rgb[2] = k * 0.88f;
+        }
     }
     if (p->rt_mode != SCENE_RT_DAY_FULL) {
         RtVec3 heading = ship_to_world(&s, rv3(x[8], x[9], x[10]));
-        if (night) ship_strip(lights + s.light_count++, away, heading, 0.9f, 1.0f, 1.2f);
+        if (lb_baked_active) ship_strip(lights + s.light_count++, away, heading, 0.38f, 0.30f, 0.34f);
+        else if (night) ship_strip(lights + s.light_count++, away, heading, 0.9f, 1.0f, 1.2f);
         else ship_strip(lights + s.light_count++, away, heading, 3.3f, 3.4f, 3.5f);
     }
     s.metal = p->rt_ship_metal;

@@ -103,6 +103,9 @@ static BYTE *refresh_camera(void);
 #define RT_OVER_SUN_TAG 0x574f4f48u
 /* ship_metal_texture.c: pages by the game's texture handle or slot, 0 where there is none. */
 static DWORD ship_sky_handle,ship_icon_handle,ship_studio_handle;
+static DWORD redmap_handle; /* light_bake.c (lb_redmap) */
+static float lb_rbloom_now,lb_exstreak_now; /* light_bake.c -> shadow_patch.c, track_metal.c */
+static BOOL lb_baked_active; /* light_bake.c -> rt_lighting.c, ship_metal.c, prop_metal.c, shadow_patch.c */
 static DWORD lm_handle,ref_handle,cloud_handle,puddle_handle,water_handle,rough_handle,ring_handle,grain_handle,coat_handle; /* scene_lightmap.c, track_reflect.c, track_materials.c, track_puddles.c */
 static DWORD mat_gloss_handle(DWORD texture),mat_lamp_handle(DWORD texture);
 static void ship_sky_load(void);
@@ -117,9 +120,11 @@ static BOOL ship_slot_canopy(UINT slot,float u,float v);
 static BOOL ship_page_colour(UINT slot,float u,float v,float *rgb);
 static float ship_exhaust_level(int ship);
 #define PS1_ADD_VERTEX_TAG 0x574f4131u
+#define SCENE_REDMAP_TAG 0x574f4173u /* the red uplights' light, texel by texel, screened over the scenery from its own texture (lb_redmap) */
+#define SCENE_RED_TAG 0x574f4172u /* a red uplight's light, added over the scenery untextured: it shows on what is painted any colour (lb_red_add) */
 #define SCENE_PAST_TAG 0x574f4171u /* what a corner's light is past full: as that is added, but it does not glow */
 /* The kinds of vertices there are. */
-enum { KIND_NONE=0, KIND_TRAIL=2, KIND_COAT=3 /* (the screen's flares are 3 too: they have no other) */, KIND_SKY=4, KIND_SPRITE=5, KIND_GRAIN=6, KIND_LIGHT=18, KIND_MIRROR=19, KIND_MIRROR2=20, KIND_CLOUD=21, KIND_GLOSS=22, KIND_DAMP=23, KIND_PUDDLE=24, KIND_PUDDLE_FRAME=25, KIND_SHEEN=26, KIND_LAMP=27, KIND_BUMP=28, KIND_DENT=29, KIND_RAIL=30, KIND_RING=31, KIND_RING_LIT=32, KIND_LAST_EFFECT=32, KIND_OVER=33, KIND_OVER_SUN=34, KIND_OVER_MID=35, KIND_SHADE=36, KIND_SUN=37, KIND_MID=38, KIND_OTHER=39 };
+enum { KIND_NONE=0, KIND_TRAIL=2, KIND_COAT=3 /* (the screen's flares are 3 too: they have no other) */, KIND_SKY=4, KIND_SPRITE=5, KIND_GRAIN=6, KIND_LIGHT=18, KIND_MIRROR=19, KIND_MIRROR2=20, KIND_CLOUD=21, KIND_GLOSS=22, KIND_DAMP=23, KIND_PUDDLE=24, KIND_PUDDLE_FRAME=25, KIND_SHEEN=26, KIND_LAMP=27, KIND_BUMP=28, KIND_DENT=29, KIND_RAIL=30, KIND_RING=31, KIND_RING_LIT=32, KIND_REDMAP=33, KIND_LAST_EFFECT=33, KIND_OVER=34, KIND_OVER_SUN=35, KIND_OVER_MID=36, KIND_SHADE=37, KIND_SUN=38, KIND_MID=39, KIND_OTHER=40 };
 #define KIND_BIT(kind) ((kind)==KIND_OTHER?2u:((kind)<32?1u<<(kind):0u)) /* in vertex_kind_mask */
 void wo_render_event(const char *name,DWORD value);
 #include "scratch.c"

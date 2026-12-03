@@ -185,6 +185,7 @@ static void correct_billboards(LitVertex *v,int count,const BYTE *quads,const fl
                 v[q*4+corner].color=hd_premultiply_color((v[q*4+corner].color&0xffffff)|((DWORD)quads[q*32+15]<<24));
                 v[q*4+corner].reserved=SPRITE_VERTEX_TAG;
             }
+            if(!(corner&2) && s[3]!=0x5751 && s[3]!=0x5752 && s[3]!=0x5753)lb_sprite_upper(quads+q*32,&v[q*4+corner].color); /* the furnace's light at its foot only (light_bake.c) */
             if(s[3]==0x5751 || s[3]==0x5752){
                 const BYTE *source=quads+q*32;DWORD color=(DWORD)source[15]<<24;
                 /* PS1 modulation has neutral128; native PC vertex RGB uses

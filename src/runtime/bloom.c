@@ -8,13 +8,12 @@
 #define BLOOM_PER 8u
 #define BLOOM_PAGE 128u
 #define BLOOM_COPY 4u
-#define BLOOM_WIDE 1.9f
 #define BLOOM_QUADS 24u
-#define BLOOM_POINTS 6000u
+#define BLOOM_POINTS 3840u /* D3DIM caps its internal TL vertex buffer at 4096 */
 typedef struct BloomMake { float *v; BYTE *data, *p, *start; UINT n, room; } BloomMake;
 static UiHdPage bloom_page[4]; /* the copies: twice; as many points; the two it is spread between */
-enum { BLOOM_EMITS, BLOOM_KEPT, BLOOM_ACROSS, BLOOM_DOWN, BLOOM_ACROSS2, BLOOM_DOWN2, BLOOM_SOFT, BLOOM_SHOWN, BLOOM_BUFFERS };
-static const BYTE bloom_to[BLOOM_SHOWN] = {0, 0, 1, 0, 1, 0, 1}; /* which of the two each is drawn to */
+enum { BLOOM_EMITS, BLOOM_KEPT, BLOOM_ACROSS, BLOOM_DOWN, BLOOM_SOFT, BLOOM_SHOWN, BLOOM_BUFFERS };
+static const BYTE bloom_to[BLOOM_SHOWN] = {0, 0, 1, 0, 1}; /* which of the two each is drawn to */
 static IDirect3DExecuteBuffer *bloom_buffer[BLOOM_BUFFERS];
 static void *bloom_device;
 static UINT bloom_wide, bloom_high, bloom_failed, bloom_shown_much;
@@ -59,10 +58,10 @@ static UINT bloom_end(BloomMake *m) {
     static const DWORD states[][2] = {{27, 0}, {19, 2}, {20, 2}, {7, 1}, {14, 1}, {3, 1}, {4, 1}}; /* as the game's begin */
     for (UINT i = 0; i < sizeof(states) / sizeof(states[0]); ++i) bloom_state(m, states[i][0], states[i][1]);
     *(DWORD *)m->p = 11; m->p += 4;
-    for (UINT i = m->n * 8u; i < m->room * 8u; ++i) m->v[i] = i % 8u == 3 ? 1.0f : 0;
+    *(DWORD *)(m->start + 12) = m->n;
     return (UINT)(m->p - m->data);
 }
-#define BLOOM_ENGINE 75.0f
+#define BLOOM_ENGINE 40.0f
 /* One of the mask's triangles, or two: the part of it that is before the eye. view: it is not yet as the eye has it. */
 static UINT bloom_triangle(BloomMake *m, const RtVec3 *p, const float *view, const float (*uv)[2], float px, float py, float wide, float high, float near_by, float level) {
     float at[3][5], out[4][5];
@@ -134,8 +133,9 @@ static void bloom_emits(BloomMake *m, float wide, float high) {
             float x = (k == 0 ? -BLOOM_ENGINE : k == 1 ? BLOOM_ENGINE : 0) / 4096.0f, y = (-(15.0f + glow_up_offset) + (k == 2 ? -BLOOM_ENGINE : k == 3 ? BLOOM_ENGINE : 0)) / 4096.0f, z = -(420.0f + glow_aft_offset) / 4096.0f;
             at[k] = rv3(x * g[0] + y * g[4] + z * g[8] + g[12], x * g[1] + y * g[5] + z * g[9] + g[13], x * g[2] + y * g[6] + z * g[10] + g[14]);
         }
-        tri[0] = at[0]; tri[1] = at[2]; tri[2] = at[1]; n += bloom_triangle(m, tri, view, 0, px, py, wide, high, near_by, light_clamp(level, 0, 1));
-        tri[0] = at[0]; tri[1] = at[1]; tri[2] = at[3]; n += bloom_triangle(m, tri, view, 0, px, py, wide, high, near_by, light_clamp(level, 0, 1));
+        float eng = light_clamp(level * 0.34f, 0, 1);
+        tri[0] = at[0]; tri[1] = at[2]; tri[2] = at[1]; n += bloom_triangle(m, tri, view, 0, px, py, wide, high, near_by, eng);
+        tri[0] = at[0]; tri[1] = at[1]; tri[2] = at[3]; n += bloom_triangle(m, tri, view, 0, px, py, wide, high, near_by, eng);
     }
     }
         if (n) *(WORD *)(list + 2) = (WORD)n; else m->p = list;
@@ -165,9 +165,9 @@ static void bloom_fill(BloomMake *m, UINT which, float wide, float high, float m
         return;
     default: break;
     }
-    static const float at[3] = {0, 1.384615f, 3.230769f}, weight[3] = {0.227027f, 0.316216f, 0.070270f};
-    UINT across = which == BLOOM_ACROSS || which == BLOOM_ACROSS2;
-    float step = (which >= BLOOM_ACROSS2 ? BLOOM_WIDE : 1.0f) / (float)BLOOM_PAGE, ax = across ? step / bloom_scale[0] : 0, ay = across ? 0 : step / bloom_scale[1];
+    static const float at[3] = {0, 1.65f, 3.85f}, weight[3] = {0.227027f, 0.316216f, 0.070270f};
+    UINT across = which == BLOOM_ACROSS;
+    float step = 1.0f / (float)BLOOM_PAGE, ax = across ? step / bloom_scale[0] : 0, ay = across ? 0 : step / bloom_scale[1];
     bloom_state(m, 1, bloom_other[bloom_to[which]]);
     for (UINT i = 0; i < 5; ++i) {
         float o = i ? at[(i + 1u) / 2u] * (i & 1 ? 1.0f : -1.0f) : 0;
@@ -185,16 +185,16 @@ static BOOL bloom_make(IDirect3DDevice *device, UINT which, float wide, float hi
     D3DEXECUTEBUFFERDESC l = {0};
     l.dwSize = sizeof(l);
     if (bloom_buffer[which]->lpVtbl->Lock(bloom_buffer[which], &l) < 0) return FALSE;
-    UINT length = 0, at = 0;
+    UINT length = 0, at = 0, used = 0;
     if (l.lpData) {
         BloomMake m;
         bloom_begin(&m, (BYTE *)l.lpData, room);
         bloom_fill(&m, which, wide, high, much);
-        length = bloom_end(&m); at = (UINT)(m.start - m.data);
+        length = bloom_end(&m); at = (UINT)(m.start - m.data); used = m.n;
     }
     bloom_buffer[which]->lpVtbl->Unlock(bloom_buffer[which]);
     D3DEXECUTEDATA data = {0};
-    data.dwSize = sizeof(data); data.dwVertexCount = room; data.dwInstructionOffset = at; data.dwInstructionLength = length - at;
+    data.dwSize = sizeof(data); data.dwVertexCount = used; data.dwInstructionOffset = at; data.dwInstructionLength = length - at;
     return length && bloom_buffer[which]->lpVtbl->SetExecuteData(bloom_buffer[which], &data) >= 0;
 }
 static BOOL bloom_surface(UINT which, UINT size, DWORD caps) {

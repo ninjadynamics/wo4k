@@ -612,6 +612,9 @@ static void ship_scenery_colours(void) {
             for (UINT k = 0; k < 3; ++k) sum[q] += (c[k]->color >> (16 - q * 8)) & 255;
         }
         ship_surface_light(tint, (sum[0] / 3) << 16 | (sum[1] / 3) << 8 | sum[2] / 3, s->light);
+        if (lb_baked_active && !rt_scn_objs[s->object].is_sign) {
+            for (UINT q = 0; q < 3; ++q) s->light[q] = rt_tri_emit[t * 3 + q] * (0.28f + 0.72f * tint[q]);
+        }
     }
 }
 /* The light where a ship flies, at twelve places across its hull: the road's own under
@@ -852,21 +855,27 @@ static BOOL ship_shade_point(ShipShade *s, const ShipMesh *m, UINT v, LitVertex 
     __m128 env, l, lit = _mm_setzero_ps(), pane = _mm_setzero_ps(), along = _mm_setzero_ps(), tint = ship_field_at(s, p);
     float sun_here = _mm_cvtss_f32(_mm_shuffle_ps(tint, tint, _MM_SHUFFLE(3, 3, 3, 3)));
     env = ship_probe_light(s->probe, R);
-    float graze = 1.0f - ndv, rim = 1.0f + 0.18f * graze * graze * graze;
+    float graze = 1.0f - ndv;
+    BOOL is_hull = lb_baked_active && !m->icon && !m->prop && !m->canopy[v / SHIP_PTS];
+    float rim = 1.0f + (is_hull ? 0.24f : 0.18f) * graze * graze * graze;
     /* Metal shows where it looks: up into the lit roof or sky, across at a darker
      * horizon, down at the track. Smooth in the mirrored direction, so it slides. */
-    float across = R.y * R.y, look = (m->prop ? 1.05f : 0.45f) + 1.35f * s->shine * light_smoothstep(-0.05f, 0.90f, R.y) - 0.24f * s->shine / (1.0f + across * 40.0f); /* shinier: what it mirrors stands out more, its paint is as bright */
+    float across = R.y * R.y;
+    float look = (m->prop ? 1.05f : (is_hull ? 0.36f : 0.45f))
+               + (is_hull ? 1.55f : 1.35f) * s->shine * light_smoothstep(-0.05f, 0.90f, R.y)
+               - (is_hull ? 0.32f : 0.24f) * s->shine / (1.0f + across * 44.0f); /* shinier: what it mirrors stands out more, its paint is as bright */
     /* (what hangs over the road is seen from below: it mirrors that.) */
     if (m->icon) look = 1.12f + 0.75f * light_smoothstep(-0.30f, 0.95f, R.y); /* there is no horizon in a studio */
-    l = _mm_mul_ps(_mm_mul_ps(_mm_mul_ps(_mm_mul_ps(_mm_add_ps(_mm_set1_ps(0.05f), _mm_mul_ps(env, _mm_set1_ps(look))), _mm_set1_ps(s->metal)), _mm_set1_ps(0.30f + 0.70f * open)), _mm_set1_ps(rim)), _mm_set1_ps(1.48f)); /* its page is as dark as the paint: the light is not */
+    l = _mm_mul_ps(_mm_mul_ps(_mm_mul_ps(_mm_mul_ps(_mm_add_ps(_mm_set1_ps(is_hull ? 0.025f : 0.05f), _mm_mul_ps(env, _mm_set1_ps(look))), _mm_set1_ps(s->metal)), _mm_set1_ps(0.30f + 0.70f * open)), _mm_set1_ps(rim)), _mm_set1_ps(1.48f)); /* its page is as dark as the paint: the light is not */
     /* And looked at along, it mirrors what is round it, its paint the less. */
-    if (!m->icon) along = _mm_mul_ps(env, _mm_set1_ps(SHIP_ALONG * s->metal * s->shine * graze * graze * graze * open * light_smoothstep(-0.15f, 0.75f, R.y + 0.35f)));
+    if (!m->icon && !is_hull) along = _mm_mul_ps(env, _mm_set1_ps(SHIP_ALONG * s->metal * s->shine * graze * graze * graze * open * light_smoothstep(-0.15f, 0.75f, R.y + 0.35f)));
     RtVec3 from_light = rv3(0, 0.30f + 0.70f * _mm_cvtss_f32(_mm_shuffle_ps(env, env, _MM_SHUFFLE(1, 1, 1, 1))), 0); /* most of it is overhead */
-    /* Highlights as a rough metal shows them: broad and soft. */
+    /* Highlights as a rough metal shows them: crisp conductor specular modulated by the metal texture itself. */
     for (UINT i = 0; i < s->light_count; ++i) {
         const ShipLight *k = s->lights + i;
         RtVec3 to = k->at;
         float e = 1;
+        BOOL local_dir = k->sun && k->along.x > 0.5f;
         if (!k->sun) {
             /* The point of the strip nearest the mirrored ray. */
             RtVec3 c = rv3_sub(k->at, rel);
@@ -884,16 +893,18 @@ static BOOL ship_shade_point(ShipShade *s, const ShipMesh *m, UINT v, LitVertex 
         RtVec3 H = rv3_norm(rv3_add(to, V));
         float nh = rv3_dot(N, H), lh = rv3_dot(to, H);
         if (nh < 0) nh = 0;
-        /* One broad lobe: a bright heart in it reads as lacquer, not as rough metal. What breaks
-         * it up is the hull's relief, which is strong where it lies (ship_relief_point). */
-        float rough = m->icon ? 0.15f : SHIP_ROUGH, q2 = 1.0f - nh * nh * (1.0f - rough);
-        float spec = ndl * (rough * 0.318310f / (q2 * q2)) / (4.0f * lh * lh + 0.55f) * (m->icon ? 0.85f : SHIP_BRIGHT);
+        /* Conductor brushed-metal lobe: tighter peak modulated by metal albedo texture (never unmodulated leather sheen). */
+        float rough = m->icon ? 0.15f : (is_hull ? 0.135f : SHIP_ROUGH), q2 = 1.0f - nh * nh * (1.0f - rough);
+        float bright = m->icon ? 0.85f : (is_hull ? SHIP_BRIGHT * 1.48f : SHIP_BRIGHT);
+        float spec = ndl * (rough * 0.318310f / (q2 * q2)) / (4.0f * lh * lh + 0.55f) * bright;
         spec *= e * s->shine * (0.25f + 0.75f * open);
-        if (k->sun) { spec *= sun_here; e = sun_here; }
+        if (k->sun && !local_dir) { spec *= sun_here; e = sun_here; }
         __m128 rgb = rgb_load(k->rgb);
-        lit = _mm_add_ps(lit, _mm_mul_ps(rgb, _mm_set1_ps(spec)));
-        from_light = rv3_add(from_light, rv3_mul(to, k->rgb[1] * e * (k->sun ? 1.0f : 0.7f)));
-        if (glass) { /* a pane's own: small and bright */
+        if (!local_dir || is_hull) {
+            lit = _mm_add_ps(lit, _mm_mul_ps(rgb, _mm_set1_ps(spec)));
+            from_light = rv3_add(from_light, rv3_mul(to, (k->rgb[0] * 0.35f + k->rgb[1] * 0.50f + k->rgb[2] * 0.15f) * e * (k->sun ? 1.0f : 0.7f)));
+        }
+        if (glass && !local_dir) { /* a pane's own: small and bright (glass cockpit untouched) */
             float g2 = 1.0f - nh * nh * (1.0f - 0.03f); /* (broad enough that the panels' points all see it come and go together: no flicker) */
             float shine = ndl * (0.03f * 0.318310f / (g2 * g2)) * 0.0055f * e * s->shine;
             pane = _mm_add_ps(pane, _mm_mul_ps(rgb, _mm_set1_ps(shine)));
@@ -950,8 +961,8 @@ static BOOL ship_shade_point(ShipShade *s, const ShipMesh *m, UINT v, LitVertex 
         base = _mm_mul_ps(base, paint); over = _mm_mul_ps(over, paint);
     }
     BOOL most = (_mm_movemask_ps(_mm_cmpgt_ps(over, _mm_set1_ps(0.012f))) & 7) != 0;
-    /* A little of it is the light's own colour, whatever the paint's. */
-    __m128 lifts = _mm_min_ps(_mm_mul_ps(ship_shown_rgb(rgb_clamp(_mm_mul_ps(_mm_add_ps(lit, along), _mm_set1_ps(0.5f)))), _mm_set1_ps(SHIP_LIFT)), _mm_set1_ps(SHIP_LIFT_MOST));
+    /* A little of it is the light's own colour, whatever the paint's (off for baked rough-metal hulls so dark engine parts never turn leathery). */
+    __m128 lifts = is_hull ? _mm_setzero_ps() : _mm_min_ps(_mm_mul_ps(ship_shown_rgb(rgb_clamp(_mm_mul_ps(_mm_add_ps(lit, along), _mm_set1_ps(0.5f)))), _mm_set1_ps(SHIP_LIFT)), _mm_set1_ps(SHIP_LIFT_MOST));
     if (m->icon && glass) { /* an icon's studio */
         RtVec3 half = rv3_add(R, rv3(0, 0, -1.0f));
         float n2 = rv3_dot(half, half), k = s->shine * (0.35f + 0.65f * open) * (plain ? 0.80f : 0.30f);
@@ -1077,7 +1088,7 @@ static BOOL ship_mesh_relief(const ShipMesh *m) { /* is there any for its pages?
 static void ship_relief_point(const ShipShade *s, float open, const LitVertex *hull, LitVertex *bump, LitVertex *dent) {
     float along = s->lean[0], down = s->lean[1], far_over = light_sqrt(along * along + down * down);
     /* A normal map is seen by what light does on it: where none glances off, the paint is as it is. */
-    float k = light_clamp(s->relief * 1.15f * (0.35f + 0.65f * open) * light_clamp(far_over, 0, 1) * light_smoothstep(0.04f, 0.55f, s->glances), 0, 0.62f); /* (what is more could not be made up for) */
+    float k = light_clamp(s->relief * (lb_baked_active ? 1.24f : 1.15f) * (0.35f + 0.65f * open) * light_clamp(far_over, 0, 1) * light_smoothstep(0.04f, 0.55f, s->glances), 0, lb_baked_active ? 0.66f : 0.62f); /* (what is more could not be made up for) */
     if (open <= 0) k = 0;
     UINT less = (UINT)(k * 255.0f + 0.5f), more = (UINT)(light_clamp(k / (1.0f - 0.5f * k), 0, 1) * 255.0f + 0.5f); /* even at middle height */
     *bump = *hull;
@@ -1158,7 +1169,7 @@ static BOOL ship_metal_draw(int before, const BYTE *object, int ship, const LitV
     if (d > SHIP_METAL_FAR) return FALSE;
     const ShipMesh *m = ship_mesh(object, verts, count, p->rt_ship_round);
     if (!m || !ship_mesh_pages(m)) return FALSE;
-    ShipLight lights[2];
+    ShipLight lights[6];
     ShipShade s;
     s.lights = lights;
     s.light_count = 0;
@@ -1169,17 +1180,36 @@ static BOOL ship_metal_draw(int before, const BYTE *object, int ship, const LitV
     float reach = m->reach > 0.24f ? m->reach : 0.24f; /* the halo's too */
     view_cull_now();
     BOOL hidden = distance_active && view_misses(s.m[12], s.m[13], s.m[14], reach * 1.1f);
-    s.probe = ship_probe_update(ship, p, from, lamp_dir, lamp, night ? lamps : 0, d < 3000.0f && !hidden ? 16 : (d < 7000.0f && !hidden ? 8 : 4));
+    s.probe = ship_probe_update(ship, p, from, lamp_dir, lamp, (night || lb_baked_active) ? lamps : 0, d < 3000.0f && !hidden ? 16 : (d < 7000.0f && !hidden ? 8 : 4));
     if (!night) {
         float k = p->rt_sun_boost * (p->rt_mode == SCENE_RT_DAY_PRESERVE ? 0.5f : 1.7f);
         ShipLight *l = lights + s.light_count++;
-        l->at = rt_ctx.sun_dir; l->sun = TRUE;
+        l->at = rt_ctx.sun_dir; l->along = rv3(0, 0, 0); l->sun = TRUE;
         l->rgb[0] = k; l->rgb[1] = k * 0.96f; l->rgb[2] = k * 0.88f;
     }
     if (p->rt_mode != SCENE_RT_DAY_FULL) {
         RtVec3 heading = ship_to_world(&s, rv3(s.m[8], s.m[9], s.m[10]));
-        if (night) ship_strip(lights + s.light_count++, away, heading, 0.9f, 1.0f, 1.2f);
+        if (lb_baked_active) ship_strip(lights + s.light_count++, away, heading, 1.25f, 1.30f, 1.45f);
+        else if (night) ship_strip(lights + s.light_count++, away, heading, 0.9f, 1.0f, 1.2f);
         else ship_strip(lights + s.light_count++, away, heading, 3.3f, 3.4f, 3.5f);
+    }
+    if (lb_baked_active && !hidden && d < 4000.0f) {
+        /* Feed only the single strongest nearby track light into the sharp conductor specular lobe (hull & engine highlights only) */
+        int best_i = -1;
+        float best_pk = 0.12f;
+        for (UINT i = 0; i < lamps && i < 6; ++i) {
+            float pk = lamp_rgb[i][0] > lamp_rgb[i][1] ? lamp_rgb[i][0] : lamp_rgb[i][1];
+            if (lamp_rgb[i][2] > pk) pk = lamp_rgb[i][2];
+            if (pk > best_pk) { best_pk = pk; best_i = (int)i; }
+        }
+        if (best_i >= 0 && s.light_count < 6u) {
+            float scale = 0.95f / (1.0f + best_pk * 0.75f);
+            ShipLight *l = lights + s.light_count++;
+            l->at = lamp_dir[best_i];
+            l->along = rv3(1.0f, 0, 0); /* marks local directional glint */
+            l->sun = TRUE;
+            for (UINT q = 0; q < 3; ++q) l->rgb[q] = lamp_rgb[best_i][q] * scale;
+        }
     }
     s.metal = p->rt_ship_metal;
     s.shine = p->rt_ship_shine;

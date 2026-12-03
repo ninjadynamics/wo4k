@@ -231,10 +231,11 @@ static BOOL queue_batch(UINT first, UINT end, BOOL grouped) {
         UINT points = 0, triangles = 0;
         ++serial;
         deal[deals].run = queue_runs;
+        UINT point_cap = (!scene_light_capture && refresh_race) ? 3900u : QUEUE_POINTS; /* keep post-clip batches under D3DIM's 4096-vertex TLVbuf limit */
         while (i < n) {
             QueueRun *r = queue_sorted + order[i];
             UINT already = used_by[r->place] == serial ? used[r->place] : 0, most = r->points - already, add = r->count * 3u < most ? r->count * 3u : most;
-            if (points + add <= QUEUE_POINTS && triangles + r->count <= QUEUE_TRIANGLES) {
+            if (points + add <= point_cap && triangles + r->count <= QUEUE_TRIANGLES) {
                 if (queue_runs >= QUEUE_RUNS) goto not;
                 queue_run[queue_runs++] = *r;
                 used_by[r->place] = serial; used[r->place] = already + add;
@@ -242,7 +243,7 @@ static BOOL queue_batch(UINT first, UINT end, BOOL grouped) {
                 ++i;
                 continue;
             }
-            UINT part = (QUEUE_POINTS - points) / 3u;
+            UINT part = (point_cap - points) / 3u;
             if (part > QUEUE_TRIANGLES - triangles) part = QUEUE_TRIANGLES - triangles;
             if (part > r->count) part = r->count;
             if (part >= 100u || (!points && part)) { /* a long one fills it up */

@@ -187,6 +187,48 @@ static double free_camera_frame(double seconds) {
         else if(free_camera_possible())free_camera_begin();
     }
     free_tab_down=tab;
+    { /* (tests: WO2097_FREECAM "x,y,z,heading,up;..." as screenshots give them, from 8 s on, each for 3 s) */
+        static int poses=-1;static float pose[8][5];static DWORD start;
+        if(poses<0) {
+            WCHAR w[400];char t[400];DWORD n=GetEnvironmentVariableW(L"WO2097_FREECAM",w,400);poses=0;for(DWORD k=0;k<n&&k<399;++k)t[k]=(char)w[k];if(n<400)t[n]=0;
+            if(n>0&&n<sizeof(t)) {
+                const char *p=t;
+                while(*p&&poses<8) {
+                    for(UINT k=0;k<5;++k){float v=0,sg=1;while(*p==' '||*p==',')++p;if(*p=='-'){sg=-1;++p;}while(*p>='0'&&*p<='9')v=v*10+(float)(*p++-'0');pose[poses][k]=v*sg;}
+                    ++poses;while(*p&&*p!=';')++p;if(*p==';')++p;
+                }
+            }
+        }
+        if(poses>0&&refresh_race) {
+            if(!start)start=GetTickCount();
+            DWORD ms=GetTickCount()-start;
+            { /* (tests: WO2097_RACESHOOT "ms,ms,..." live race shots before freecam) */
+                static int rshots=-1,rdone;static DWORD rshot[8];
+                if(rshots<0) {
+                    WCHAR rw[128];DWORD rn=GetEnvironmentVariableW(L"WO2097_RACESHOOT",rw,128);rshots=0;
+                    for(DWORD k=0;k<rn&&k<127&&rshots<8;) {
+                        while(k<rn&&(rw[k]==L' '||rw[k]==L','))++k;
+                        DWORD v=0;BOOL any=FALSE;
+                        while(k<rn&&rw[k]>=L'0'&&rw[k]<=L'9'){v=v*10+(DWORD)(rw[k++]-L'0');any=TRUE;}
+                        if(any)rshot[rshots++]=v;else ++k;
+                    }
+                }
+                if(rdone<rshots&&ms>=rshot[rdone]&&!shot_busy&&!free_camera_on){shot_take();++rdone;}
+            }
+            int at=ms<8000u?-1:(int)((ms-8000u)/3000u);
+            if(at>=poses&&free_camera_on){free_camera_end();poses=0;}
+            else if(at>=0&&at<poses) {
+                if(!free_camera_on&&free_camera_possible())free_camera_begin();
+                if(free_camera_on) {
+                    for(UINT i=0;i<3;++i){free_camera.at[i]=-pose[at][i];free_camera.velocity[i]=0;}
+                    free_camera.yaw=free_camera.yaw_to=pose[at][3]*(3.14159265f/180.0f);
+                    free_camera.pitch=free_camera.pitch_to=-pose[at][4]*(3.14159265f/180.0f);
+                    free_camera.roll=0;free_camera_axes(&free_camera);
+                    { static int shot=-1; if(shot!=at&&(ms-8000u)%3000u>1500u&&!shot_busy){shot_take();shot=at;} } /* (one picture of each) */
+                }
+            }
+        }
+    }
     if(!free_camera_on)return seconds;
     LONG mouse[3];
     for(UINT i=0;i<3;++i)mouse[i]=i<2?__atomic_exchange_n(&free_mouse[i],0,__ATOMIC_RELAXED):__atomic_load_n(&free_mouse[i],__ATOMIC_RELAXED);

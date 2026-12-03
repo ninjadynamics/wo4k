@@ -255,7 +255,8 @@ static BYTE tag_kind(DWORD tag) {
     case TRAIL_VERTEX_TAG:return KIND_TRAIL;
     case SKY_VERTEX_TAG:return KIND_SKY;
     case SPRITE_VERTEX_TAG:return KIND_SPRITE;
-    case PS1_ADD_VERTEX_TAG:case SCENE_PAST_TAG:return 7;
+    case PS1_ADD_VERTEX_TAG:case SCENE_PAST_TAG:case SCENE_RED_TAG:return 7;
+    case SCENE_REDMAP_TAG:return KIND_REDMAP;
     case PS1_SUB_VERTEX_TAG:return 8;
     case SHIP_MIRROR_TAG:return 9;
     case SHIP_GLEAM_TAG:return 10;
@@ -424,19 +425,33 @@ static UINT effect_rewrite_failed(void){InterlockedIncrement(&effect_rewrite_fai
  * what is solid may go by layers instead: what lies on a surface is drawn only where that is
  * the nearest there is, whether the others were drawn before it or after. Within a layer the
  * triangles keep their order; a list with anything else in it keeps it whole. */
-#define LAYER_RANKS 13u
+#define LAYER_RANKS 14u
 static const BYTE layer_rank[KIND_OVER+1]={ /* from 1; 0: of no known order */
     [KIND_NONE]=1,[KIND_MIRROR]=2,[KIND_MIRROR2]=3,[KIND_CLOUD]=4,[KIND_GLOSS]=5,[KIND_OVER]=6,
-    [KIND_LIGHT]=7,[KIND_DAMP]=8,[KIND_GRAIN]=8,[KIND_COAT]=9,[KIND_SHEEN]=9,[KIND_LAMP]=10,[KIND_RAIL]=11,[KIND_DENT]=12,[KIND_BUMP]=13}; /* as they are queued: track_plan_order, and scenery after it */
+    [KIND_LIGHT]=7,[KIND_REDMAP]=8,[KIND_DAMP]=9,[KIND_GRAIN]=9,[KIND_COAT]=10,[KIND_SHEEN]=10,[KIND_LAMP]=11,[KIND_RAIL]=12,[KIND_DENT]=13,[KIND_BUMP]=14}; /* as they are queued: track_plan_order, and scenery after it */
 /* Flames, sparks and trails, for their glow (bloom.c): as bright as they are painted. */
 static BOOL glow_wanted;
+static volatile LONG glow_nows; /* rt_lighting.c */
 static void glow_add(const LitVertex *a,const LitVertex *b,const LitVertex *c,const float *m,float level); /* rt_lighting.c */
 static void glow_triangles(const BYTE *triangles,UINT n,const BYTE *vertices,UINT count,UINT kind) {
+    if(glow_nows>=256)return;
     for(UINT i=0;i<n;++i) {
+        if(glow_nows>=256)return;
         const WORD *t=(const WORD *)(triangles+i*8);UINT top=0;
-        if(t[0]>=count || t[1]>=count || t[2]>=count || ((const LitVertex *)(vertices+t[0]*32))->reserved==SCENE_PAST_TAG)continue;
+        if(t[0]>=count || t[1]>=count || t[2]>=count)continue;
+        DWORD tag=((const LitVertex *)(vertices+t[0]*32))->reserved;
+        if(tag==SCENE_PAST_TAG || tag==SCENE_REDMAP_TAG)continue;
+        if(tag==SCENE_RED_TAG && lb_rbloom_now<=0)continue;
         for(UINT k=0;k<3;++k){DWORD c=((const LitVertex *)(vertices+t[k]*32))->color;for(UINT b=0;b<24;b+=8)if((c>>b&255u)>top)top=c>>b&255u;}
-        glow_add((const LitVertex *)(vertices+t[0]*32),(const LitVertex *)(vertices+t[1]*32),(const LitVertex *)(vertices+t[2]*32),0,(float)top*(kind==14?0.45f:0.65f)*(1.0f/255.0f));
+        if(tag==SCENE_RED_TAG) {
+            if(top<=135u)continue;
+            float lv=(float)(top-135u)*(1.0f/120.0f)*lb_rbloom_now*0.75f;
+            glow_add((const LitVertex *)(vertices+t[0]*32),(const LitVertex *)(vertices+t[1]*32),(const LitVertex *)(vertices+t[2]*32),0,lv>1.0f?1.0f:lv);
+            continue;
+        }
+        if(top<48u)continue;
+        float scale = (kind == 14) ? 0.45f : ((lb_baked_active && (kind == KIND_TRAIL || kind == KIND_SPRITE)) ? 0.34f : 0.65f);
+        glow_add((const LitVertex *)(vertices+t[0]*32),(const LitVertex *)(vertices+t[1]*32),(const LitVertex *)(vertices+t[2]*32),0,(float)top*scale*(1.0f/255.0f));
     }
 }
 /* The list by layers, or 0 when it is so already, or must not be. */
@@ -537,6 +552,16 @@ static UINT rewrite_effect_material_ps1(const BYTE *input,UINT length,BYTE *outp
                     }
                     touched=TRUE;first=last;continue;
                 }
+                if(kind==7 && ((const WORD *)triangle)[0]<vertex_count && ((const LitVertex *)(vertices+((const WORD *)triangle)[0]*32))->reserved==SCENE_RED_TAG){
+                    /* Red light over the scenery, screened (1-(1-a)(1-b)), through the object's own picture: where that is
+                     * see-through (its colour key) there is nothing to light, and none is drawn; elsewhere it takes the
+                     * picture's light and dark, as light on a surface does. */
+                    UINT run=(last-first)*8;
+                    if(!emit_material(output,&written,capacity,effective,light_screen_values) || written+4+run>capacity)return effect_rewrite_failed();
+                    output[written]=3;output[written+1]=8;*(WORD *)(output+written+2)=(WORD)(last-first);
+                    copy(output+written+4,triangle,run);written+=4+run;
+                    touched=TRUE;first=last;continue;
+                }
                 if(glow_wanted && !screen && (kind==KIND_TRAIL || kind==KIND_SPRITE || kind==7 || kind==14))glow_triangles(list+first*8,last-first,vertices,vertex_count,kind);
                 if(kind==14){
                     /* Light in the air: colours alone, screened. */
@@ -571,11 +596,11 @@ static UINT rewrite_effect_material_ps1(const BYTE *input,UINT length,BYTE *outp
                     }
                     touched=TRUE;first=last;continue;
                 }
-                if(kind>=KIND_LIGHT && kind<=KIND_RING_LIT){
-                    UINT run=(last-first)*8;DWORD own=kind==KIND_LIGHT?lm_handle:(kind==KIND_CLOUD || kind==KIND_DAMP?cloud_handle:(kind>=KIND_RING?ring_handle:(kind==KIND_RAIL?rough_handle:(kind==KIND_PUDDLE?water_handle:(kind==KIND_PUDDLE_FRAME?puddle_handle:(kind==KIND_GLOSS?mat_gloss_handle(texture):(kind==KIND_LAMP?mat_lamp_handle(texture):(kind>=KIND_BUMP?ship_relief_handle(texture):ref_handle))))))));
-                    static const UINT *const layer[15]={scene_light_values,mirror_values,mirror2_values,mirror_cloud_values,mirror_gloss_values,mirror_gloss_values,puddle_values,puddle_frame_values,light_screen_values,light_screen_values,ship_mirror_values,mirror_gloss_values,ship_mirror_values,mirror_gloss_values,light_screen_values};
+                if(kind>=KIND_LIGHT && kind<=KIND_REDMAP){
+                    UINT run=(last-first)*8;DWORD own=kind==KIND_LIGHT?lm_handle:(kind==KIND_REDMAP?redmap_handle:(kind==KIND_CLOUD || kind==KIND_DAMP?cloud_handle:(kind>=KIND_RING?ring_handle:(kind==KIND_RAIL?rough_handle:(kind==KIND_PUDDLE?water_handle:(kind==KIND_PUDDLE_FRAME?puddle_handle:(kind==KIND_GLOSS?mat_gloss_handle(texture):(kind==KIND_LAMP?mat_lamp_handle(texture):(kind>=KIND_BUMP?ship_relief_handle(texture):ref_handle)))))))));
+                    static const UINT *const layer[16]={scene_light_values,mirror_values,mirror2_values,mirror_cloud_values,mirror_gloss_values,mirror_gloss_values,puddle_values,puddle_frame_values,light_screen_values,light_screen_values,ship_mirror_values,mirror_gloss_values,ship_mirror_values,mirror_gloss_values,light_screen_values,light_screen_values};
                     if(own){
-                        if(!ps1_texture_state(output,&written,capacity,own) || !ship_filter(output,&written,capacity,kind>=KIND_CLOUD && kind!=KIND_SHEEN && kind!=KIND_PUDDLE && kind!=KIND_PUDDLE_FRAME && kind!=KIND_RAIL?6:2,kind==KIND_RAIL,kind==KIND_RAIL) ||
+                        if(!ps1_texture_state(output,&written,capacity,own) || !ship_filter(output,&written,capacity,kind>=KIND_CLOUD && kind!=KIND_SHEEN && kind!=KIND_PUDDLE && kind!=KIND_PUDDLE_FRAME && kind!=KIND_RAIL && kind!=KIND_REDMAP?6:2,kind==KIND_RAIL,kind==KIND_RAIL) ||
                            !emit_material(output,&written,capacity,effective,layer[kind-KIND_LIGHT]) ||
                            written+4+run>capacity)return effect_rewrite_failed();
                         output[written]=3;output[written+1]=8;*(WORD *)(output+written+2)=(WORD)(last-first);

@@ -26,6 +26,18 @@
 typedef struct TrackProbe { float light[SHIP_SH][4]; BOOL ready; } TrackProbe;
 typedef struct TrackPair { WORD a, b; } TrackPair; /* the sections a vertex belongs to */
 typedef struct TrackFlare { RtVec3 at; float level; } TrackFlare;
+/* Floodlights that breathe (lights.txt bpulse): the bake leaves them out of its light and lists them
+ * here; each frame those near the eye light the road, each at its own strength and reach of the
+ * moment, out of step with its neighbours (track_beacons_now, track_shade). */
+#define TRACK_BEACONS 1024u
+#define TRACK_BEACONS_NEAR 32u
+typedef struct TrackBeacon { RtVec3 at, n; float strength, phase; } TrackBeacon;
+static TrackBeacon track_beacon[TRACK_BEACONS];
+static UINT track_beacons;
+static float track_beacon_period, track_beacon_focus = 12.0f, track_beacon_reach = 2600.0f, track_beacon_swing = 0.35f, track_beacon_gain = 1.0f;
+static struct { RtVec3 at, n; float level, reach; } track_lit[TRACK_BEACONS_NEAR];
+static UINT track_lits;
+static double ship_trail_clock; /* ship_trail.c */
 typedef struct TrackPoint { RtVec3 p, n; float x, y, z, u, v, c[3], base[3], over[3], sheen[3], rain; } TrackPoint;
 /* The light along the track between one end of a face and the other. */
 typedef struct TrackLight { float sh[SHIP_SH][4], run, hue[3]; RtVec3 over, along; } TrackLight;
@@ -275,6 +287,20 @@ static BOOL track_metal_begin(void) {
     track_ahead = rv3(0, 0, 0);
     if (camera && precise_transform(cam, camera, 0)) track_ahead = rv3_norm(rv3(cam[2], -cam[6], cam[10]));
     track_flares = 0;
+    track_lits = 0;
+    if (track_beacons && track_beacon_period > 0.1f) { /* the floodlights near the eye, as they are this moment */
+        float t = (float)ship_trail_clock;
+        for (UINT i = 0; i < track_beacons && track_lits < TRACK_BEACONS_NEAR; ++i) {
+            RtVec3 d = rv3_sub(track_beacon[i].at, track_eye);
+            if (rv3_dot(d, d) > 14000.0f * 14000.0f) continue;
+            float s, c;
+            rt_sincos(6.2831853f * t / track_beacon_period - track_beacon[i].phase, &s, &c);
+            track_lit[track_lits].at = track_beacon[i].at; track_lit[track_lits].n = track_beacon[i].n;
+            track_lit[track_lits].level = track_beacon[i].strength * (1.0f + track_beacon_swing * s);
+            track_lit[track_lits].reach = track_beacon_reach * (1.0f + 0.6f * track_beacon_swing * s);
+            ++track_lits;
+        }
+    }
     for (int ship = 0; ship < 15 && track_profile->rt_ship_exhaust > 0; ++ship) {
         float level = ship_exhaust_level(ship) * track_profile->rt_ship_exhaust, at[3], nose[3], wing[3];
         if (level < 0.01f || !refresh_ship_pose(ship, at, nose, wing)) continue;
@@ -409,6 +435,16 @@ static __attribute__((flatten)) void track_shade(TrackPoint *t, const TrackLight
         for (UINT q = 0; q < 3; ++q) lit[q] += light * lamp_hue[q];
     }
     (void)sun; /* the sun is in the bake; its glitter on a road would follow the eye */
+    for (UINT i = 0; i < track_lits; ++i) { /* a breathing floodlight: its cone on the road, as strong and as far as it is now */
+        RtVec3 to = rv3_sub(track_lit[i].at, t->p);
+        float d2 = rv3_dot(to, to), r = track_lit[i].reach * 2.2f;
+        if (d2 > r * r || d2 < 1.0f) continue;
+        float inv = track_rsqrt(d2), away = -rv3_dot(track_lit[i].n, to) * inv;
+        if (away <= 0) continue;
+        float lobe = light_pow(away, track_beacon_focus), nl = light_clamp(rv3_dot(N, to) * inv, 0, 1), edge = 1.0f - d2 / (r * r);
+        float k = track_beacon_gain * track_lit[i].level * lobe * nl * edge * edge / (1.0f + d2 / (track_lit[i].reach * track_lit[i].reach));
+        for (UINT q = 0; q < 3; ++q) l[q] += k;
+    }
     for (UINT i = 0; rows < 0 && i < track_flares; ++i) {
         /* A ship's exhaust: a pool of blue under it, and its broken mirror image. */
         RtVec3 to = rv3_sub(track_flare[i].at, t->p);
@@ -784,6 +820,8 @@ static void track_flare_patches(const BYTE *entry, UINT face_start, UINT face_co
     if (sets > 32) return;
     for (UINT s = 0; s < 32; ++s) per[s] = 0;
     float wet_track = ref_handle ? ref_wetness(track_profile->rt_track_wet) * (1.0f - 0.5f * track_profile->rt_track_ice) : 0;
+    float streak = lb_exstreak_now > 0 ? lb_exstreak_now : 0;
+    float pool_reach = TRACK_POOL_REACH * (1.0f + 0.70f * streak);
     for (UINT pass = 0; pass < 2; ++pass) for (UINT q = 0; q < face_count; ++q) { /* those it is over first */
         if (bucket[q] == 255) continue;
         RtVec3 c[4];
@@ -794,8 +832,8 @@ static void track_flare_patches(const BYTE *entry, UINT face_start, UINT face_co
         for (UINT i = 0; i < track_flares && patches < 48; ++i) {
             RtVec3 off = rv3_sub(track_flare[i].at, rv3_mul(rv3_add(rv3_add(c[0], c[1]), rv3_add(c[2], c[3])), 0.25f));
             float above = rv3_dot(off, n) * track_rsqrt(nn), ou = rv3_dot(off, u), ow = rv3_dot(off, w);
-            if (above * above > TRACK_POOL_REACH * TRACK_POOL_REACH) continue;
-            float x = 0.5f + (ou * ww - ow * uw) / det, y = 0.5f + (ow * uu - ou * uw) / det, hu = TRACK_POOL_REACH * light_sqrt(ww / det), hv = TRACK_POOL_REACH * light_sqrt(uu / det);
+            if (above * above > pool_reach * pool_reach) continue;
+            float x = 0.5f + (ou * ww - ow * uw) / det, y = 0.5f + (ow * uu - ou * uw) / det, hu = pool_reach * light_sqrt(ww / det), hv = pool_reach * light_sqrt(uu / det);
             if (x + hu <= 0 || x - hu >= 1 || y + hv <= 0 || y - hv >= 1) continue;
             BOOL over = x > -0.3f * hu && x < 1 + 0.3f * hu && y > -0.3f * hv && y < 1 + 0.3f * hv;
             UINT cells = over ? TRACK_POOL_CELLS : TRACK_POOL_AROUND, points = (cells + 1u) * (cells + 1u) * 2u, own = cells * cells * 2u, s = bucket[q], beside = (s + 1u) % sets;
@@ -829,7 +867,7 @@ static void track_flare_patches(const BYTE *entry, UINT face_start, UINT face_co
             const RtVec3 *cn = track_normal[f];
             RtVec3 N = track_unit(rv3_add(rv3_add(rv3_mul(cn[0], (1 - fu) * (1 - fv2)), rv3_mul(cn[1], fu * (1 - fv2))), rv3_add(rv3_mul(cn[2], fu * fv2), rv3_mul(cn[3], (1 - fu) * fv2))));
             RtVec3 to = rv3_sub(flare->at, p), V = rv3_sub(track_eye, p);
-            float d2 = rv3_dot(to, to), edge = 1.0f - d2 * (1.0f / (TRACK_POOL_REACH * TRACK_POOL_REACH)), paint[3], gloss[3];
+            float d2 = rv3_dot(to, to), edge = 1.0f - d2 / (pool_reach * pool_reach), paint[3], gloss[3];
             edge = edge > 0 ? edge : 0;
             RtVec3 L = rv3_mul(to, track_rsqrt(d2 > 1.0f ? d2 : 1.0f)), E = track_unit(V);
             float nl = light_clamp((rv3_dot(N, L) + 0.30f) / 1.30f, 0, 1), near_by = edge * edge / (1.0f + d2 * (1.0f / (260.0f * 260.0f * TRACK_FLARE_MORE * TRACK_FLARE_MORE)));
@@ -839,10 +877,10 @@ static void track_flare_patches(const BYTE *entry, UINT face_start, UINT face_co
             T = rv3_mul(T, track_rsqrt(rv3_dot(T, T)));
             RtVec3 B = rv3_cross(N, T);
             float nh = rv3_dot(H, N), hx = rv3_dot(H, T), hy = rv3_dot(H, B), rain = ref_handle ? (ref_face[f].rain[0] + ref_face[f].rain[1] + ref_face[f].rain[2] + ref_face[f].rain[3]) * 0.25f : 0, wet = wet_track * rain;
-            float along = 0.42f - 0.12f * wet, across = 0.34f - 0.21f * wet, graze = 1.0f - light_clamp(rv3_dot(E, N), 0, 1);
+            float along = (0.42f - 0.12f * wet) * (1.0f + 0.50f * streak), across = (0.34f - 0.21f * wet) / (1.0f + 0.40f * streak), graze = 1.0f - light_clamp(rv3_dot(E, N), 0, 1);
             nh = nh > 0.05f ? nh : 0.05f;
             float slope = (hx * hx / (along * along) + hy * hy / (across * across)) / (nh * nh);
-            float s = flare->level * edge * edge * (0.05f + 0.60f * wet) * (0.35f + 0.65f * graze * graze) / (1.0f + slope) / (1.0f + slope);
+            float s = flare->level * edge * edge * (0.05f + 0.60f * wet) * (1.0f + 0.70f * streak) * (0.35f + 0.65f * graze * graze) / (1.0f + slope) / (1.0f + slope);
             for (UINT c = 0; c < 3; ++c) { paint[c] = ship_exhaust_rgb[c] * k; gloss[c] = ship_exhaust_rgb[c] * s * 1.5f + s * s * s * s * 0.20f; }
             LitVertex *v = l.v + patch[i].first + j, *m = v + each;
             rt_zero(v, sizeof(*v)); rt_zero(m, sizeof(*m));
@@ -953,7 +991,7 @@ static BOOL track_metal_section(BYTE *entry, UINT face_start, UINT face_count) {
     for (UINT i = 0; i < 2 && plan->split; ++i) { plan->beside[i] = rt_frame_lists + rt_frame_sec_used++ * 32; for (UINT s = 0; s < 32; ++s) { plan->beside[i][s].count = 0; plan->beside[i][s].triangles = 0; } }
     for (UINT i = 0; i < track_flares && !flared; ++i) {
         RtVec3 d = rv3_sub(track_flare[i].at, track_centre[section]);
-        float reach = track_size[section] + TRACK_POOL_REACH;
+        float reach = track_size[section] + TRACK_POOL_REACH * (1.0f + 0.70f * (lb_exstreak_now > 0 ? lb_exstreak_now : 0));
         flared = rv3_dot(d, d) < reach * reach;
     }
     /* How fine: by distance, never coarser than the bake; and no finer than lets all that
