@@ -27,12 +27,15 @@ static int failures;
         } \
     } while (0)
 
-/* The exit code, or 0xffffffff. */
-static DWORD run(const wchar_t *arguments)
+/* The exit code, or 0xffffffff. What the recorder writes goes to `log` when there is one
+ * (it is a window program: without handles of its own it writes nowhere). */
+static DWORD run_logged(const wchar_t *arguments, const wchar_t *log)
 {
     wchar_t command[1024];
     STARTUPINFOW startup;
     PROCESS_INFORMATION child;
+    SECURITY_ATTRIBUTES passed = {sizeof(passed), NULL, TRUE};
+    HANDLE out = INVALID_HANDLE_VALUE;
     DWORD code = 0xffffffff;
     memset(&startup, 0, sizeof(startup));
     startup.cb = sizeof(startup);
@@ -41,7 +44,20 @@ static DWORD run(const wchar_t *arguments)
         return code;
     }
     command[1023] = L'\0';
-    if (!CreateProcessW(RECORDER, command, NULL, NULL, FALSE, 0, NULL, NULL, &startup, &child)) {
+    if (log != NULL) {
+        out = CreateFileW(log, GENERIC_WRITE, FILE_SHARE_READ, &passed, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    }
+    if (out != INVALID_HANDLE_VALUE) {
+        startup.dwFlags |= STARTF_USESTDHANDLES;
+        startup.hStdInput = NULL;
+        startup.hStdOutput = startup.hStdError = out;
+    }
+    BOOL started = CreateProcessW(RECORDER, command, NULL, NULL, out != INVALID_HANDLE_VALUE, 0, NULL, NULL,
+        &startup, &child);
+    if (out != INVALID_HANDLE_VALUE) {
+        CloseHandle(out);
+    }
+    if (!started) {
         return code;
     }
     if (WaitForSingleObject(child.hProcess, RUN_TIMEOUT_MS) == WAIT_OBJECT_0) {
@@ -52,6 +68,29 @@ static DWORD run(const wchar_t *arguments)
     CloseHandle(child.hThread);
     CloseHandle(child.hProcess);
     return code;
+}
+
+static DWORD run(const wchar_t *arguments)
+{
+    return run_logged(arguments, NULL);
+}
+
+/* After a failed recording: its exit code and what it wrote, so a build machine's log says why. */
+static void show_log(const wchar_t *log, DWORD code)
+{
+    char text[4096];
+    DWORD got = 0;
+    HANDLE in = CreateFileW(log, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    fprintf(stderr, "  the recorder exited with %lu; it wrote:\n", (unsigned long)code);
+    if (in != INVALID_HANDLE_VALUE) {
+        if (ReadFile(in, text, sizeof(text) - 1, &got, NULL)) {
+            text[got] = '\0';
+            fprintf(stderr, "%s\n", got != 0 ? text : "  (nothing)");
+        }
+        CloseHandle(in);
+    } else {
+        fprintf(stderr, "  (no log)\n");
+    }
 }
 
 static bool has_video_device(void)
@@ -204,11 +243,19 @@ int main(void)
     CHECK(run(L"--nonsense 1") == 2, "an unknown option");
     if (has_video_device()) {
         DeleteFileW(WORK_DIR L"\\probe.mp4");
-        CHECK(run(L"--quiet --probe " WORK_DIR L"\\probe.mp4") == 0, "the probe records");
+        DWORD code = run_logged(L"--quiet --probe " WORK_DIR L"\\probe.mp4", WORK_DIR L"\\probe.log");
+        CHECK(code == 0, "the probe records");
+        if (code != 0) {
+            show_log(WORK_DIR L"\\probe.log", code);
+        }
         check_file(WORK_DIR L"\\probe.mp4", 120);
         /* Of a 165 Hz display: fifty-five a second, each three refreshes after the last. */
         DeleteFileW(WORK_DIR L"\\probe55.mp4");
-        CHECK(run(L"--quiet --probe " WORK_DIR L"\\probe55.mp4 --probe-refresh 165") == 0, "the probe records at 55");
+        code = run_logged(L"--quiet --probe " WORK_DIR L"\\probe55.mp4 --probe-refresh 165", WORK_DIR L"\\probe55.log");
+        CHECK(code == 0, "the probe records at 55");
+        if (code != 0) {
+            show_log(WORK_DIR L"\\probe55.log", code);
+        }
         check_file(WORK_DIR L"\\probe55.mp4", 110);
     } else {
         printf("SKIP: no graphics card that does video; the file is not made.\n");

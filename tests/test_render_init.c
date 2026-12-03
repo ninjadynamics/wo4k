@@ -1,6 +1,9 @@
 ﻿/* Run the production renderer's entire hook initialization against a mapped,
  * privately owned game image. No process/GPU/user setting is changed. */
 #include "../src/runtime/render_patch.c"
+/* The fixture links no C library; newer clang turns some zeroing into memset calls. */
+void *memset(void *to,int value,size_t count);
+void *memset(void *to,int value,size_t count){volatile BYTE *p=(volatile BYTE *)to;while(count--)*p++=(BYTE)value;return to;}
 static UINT race_ui_event=99;
 static UINT native_effect_calls;
 static SHORT observed_native_key;
@@ -222,7 +225,7 @@ void __stdcall test_entry(void){
     test_world_material_gpu();
     test_hd_world_packets();
     BYTE *image=VirtualAlloc(0,0x7ee000,MEM_COMMIT|MEM_RESERVE,PAGE_EXECUTE_READWRITE);if(!image)ExitProcess(5);
-    WCHAR root[MAX_PATH],path[MAX_PATH];
+    static WCHAR root[MAX_PATH],path[MAX_PATH]; /* (static: the frame stays well under the 4 KB past which clang calls __alloca, which is not linked) */
     UINT length=GetEnvironmentVariableW(L"WO_TEST_GAME_ROOT",root,MAX_PATH);
     if(!length || length>MAX_PATH-32)ExitProcess(1);
     for(UINT i=0;i<length;++i)path[i]=root[i];
@@ -394,7 +397,7 @@ void __stdcall test_entry(void){
     if(art_blits!=2 || art_flushes || *(DWORD *)(image+0x4f57b4) || *(DWORD *)(image+0x4f57b0)!=1)ExitProcess(36);
     startup_flush(0);if(art_blits!=2 || art_flushes!=1)ExitProcess(39);
     test_startup_notice_fade(image);
-    BYTE instructions[28]={8,8,1,0},rewritten[512];
+    BYTE instructions[28]={8,8,1,0};static BYTE rewritten[512];
     *(DWORD *)(instructions+4)=1;*(DWORD *)(instructions+8)=123;
     instructions[12]=3;instructions[13]=8;*(WORD *)(instructions+14)=1;
     instructions[24]=11;ui_hd_pages[22].handle=123;
