@@ -75,6 +75,21 @@ static DWORD run(const wchar_t *arguments)
     return run_logged(arguments, NULL);
 }
 
+/* Whether what the recorder wrote holds `text`. */
+static bool log_says(const wchar_t *log, const char *text)
+{
+    char all[4096];
+    DWORD got = 0;
+    HANDLE in = CreateFileW(log, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (in == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    BOOL read = ReadFile(in, all, sizeof(all) - 1, &got, NULL);
+    CloseHandle(in);
+    all[read ? got : 0] = '\0';
+    return strstr(all, text) != NULL;
+}
+
 /* After a failed recording: its exit code and what it wrote, so a build machine's log says why. */
 static void show_log(const wchar_t *log, DWORD code)
 {
@@ -102,8 +117,7 @@ static bool has_video_device(void)
     CreateFn create = module != NULL ? (CreateFn)(AnyFunction)GetProcAddress(module, "D3D11CreateDevice") : NULL;
     ID3D11Device *device = NULL;
     ID3D11DeviceContext *context = NULL;
-    /* The very device the recorder makes (record_capture.c): a build machine's display adapter
-     * may give one for video alone and refuse it with BGRA as well. */
+    /* The device the recorder asks for (record_capture.c). */
     if (create == NULL || LoadLibraryW(L"mfplat.dll") == NULL || LoadLibraryW(L"mfreadwrite.dll") == NULL ||
         FAILED(create(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL,
             D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT, NULL, 0,
@@ -246,9 +260,19 @@ int main(void)
     CHECK(run(L"") == 2, "no arguments");
     CHECK(run(L"--game-root C:\\ --game-pid 1") == 2, "no stop event");
     CHECK(run(L"--nonsense 1") == 2, "an unknown option");
-    if (has_video_device()) {
+    const bool device = has_video_device();
+    DWORD code = 0;
+    if (device) {
         DeleteFileW(WORK_DIR L"\\probe.mp4");
-        DWORD code = run_logged(L"--quiet --probe " WORK_DIR L"\\probe.mp4", WORK_DIR L"\\probe.log");
+        code = run_logged(L"--quiet --probe " WORK_DIR L"\\probe.mp4", WORK_DIR L"\\probe.log");
+    }
+    /* The recorder loads only from System32 and may still be refused the device this process got
+     * (GitHub's runner: D3D11CreateDevice 0x80004002); what it says decides, not this process. */
+    const bool no_device = code != 0 && log_says(WORK_DIR L"\\probe.log", "\"call\":\"D3D11CreateDevice\"");
+    if (no_device) {
+        show_log(WORK_DIR L"\\probe.log", code);
+    }
+    if (device && !no_device) {
         CHECK(code == 0, "the probe records");
         if (code != 0) {
             show_log(WORK_DIR L"\\probe.log", code);
@@ -262,6 +286,8 @@ int main(void)
             show_log(WORK_DIR L"\\probe55.log", code);
         }
         check_file(WORK_DIR L"\\probe55.mp4", 110);
+    } else if (no_device) {
+        printf("SKIP: the recorder is refused a graphics device here; the file is not made.\n");
     } else {
         printf("SKIP: no graphics card that does video; the file is not made.\n");
     }
