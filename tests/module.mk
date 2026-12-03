@@ -27,3 +27,17 @@ DEPFILES += $(patsubst tests/%.c,$(BUILD)/obj/tests/%.d,$(LOCAL_TEST_SOURCES))
 .PHONY: test-local
 test-local: $(patsubst %,%.run,$(LOCAL_TEST_EXES))
 HELP_TARGETS += test-local
+
+# On demand only, never part of "make test": every track raced on autopilot and its frames
+# measured; it fails a track whose frame rate dips under 165 after the first two seconds. It takes
+# the screen for minutes (three per track) and needs the display at 165 Hz:
+#   mingw32-make test-perf                                 (all eight tracks, 180 s each)
+#   mingw32-make test-perf PERF="--seconds 60 talons gare"
+#   build\tests\perf\track_fps.exe --frames logs\perf-talons.bin   (measure a kept run again)
+PERF_TEST := $(BUILD)/tests/perf/track_fps.exe
+DEPFILES += $(BUILD)/obj/tests/perf/track_fps.d
+
+.PHONY: test-perf
+test-perf: $(PERF_TEST)
+	@$(call winpath,$(PERF_TEST)) $(PERF)
+HELP_TARGETS += test-perf

@@ -450,8 +450,7 @@ static void glow_triangles(const BYTE *triangles,UINT n,const BYTE *vertices,UIN
             continue;
         }
         if(top<48u)continue;
-        float scale = (kind == 14) ? 0.45f : ((lb_baked_active && (kind == KIND_TRAIL || kind == KIND_SPRITE)) ? 0.34f : 0.65f);
-        glow_add((const LitVertex *)(vertices+t[0]*32),(const LitVertex *)(vertices+t[1]*32),(const LitVertex *)(vertices+t[2]*32),0,(float)top*scale*(1.0f/255.0f));
+        glow_add((const LitVertex *)(vertices+t[0]*32),(const LitVertex *)(vertices+t[1]*32),(const LitVertex *)(vertices+t[2]*32),0,(float)top*(kind==14?0.45f:0.65f)*(1.0f/255.0f));
     }
 }
 /* The list by layers, or 0 when it is so already, or must not be. */

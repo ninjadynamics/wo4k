@@ -1,0 +1,8 @@
+# Icy blue "counter furnace" along ceiling pipes (marks from the user's screenshots, 2026-12-02 23:21-23:25)
+# world x z (free camera: -cam.x, -cam.z), nearest main path index
+run   -39540 5697     -39424 33312    # path 1..17, four parallel pipes, ends at FEED ME board
+run   -27211 70492    8899 86196      # path 40..64, four pipes, end in corner by the cat board
+spot  14148 85729                     # path 67, fat cross pipes over the track
+run   38370 71271     38307 36447     # path 86..105, four pipes from the beam by the red lattice
+fat   38958 34194     38663 5208      # one big fat pipe along x~38.8k, high (y~7970) down to ~1554
+# scrapped: -14689 -95243 (huge side tubes)

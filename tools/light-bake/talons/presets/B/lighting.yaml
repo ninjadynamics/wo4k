@@ -1,0 +1,327 @@
+# WO4K Per-Track Lighting Configuration
+#
+# Pure lighting parameters only — all original game color tones and hues are
+# preserved untouched (zero tinting, zero split-toning, zero hue shifts).
+# Loaded by runtime/wohr.dll and hot-reloaded automatically while racing (~0.5 s).
+#
+# Shadow lift & highlight curve (monotonic, preserves pure black & white):
+#   shadows:        0..300  (0 = neutral; lifts dark shadows cleanly without crushing)
+#   highlights:     0..300  (100 = neutral; upper-half highlight gain)
+#
+# Per-track scene lighting (hue-preserving scalar curve on opaque world geometry;
+# never touches HUD, text, exhaust trails, or blended sprites):
+#   exposure:       linear intensity multiplier
+#   contrast:       S-curve contrast around mid-grey (1.0 = neutral, zero shadow crush)
+#   gamma:          midtone power curve (<1 = open, readable shadows; 1.0 = neutral)
+#   sky_exposure:   hue-preserving sky dome intensity multiplier (1.0 = neutral;
+#                   restores Sagarmatha's 42% and Valparaiso's 34% crushed skies)
+#
+# Per-track pure-white directional sun + hemisphere shading on TRACK.TRF normals
+# (original baked luminance acts as an occlusion mask so tunnels stay dark):
+#   track_boost:    road/wall brightness balance before directional sunlight
+#   sun_dir:        [X, Y, Z] direction toward the light source (Y is up)
+#   sun_strength:   0.0 = off, >0 = gentle directional light on facing slopes/walls
+#   sky_strength:   0.0..1.0 hemisphere separation between sky-facing & shaded walls
+#   shadow_depth:   0.0..1.0 brightness floor of shaded walls under hemisphere light
+#   shadow_floor:   0..1 baked luminance below which sun is occluded (tunnels)
+#   shadow_ceil:    0..1 baked luminance above which sun reaches full strength
+#
+# Metal ships (race ships and the menus' ship):
+#   rt_ship_metal:  0..2 light of the surroundings on the ships, coloured raw metal
+#                   (0 = the game's own ships; the menus' ship uses the defaults)
+#   rt_ship_shine:  0..2 how shiny that metal is: its highlights, and how what it mirrors stands out
+#   rt_ship_relief: 0..2 how deep their panels, joints and beaten grain are cut (0 = flat)
+#   rt_ship_round:  0..1 how far their panels shade as one rounded surface (0 = flat)
+#   rt_ship_exhaust: 0..2 blue light of a ship's exhaust on its own hull and on a metal
+#                   track (0 = none)
+#
+# The light of a track is traced from what gives it, listed in lights.txt, and kept in light\;
+# what its scenery and road are made of is in materials.txt. On top of it:
+#   rt_frosting:    true | false: what shines and mirrors, the wet, the puddles and the ice;
+#                   false shows the light alone
+#
+# Metal track (it reflects what is round it; 0 = painted, as baked):
+#   rt_track_metal: 0..1 the road and its walls
+#   rt_scene_metal: 0..1 the scenery
+#   rt_track_wet:   0..1.5 how wet the road is: 0 dry, 0.35 damp, 1 soaked
+#   rt_track_rain:  0 | 1 does it rain: puddles, with rings where the drops of the game's rain come down
+#   rt_track_dry:   0..2 the shine of what is dry: each material's own (materials.txt); a dry track's road, from 1 on,
+#                   shows lamps and lit signs as soft streaks from low down, whatever it is made of (below 0.6 it does not)
+#   rt_track_ice:   0..1 how far what is wet is frozen
+#   rt_track_under: 0..1 how wet it is well inside its tunnels
+#   rt_track_expose: 0.2..8 how bright what the road mirrors is shown, its lamps above all
+#   rt_track_least: 0..1 the share of the shine the clouds leave everywhere
+#   rt_track_rough: 0..1 how far that is drawn out (ice 0.1, asphalt 0.5)
+#   rt_track_ripple: 0..2 how much its water moves (ice 0, rain 1)
+#   rt_track_pools: 0..2 how much of the level road stands under water where it rains
+#   rt_track_rails: 0..2 how much its rails mirror, as rough metal (0 = none)
+#   rt_track_relief: 0..2 how deep the road's grain, joints and plates are cut (its normal map; 0 = flat)
+#   rt_scene_gloss: 0..2 how much scenery of metal or glass mirrors (materials.txt)
+#   rt_track_shine: 0..2 lamps on that metal, or by day (rt_mode: day_full) the sky (0 = none)
+#
+# Scenery lit by the texel (a light texture traced when a level loads):
+#   rt_scene_light: 0..2 sun or moon, and the lamps of the night, with their shadows
+#                   (0 = the scenery's corners alone are lit, as before)
+#   sun_dir:        at night it is where the moon stands
+#
+# Dynamic saturation (Purkinje-only, strictly capped <= 1.00x native saturation):
+#   rt_dynamic_sat: true | false (0.66x deep shade / 0.84x soft shade / 1.00x lit)
+#
+# Multi-bounce BVH ray tracing (pure C, baked once on track load across 4 threads):
+#   rt_mode:        off | day_full | day_preserve | night_local
+
+defaults:
+  rt_frosting: true
+  rt_ship_metal: 1.00
+  rt_ship_shine: 1.40
+  rt_ship_relief: 1.00
+  rt_ship_round: 0.60
+  rt_ship_exhaust: 1.00
+  rt_scene_light: 1.00
+  rt_track_wet: 0.00
+  rt_track_dry: 1.40
+  rt_track_ice: 0.00
+  rt_track_least: 0.45
+  rt_track_expose: 1.40
+  rt_track_under: 0.00
+  rt_track_rain: 0
+  rt_scene_gloss: 1.00
+  rt_track_rough: 0.50
+  rt_track_ripple: 0.35
+  rt_track_pools: 0.50
+  rt_track_rails: 1.00
+  rt_track_relief: 1.00
+  shadows: 65
+  highlights: 100
+  exposure: 1.70
+  contrast: 1.00
+  gamma: 0.90
+  sky_exposure: 1.00
+  track_boost: 1.00
+  sun_dir: [0.45, 0.72, 0.52]
+  sun_strength: 0.00
+  sky_strength: 0.00
+  shadow_depth: 0.82
+  shadow_floor: 0.06
+  shadow_ceil: 0.22
+  rt_mode: day_preserve
+  rt_bounces: 3
+  rt_sun_boost: 1.15
+  rt_sky_fill: 0.84
+  rt_gi_bounce: 0.65
+  rt_sun_cone: 0.060
+  rt_dynamic_sat: true
+
+tracks:
+  # TRACK01 — Talon's Reach (Preset B: Concept Art Look)
+  talons_reach:
+    rt_board_gloss: 1.45
+    rt_screens: 1.0
+    rt_bloom: 0.44
+    shadows: 65
+    exposure: 1.72
+    contrast: 1.00
+    gamma: 0.90
+    sun_dir: [0.84, 0.52, -0.12]
+    rt_track_metal: 1.00
+    rt_scene_metal: 0.90
+    rt_scene_gloss: 1.85
+    rt_track_wet: 0.96
+    rt_track_under: 1.00
+    rt_track_rough: 0.24
+    rt_track_expose: 3.40
+    rt_track_least: 0.88
+    rt_track_ripple: 0.14
+    rt_track_rails: 1.80
+    rt_track_relief: 1.30
+    rt_ship_metal: 1.25
+    rt_ship_shine: 1.85
+    rt_ship_relief: 1.30
+    rt_ship_exhaust: 1.08
+    rt_mode: night_local
+    rt_sun_boost: 0.90
+    rt_sky_fill: 0.78
+    rt_gi_bounce: 0.72
+    rt_sun_cone: 0.055
+    rt_sat: 0.92
+    rt_dynamic_sat: false
+
+  # TRACK08 — Sagarmatha
+  sagarmatha:
+    rt_board_gloss: 1.0
+    rt_screens: 1.0
+    rt_bloom: 0
+    shadows: 80
+    exposure: 1.78
+    contrast: 1.00
+    gamma: 0.86
+    sky_exposure: 2.35
+    track_boost: 1.18
+    sun_dir: [0.612, 0.707, 0.354]
+    sun_strength: 0.42
+    sky_strength: 0.22
+    shadow_depth: 0.82
+    shadow_floor: 0.07
+    shadow_ceil: 0.20
+    rt_track_metal: 1.00
+    rt_track_relief: 0.00
+    rt_track_expose: 0.60
+    rt_track_rough: 0.12
+    rt_track_ripple: 0.00
+    rt_track_wet: 0.90
+    rt_track_dry: 1.00
+    rt_track_ice: 1.00
+    rt_track_least: 0.30
+    rt_mode: day_full
+    rt_sun_boost: 1.15
+    rt_sky_fill: 0.84
+    rt_gi_bounce: 0.68
+    rt_sun_cone: 0.060
+    rt_dynamic_sat: true
+
+  # TRACK13 — Valparaiso
+  valparaiso:
+    rt_board_gloss: 1.0
+    rt_screens: 1.0
+    rt_bloom: 0
+    rt_sat_hold: 1.0
+    shadows: 95
+    exposure: 1.78
+    contrast: 1.00
+    gamma: 0.84
+    sky_exposure: 2.15
+    track_boost: 1.15
+    sun_dir: [-0.324, 0.643, -0.694]
+    sun_strength: 0.38
+    sky_strength: 0.22
+    shadow_depth: 0.82
+    shadow_floor: 0.07
+    shadow_ceil: 0.20
+    rt_track_metal: 1.00
+    rt_track_expose: 0.70
+    rt_track_wet: 0.00
+    rt_track_dry: 0.55
+    rt_mode: day_full
+    rt_sun_boost: 1.16
+    rt_sky_fill: 0.86
+    rt_gi_bounce: 0.66
+    rt_sun_cone: 0.065
+    rt_dynamic_sat: true
+
+  # TRACK20 — Phenitia Park
+  phenitia_park:
+    rt_board_gloss: 1.0
+    rt_screens: 1.0
+    rt_bloom: 0
+    shadows: 85
+    exposure: 1.75
+    contrast: 1.00
+    gamma: 0.86
+    track_boost: 1.12
+    sun_dir: [0.76, 0.42, 0.49]
+    sun_strength: 0.35
+    sky_strength: 0.20
+    shadow_depth: 0.84
+    shadow_floor: 0.06
+    shadow_ceil: 0.22
+    rt_track_metal: 1.00
+    rt_track_expose: 3.60
+    rt_track_wet: 0.05
+    rt_mode: day_full
+    rt_sun_boost: 0.92
+    rt_sky_fill: 1.14
+    rt_gi_bounce: 0.78
+    rt_sun_cone: 0.075
+    rt_dynamic_sat: true
+
+  # TRACK02 — Gare d'Europa
+  gare_deuropa:
+    rt_board_gloss: 1.0
+    rt_screens: 1.0
+    rt_bloom: 0
+    shadows: 60
+    exposure: 1.74
+    contrast: 1.00
+    gamma: 0.90
+    rt_track_metal: 1.00
+    rt_track_rough: 0.42
+    rt_track_ripple: 1.00
+    rt_track_wet: 1.00
+    rt_track_rain: 1
+    rt_track_expose: 1.90
+    rt_track_dry: 1.70
+    rt_mode: night_local
+    rt_sky_fill: 0.35
+    rt_gi_bounce: 0.60
+    rt_dynamic_sat: true
+
+  # TRACK17 — Odessa Keys
+  odessa_keys:
+    rt_board_gloss: 1.0
+    rt_screens: 1.0
+    rt_bloom: 0
+    shadows: 60
+    exposure: 1.74
+    contrast: 1.00
+    gamma: 0.90
+    rt_track_metal: 1.00
+    rt_track_shine: 1.35
+    sun_dir: [0.72, 0.42, 0.30]
+    rt_track_wet: 0.35
+    rt_track_under: 0.50
+    rt_track_expose: 1.50
+    rt_mode: night_local
+    rt_sky_fill: 0.38
+    rt_gi_bounce: 0.62
+    rt_dynamic_sat: true
+
+  # TRACK06 — Vostok Island
+  vostok_island:
+    rt_board_gloss: 1.0
+    rt_screens: 1.0
+    rt_bloom: 0
+    shadows: 70
+    exposure: 1.76
+    contrast: 1.00
+    gamma: 0.88
+    track_boost: 1.14
+    sun_dir: [-0.55, 0.52, 0.65]
+    sun_strength: 0.25
+    sky_strength: 0.18
+    shadow_depth: 0.84
+    shadow_floor: 0.08
+    shadow_ceil: 0.24
+    rt_track_metal: 1.00
+    rt_track_expose: 6.00
+    rt_track_wet: 0.00
+    rt_mode: night_local
+    rt_sky_fill: 0.42
+    rt_gi_bounce: 0.68
+    rt_dynamic_sat: true
+
+  # TRACK07 — Spilskinanke
+  spilskinanke:
+    rt_board_gloss: 1.0
+    rt_screens: 1.0
+    rt_bloom: 0
+    shadows: 70
+    exposure: 1.76
+    contrast: 1.00
+    gamma: 0.88
+    track_boost: 1.14
+    sun_dir: [0.60, 0.45, -0.66]
+    sun_strength: 0.25
+    sky_strength: 0.18
+    shadow_depth: 0.84
+    shadow_floor: 0.06
+    shadow_ceil: 0.22
+    rt_track_metal: 1.00
+    rt_track_wet: 0.35
+    rt_track_rain: 1
+    rt_track_ripple: 1.00
+    rt_track_under: 0.30
+    rt_track_expose: 1.60
+    rt_mode: night_local
+    rt_sky_fill: 0.42
+    rt_gi_bounce: 0.65
+    rt_dynamic_sat: true

@@ -61,7 +61,7 @@ static UINT bloom_end(BloomMake *m) {
     *(DWORD *)(m->start + 12) = m->n;
     return (UINT)(m->p - m->data);
 }
-#define BLOOM_ENGINE 40.0f
+#define BLOOM_ENGINE 75.0f
 /* One of the mask's triangles, or two: the part of it that is before the eye. view: it is not yet as the eye has it. */
 static UINT bloom_triangle(BloomMake *m, const RtVec3 *p, const float *view, const float (*uv)[2], float px, float py, float wide, float high, float near_by, float level) {
     float at[3][5], out[4][5];
@@ -133,9 +133,8 @@ static void bloom_emits(BloomMake *m, float wide, float high) {
             float x = (k == 0 ? -BLOOM_ENGINE : k == 1 ? BLOOM_ENGINE : 0) / 4096.0f, y = (-(15.0f + glow_up_offset) + (k == 2 ? -BLOOM_ENGINE : k == 3 ? BLOOM_ENGINE : 0)) / 4096.0f, z = -(420.0f + glow_aft_offset) / 4096.0f;
             at[k] = rv3(x * g[0] + y * g[4] + z * g[8] + g[12], x * g[1] + y * g[5] + z * g[9] + g[13], x * g[2] + y * g[6] + z * g[10] + g[14]);
         }
-        float eng = light_clamp(level * 0.34f, 0, 1);
-        tri[0] = at[0]; tri[1] = at[2]; tri[2] = at[1]; n += bloom_triangle(m, tri, view, 0, px, py, wide, high, near_by, eng);
-        tri[0] = at[0]; tri[1] = at[1]; tri[2] = at[3]; n += bloom_triangle(m, tri, view, 0, px, py, wide, high, near_by, eng);
+        tri[0] = at[0]; tri[1] = at[2]; tri[2] = at[1]; n += bloom_triangle(m, tri, view, 0, px, py, wide, high, near_by, light_clamp(level, 0, 1));
+        tri[0] = at[0]; tri[1] = at[1]; tri[2] = at[3]; n += bloom_triangle(m, tri, view, 0, px, py, wide, high, near_by, light_clamp(level, 0, 1));
     }
     }
         if (n) *(WORD *)(list + 2) = (WORD)n; else m->p = list;

@@ -3907,6 +3907,7 @@ static void lb_face_mean(UINT t, void *arg) { /* what comes straight to a triang
  * has its faces in is of no matter; what is not there is worked out as the level loads. */
 #define LB_MAGIC 0x334c4f57u
 typedef struct LbKept { DWORD magic, patches, lamps, hung, wide, high; float sky[3], horizon[3], sun[3]; } LbKept;
+_Static_assert(sizeof(LbKept) == 60 && sizeof(LbPatch) == 40 && sizeof(LbLight) == 52, "light files: keep core/wo_lightcheck.c and tools/light-bake in step");
 static BYTE *lb_kept, *lb_kept_pixels, *lb_over_kept;
 static UINT lb_found, lb_missed;
 static const LbPatch *lb_patch;

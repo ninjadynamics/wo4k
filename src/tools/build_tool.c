@@ -33,6 +33,10 @@
  *   wo4k-build upscale <assets/sd> <assets/hd> 2|4 [<assets/auth>]
  *       A set of neurally upscaled textures from the debanded ones, less
  *       those the authored folder has. See build_upscale.c.
+ *   wo4k-build light-check <folder>
+ *       A light folder (manifests, or a preset: lighting.yaml, lights.txt,
+ *       materials.txt and light/) checked the way the game reads it, before
+ *       it is installed or played. See core/wo_lightcheck.c.
  *
  * Outputs are written only when their content changes, so dependent targets
  * are not rebuilt needlessly. */
@@ -41,6 +45,7 @@
 
 #include "core/wo_fs.h"
 #include "core/wo_json.h"
+#include "core/wo_lightcheck.h"
 #include "core/wo_music.h"
 #include "core/wo_sdtex.h"
 #include "core/wo_win.h"
@@ -150,6 +155,20 @@ static bool release_notes(const char *changelog, const char *version, const char
     return ok;
 }
 
+static void light_check_line(void *context, bool problem, const char *text) {
+    (void)context;
+    printf("%s %s\n", problem ? "PROBLEM" : "  ok   ", text);
+}
+
+static bool light_check(const char *folder, WoError *error) {
+    size_t problems = wo_light_check(folder, light_check_line, NULL);
+    if (problems != 0) {
+        return wo_fail(error, WO_ERR_FORMAT, "%zu problem%s in %s.", problems, problems == 1 ? "" : "s", folder);
+    }
+    printf("%s is ready.\n", folder);
+    return true;
+}
+
 int wmain(int argc, wchar_t **argv);
 
 int wmain(int argc, wchar_t **argv) {
@@ -192,6 +211,8 @@ int wmain(int argc, wchar_t **argv) {
         bool extracted = false;
         WoMusicBank bank = wo_str_eq(args[4], "pc") ? WO_MUSIC_PC : WO_MUSIC_PSX;
         ok = wo_music_extract(args[2], args[3], bank, false, &extracted, &error);
+    } else if (argc == 3 && wo_str_eq(args[1], "light-check")) {
+        ok = light_check(args[2], &error);
     } else {
         fprintf(stderr, "usage: wo4k-build icon <in.png> <out.ico>\n"
                         "       wo4k-build hd-catalog <hd-textures.json> <out.h>\n"
@@ -206,7 +227,8 @@ int wmain(int argc, wchar_t **argv) {
                         "       wo4k-build billboard-layout <export.json> <manifests/billboard-layout.json>\n"
                         "       wo4k-build auth [<port>]\n"
                         "       wo4k-build sky [<port>]\n"
-                        "       wo4k-build upscale <originals> <assets/hd> 2|4 [<assets/auth>]\n");
+                        "       wo4k-build upscale <originals> <assets/hd> 2|4 [<assets/auth>]\n"
+                        "       wo4k-build light-check <folder>\n");
         ok = false;
         wo_fail(&error, WO_ERR_FORMAT, "Invalid arguments.");
     }
