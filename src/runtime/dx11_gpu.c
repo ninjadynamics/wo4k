@@ -178,8 +178,11 @@ static void dx_clock_end(void) {
 static const char dx_hlsl[] =
     "cbuffer Draw : register(b0) { uint4 mode; float4 extra; };\n"
     "struct VI { float4 p : POSITION; float4 c : COLOR0; float4 s : COLOR1; float2 t : TEXCOORD0; };\n"
-    "struct PI { float4 p : SV_Position; float4 c : COLOR0; float4 s : COLOR1; float2 t : TEXCOORD0; };\n"
-    "struct PF { float4 p : SV_Position; nointerpolation float4 c : COLOR0; nointerpolation float4 s : COLOR1; float2 t : TEXCOORD0; };\n"
+    /* centroid: with several samples to a pixel, it is shaded once, at its middle; on an edge that middle can lie
+     * outside the triangle, and the picture was read past its edge, from the tile beside it on the page: a dark
+     * column where two pieces met (Bruno's hairline, 2026-12-04; gone with one sample). Read within what is covered. */
+    "struct PI { float4 p : SV_Position; centroid float4 c : COLOR0; centroid float4 s : COLOR1; centroid float2 t : TEXCOORD0; };\n"
+    "struct PF { float4 p : SV_Position; nointerpolation float4 c : COLOR0; nointerpolation float4 s : COLOR1; centroid float2 t : TEXCOORD0; };\n"
     "PI vs_main(VI i) { PI o; o.p = i.p; o.c = i.c; o.s = i.s; o.t = i.t; return o; }\n"
     "PF vs_flat(VI i) { PF o; o.p = i.p; o.c = i.c; o.s = i.s; o.t = i.t; return o; }\n"
     "Texture2D image : register(t0); SamplerState how : register(s0);\n"

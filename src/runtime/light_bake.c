@@ -3991,7 +3991,7 @@ static const LbPatch *lb_patch_of(const LmFace *f, BYTE *turn) {
             for (; o < k->corners; ++o) {
                 float w[3];
                 lb_corner(k, o, w);
-                if (!(used >> o & 1) && rt_fabs(w[0] - p[c][0]) < 3.0f && rt_fabs(w[1] - p[c][1]) < 3.0f && rt_fabs(w[2] - p[c][2]) < 3.0f) break;
+                if (!(used >> o & 1) && rt_fabs(w[0] - p[c][0]) < 4.0f && rt_fabs(w[1] - p[c][1]) < 4.0f && rt_fabs(w[2] - p[c][2]) < 4.0f) break; /* (kept by whole units; sealed corners moved up to 3: scene_weld.c) */
             }
             if (o == k->corners) break;
             used |= 1u << o; turn[c] = (BYTE)o;

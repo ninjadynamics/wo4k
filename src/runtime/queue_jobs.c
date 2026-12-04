@@ -87,6 +87,32 @@ static BYTE *queue_head(BYTE *p, BYTE **op) {
     *(DWORD *)(p + 4) = 1; for (UINT i = 8; i < 20; ++i) p[i] = 0;
     return p + 20;
 }
+/* Whether an entry's matrix is a static object's place and the view (tl_view.c, ExactView): its place, in o.
+ * Scenery only: the road's matrix is the game's own (1d2a0), turned within a few of the last digits of the view,
+ * and is left as the game has it (counted, 3). */
+static int queue_exact(const ExactView *e, const float *m, float *o) { /* 1 exactly; 2 turned as the view, not at whole units; 3 turned nearly so (the road); 0 neither */
+    static const BYTE at[9] = {0, 1, 2, 4, 5, 6, 8, 9, 10};
+    if (!e->ok) return 0;
+    for (UINT i = 0; i < 9; ++i) if (((const DWORD *)m)[at[i]] != ((const DWORD *)e->r)[i]) {
+        for (UINT k = 0; k < 9; ++k) if (m[at[k]] - e->r[k] > 1e-5f || e->r[k] - m[at[k]] > 1e-5f) return 0;
+        return 3;
+    }
+    float d[3];
+    for (UINT k = 0; k < 3; ++k) d[k] = m[12 + k] - e->vt[k];
+    for (UINT i = 0; i < 3; ++i) {
+        float u = (d[0] * e->r[i * 3 + 0] + d[1] * e->r[i * 3 + 1] + d[2] * e->r[i * 3 + 2]) * 4096.0f;
+        float k = (float)(LONG)(u < 0 ? u - 0.5f : u + 0.5f);
+        if (u - k > 0.1f || k - u > 0.1f) return 2; /* (rounded, a static one is a hundredth off at most) */
+        o[i] = k * (1.0f / 4096.0f);
+    }
+    return 1;
+}
+static void queue_exact_point(const ExactView *e, const float *o, const float *from, float *to) { /* the world's, the camera's, turned */
+    float px = (from[0] + o[0]) + e->t[0], py = (from[1] + o[1]) + e->t[1], pz = (from[2] + o[2]) + e->t[2];
+    to[0] = px * e->r[0] + py * e->r[3] + pz * e->r[6];
+    to[1] = px * e->r[1] + py * e->r[4] + pz * e->r[7];
+    to[2] = px * e->r[2] + py * e->r[5] + pz * e->r[8];
+}
 /* A job's buffer, filled: on whatever thread. */
 static void queue_fill(TlJob *j, Scratch *s) {
     BYTE *p = queue_head(j->start, &j->op), *list = 0;
@@ -95,6 +121,8 @@ static void queue_fill(TlJob *j, Scratch *s) {
     const float gone_by = logo ? logo_gone_by() : 0;
     if (++s->stamp > 0xffffu) { for (UINT i = 0; i < SCRATCH_PLACES; ++i) s->place[i] = 0; s->stamp = 1; }
     const DWORD stamp = s->stamp << 16;
+    const ExactView *e = &j->exact;
+    LONG counted[4] = {0, 0, 0, 0};
     for (UINT i = 0; i < j->runs; ++i) {
         const QueueRun *r = queue_run + j->run + i;
         if (r->half != half || r->set != set) {
@@ -105,6 +133,9 @@ static void queue_fill(TlJob *j, Scratch *s) {
         }
         if (!list) { list = p; p[0] = 3; p[1] = 8; p += 4; listed = 0; }
         const float *m = (const float *)r->entry;
+        float o[3];
+        const int exact = queue_exact(e, m, o);
+        ++counted[exact];
         const float (*strip)[2] = logo && set == QUEUE_TURNING + TURN_ADVERT ? logo_lookup(r->from) : 0;
         const BYTE *tint = *(const DWORD *)(r->entry + 0x58) ? r->entry + 0x5c : 0;
         const WORD *t = r->triangles;
@@ -116,9 +147,12 @@ static void queue_fill(TlJob *j, Scratch *s) {
                 if ((as & 0xffff0000u) != stamp) {
                     const float *from = (const float *)(r->from + t[q]);
                     float *to = (float *)(j->data + n * 32u), x = from[0], y = from[1], z = from[2];
-                    to[0] = x * m[0] + y * m[4] + z * m[8] + m[12];
-                    to[1] = x * m[1] + y * m[5] + z * m[9] + m[13];
-                    to[2] = x * m[2] + y * m[6] + z * m[10] + m[14];
+                    if (exact == 1) queue_exact_point(e, o, from, to);
+                    else {
+                        to[0] = x * m[0] + y * m[4] + z * m[8] + m[12];
+                        to[1] = x * m[1] + y * m[5] + z * m[9] + m[13];
+                        to[2] = x * m[2] + y * m[6] + z * m[10] + m[14];
+                    }
                     for (UINT e = 3; e < 8; ++e) ((DWORD *)to)[e] = ((const DWORD *)from)[e];
                     if (strip) { to[6] = strip[t[q]][0] + gone_by; to[7] = strip[t[q]][1]; }
                     else if (set >= QUEUE_TURNING) turn_move(set - QUEUE_TURNING, to + 6, to + 7);
@@ -134,6 +168,7 @@ static void queue_fill(TlJob *j, Scratch *s) {
     }
     if (list) *(WORD *)(list + 2) = (WORD)listed;
     if (j->closes && half != 1) p = queue_state(p, 27, 1);
+    InterlockedExchangeAdd(&exact_runs, counted[1]); InterlockedExchangeAdd(&exact_near_runs, counted[2]); InterlockedExchangeAdd(&exact_other_runs, counted[0]); InterlockedExchangeAdd(&exact_close_runs, counted[3]);
     j->count = n;
     j->length = (UINT)(p - j->start);
 }

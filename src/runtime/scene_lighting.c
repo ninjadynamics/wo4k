@@ -587,6 +587,8 @@ static BOOL scene_any_dynamic_sat(void) {
     return FALSE;
 }
 static void rt_forget_level(void);
+static BOOL scene_welded; /* this level's scenery is sealed (scene_weld.c) */
+static void scene_weld_level(void);
 static void scene_level_load_frame(void) {
     /* Every load screen frame is loading; the last level is forgotten only when a load begins (none for two
      * seconds before). The game shows a load frame once more after the race's first: forgetting there threw
@@ -597,10 +599,11 @@ static void scene_level_load_frame(void) {
     last=now;
     scene_level_loading=TRUE;
     if(!begins)return;
-    rt_forget_level();view_cull_forget();view_track.track=0;
+    rt_forget_level();view_cull_forget();view_track.track=0;scene_welded=FALSE;
     scene_track_faces_ptr=0;scene_track_face_count=0;scene_track_applied_gen=0;
 }
 static void scene_light_prepare_now(void) {
+    scene_weld_level(); /* (before anything works out from where its corners are) */
     if(scene_yaml_path[0]) {
         DWORD now=GetTickCount();
         if(now-scene_yaml_last_check>=500) {

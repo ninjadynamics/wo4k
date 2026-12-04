@@ -18,6 +18,32 @@ typedef struct TlView {
     BOOL ready;
 } TlView;
 static TlView tl_view, tl_mirror[2]; /* the mirror's: of what is cut at the water, and of the sky */
+/* The camera's view, as this frame's scenery is put in front of it (precise_transform). Each object's points
+ * were moved by a matrix of its own, its place and the view rounded into one: two objects' corners at one place
+ * in the world came out a hair apart (a hundredth of a pixel at 300 units, a fifth at 20), and where the screen's
+ * samples fell between them, what was behind showed through, a dotted hairline as the camera turned. A static
+ * object stands at whole units, so its place is had back from its matrix exactly, and its points are put as the
+ * world's first (exact), then the camera's (exact near it: two numbers close together), then turned: the same
+ * for every object, so a corner they share is one point on the screen. Off unless WO4K_EXACT=1: tried for Bruno's
+ * hairline in a light strip on 2026-12-04, and it was not that one (kept for the next). */
+typedef struct ExactView { float r[9], vt[3], t[3]; BOOL ok; } ExactView; /* turned; moved, as the view has it; the camera's place */
+static ExactView exact_view;
+static volatile LONG exact_runs, exact_near_runs, exact_other_runs, exact_close_runs; /* counted: put exactly; turned as the view, not at whole units; neither; turned within a hundred-thousandth of it (the road, left as it is) */
+static int exact_wanted = -1; /* WO4K_EXACT=1 (read once) */
+static void exact_view_take(const float *view) {
+    if (exact_wanted < 0) { WCHAR v[4]; exact_wanted = GetEnvironmentVariableW(L"WO4K_EXACT", v, 4) == 1 && v[0] == L'1'; }
+    ExactView e;
+    e.ok = exact_wanted > 0;
+    for (UINT i = 0; i < 3; ++i) { for (UINT j = 0; j < 3; ++j) e.r[i * 3 + j] = view[i * 4 + j]; e.vt[i] = view[12 + i]; }
+    for (UINT i = 0; i < 3; ++i) { /* (turned only: its rows square to one and meet square) */
+        e.t[i] = e.vt[0] * e.r[i * 3 + 0] + e.vt[1] * e.r[i * 3 + 1] + e.vt[2] * e.r[i * 3 + 2]; /* (turned back: (p + t) turned is p turned and moved) */
+        for (UINT k = 0; k < 3; ++k) {
+            float d = e.r[i * 3 + 0] * e.r[k * 3 + 0] + e.r[i * 3 + 1] * e.r[k * 3 + 1] + e.r[i * 3 + 2] * e.r[k * 3 + 2] - (i == k ? 1.0f : 0.0f);
+            if (d > 1e-4f || d < -1e-4f) e.ok = FALSE;
+        }
+    }
+    copy((BYTE *)&exact_view, (const BYTE *)&e, sizeof(e));
+}
 static BOOL tl_on = TRUE;
 static DWORD tl_frames;
 typedef struct TlDrawn { IDirect3DExecuteBuffer *buffer; DWORD flags, view, projection; BYTE stage, own; } TlDrawn;
@@ -39,6 +65,7 @@ typedef struct TlJob {
     BYTE *mirror;                        /* for the water: points, and then instructions */
     DWORD view, projection;
     FinishHow how;
+    ExactView exact;                     /* the view its scenery is put in front of (exact_view, as it was dealt) */
     UINT run, runs;                      /* queue_jobs.c: what it is filled with */
     BYTE stage, native, placed, mirrored, own, closes;
 } TlJob;

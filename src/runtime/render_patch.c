@@ -245,6 +245,7 @@ static void *hook(UINT rva,const BYTE *expected,UINT n,const void *replacement) 
 #include "scene_lighting.c"
 #include "shadow_patch.c"
 #include "rt_lighting.c"
+#include "scene_weld.c"
 #include "ship_menu_metal.c"
 #include "backdrop_patch.c"
 #include "rotation_patch.c"
@@ -480,6 +481,7 @@ static BOOL precise_transform(float *out,const BYTE *skeleton,UINT depth) {
                 precise_mul(view,cp,cr);
             } else copy((BYTE *)view,(const BYTE *)cp,sizeof(view));
             precise_mul(out,obj_world,view);
+            exact_view_take(view); /* (the same for all of a frame's: queue_jobs.c puts static scenery by it exactly) */
             return TRUE;
         }
         if(cam_anc && cam_anc==cam_root) {

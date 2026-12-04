@@ -65,6 +65,14 @@ static float tl_off(const TlView *v, const TlClip *c, UINT plane) { /* how far i
     default: return v->high * v->guard * c->w - c->y;
     }
 }
+/* Whether a comes after b, by where they are: an edge is always cut from the same end, so the two triangles that
+ * have it get one point where it is cut (from either end, the last digits differ: a hair between them). */
+static BOOL tl_after(const TlClip *a, const TlClip *b) {
+    if (a->x != b->x) return a->x > b->x;
+    if (a->y != b->y) return a->y > b->y;
+    if (a->z != b->z) return a->z > b->z;
+    return a->w > b->w;
+}
 static UINT tl_cut(const TlView *v, TlCorner *p, UINT n) { /* up to nine of them */
     TlCorner q[10];
     for (UINT plane = 0; plane < 6 && n >= 3; ++plane) {
@@ -74,6 +82,7 @@ static UINT tl_cut(const TlView *v, TlCorner *p, UINT n) { /* up to nine of them
             float da = tl_off(v, &a->c, plane), db = tl_off(v, &b->c, plane);
             if (da >= 0 && to < 10) copy((BYTE *)(q + to++), (const BYTE *)a, sizeof(*a));
             if ((da >= 0) != (db >= 0) && to < 10) {
+                if (tl_after(&a->c, &b->c)) { const TlCorner *s = a; a = b; b = s; float d = da; da = db; db = d; }
                 float t = da / (da - db);
                 TlCorner *o = q + to++;
                 const float *fa = (const float *)a, *fb = (const float *)b;
@@ -201,6 +210,9 @@ static void tl_prepare(void) {
         wo_render_event("tl_triangles", tl_triangles); wo_render_event("tl_out_triangles", tl_out_triangles);
         wo_render_event("tl_cut_triangles", tl_cut_triangles); wo_render_event("tl_points", tl_points); wo_render_event("tl_failed", tl_failed);
         wo_render_event("queue_batches_own", queue_batches_own); wo_render_event("queue_batches_native", queue_batches_native);
+        wo_render_event("exact_runs", (DWORD)exact_runs); wo_render_event("exact_near_runs", (DWORD)exact_near_runs); wo_render_event("exact_other_runs", (DWORD)exact_other_runs);
+        wo_render_event("exact_close_runs", (DWORD)exact_close_runs);
+        exact_runs = exact_near_runs = exact_other_runs = exact_close_runs = 0;
         queue_batches_own = queue_batches_native = 0;
         tl_triangles = tl_out_triangles = tl_cut_triangles = tl_points = tl_failed = 0;
     }
@@ -258,6 +270,7 @@ static TlJob *tl_next(UINT index) {
     rt_zero(j, sizeof(*j));
     j->index = index; j->stage = tl_stage;
     j->view = *(DWORD *)(game + 0x53f1d4); j->projection = *(DWORD *)(game + 0x53f1b0);
+    copy((BYTE *)&j->exact, (const BYTE *)&exact_view, sizeof(exact_view));
     j->mirrored = tl_mirror[0].ready && water_mirrored(tl_stage);
     return j;
 }
