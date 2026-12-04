@@ -12,7 +12,7 @@
 #define QUEUE_OWN 96u                 /* buffers */
 #define QUEUE_SPRITES (512u * 1024u)
 #define QUEUE_TURNING 30u             /* and one more: in place of a page's number (turning.c) */
-typedef struct QueueRun { const BYTE *entry; const LitVertex *from; const WORD *triangles; UINT count, base, points; WORD place; BYTE half, set; } QueueRun;
+typedef struct QueueRun { const BYTE *entry; const LitVertex *from; const WORD *triangles; UINT count, base, points; WORD place; BYTE half, set; const float (*uv)[2]; } QueueRun; /* uv: each point's place on the page, else its own (board_bars.c) */
 static QueueRun *queue_run, *queue_sorted; /* a frame's, as they are dealt; a batch's */
 static BYTE *queue_sprites;
 static IDirect3DExecuteBuffer *queue_own[QUEUE_OWN];
@@ -137,6 +137,8 @@ static void queue_fill(TlJob *j, Scratch *s) {
         const int exact = queue_exact(e, m, o);
         ++counted[exact];
         const float (*strip)[2] = logo && set == QUEUE_TURNING + TURN_ADVERT ? logo_lookup(r->from) : 0;
+        float shift = gone_by;
+        if (!strip && r->uv) { strip = r->uv; shift = 0; } /* a board's bars, from their fill */
         const BYTE *tint = *(const DWORD *)(r->entry + 0x58) ? r->entry + 0x5c : 0;
         const WORD *t = r->triangles;
         DWORD *place = s->place + r->base;
@@ -154,7 +156,7 @@ static void queue_fill(TlJob *j, Scratch *s) {
                         to[2] = x * m[2] + y * m[6] + z * m[10] + m[14];
                     }
                     for (UINT e = 3; e < 8; ++e) ((DWORD *)to)[e] = ((const DWORD *)from)[e];
-                    if (strip) { to[6] = strip[t[q]][0] + gone_by; to[7] = strip[t[q]][1]; }
+                    if (strip) { to[6] = strip[t[q]][0] + shift; to[7] = strip[t[q]][1]; }
                     else if (set >= QUEUE_TURNING) turn_move(set - QUEUE_TURNING, to + 6, to + 7);
                     if (tint) { BYTE *c = (BYTE *)(to + 4); c[2] = tint[0]; c[1] = tint[1]; c[0] = tint[2]; }
                     place[t[q]] = as = stamp | n++;
@@ -207,6 +209,7 @@ static BOOL queue_batch(UINT first, UINT end, BOOL grouped) {
     if (!tl_view.ready || !tl_scratch_made || !queue_rooms() || sets > 32u || (fading && !*(DWORD *)(game + 0x8ace0)) || *(int *)(game + 0x8bba8) > 0xb4) return FALSE;
     const UINT runs_kept = queue_runs, sprites_kept = queue_sprites_used, owns_kept = queue_owns;
     const UINT turns = sets > QUEUE_TURNING ? 0 : (turn_owns(TURN_CYCLE) ? 1u : 0u) | (turn_owns(TURN_ADVERT) && (board_advert.shown || logo_shown()) ? 2u : 0u);
+    const BOOL bars = bar_on();
     /* What there is of every page. */
     UINT at[64];
     for (UINT i = 0; i < 64; ++i) at[i] = 0;
@@ -228,7 +231,18 @@ static BOOL queue_batch(UINT first, UINT end, BOOL grouped) {
                 const WORD *own_triangles = (const WORD *)lists[s].triangles;
                 const LitVertex *from = *(const LitVertex *const *)(entry + 0x48);
                 const TurnList *turn = turns && (s == turn_place[0].slot || s == turn_place[1].slot) ? turn_lookup(lists, from, s) : 0;
+                const BarList *bar = !turn && bars ? bar_lookup(lists, from, s) : 0;
                 UINT all = lists[s].count;
+                if (bar && bar->all == all) {
+                    /* Its bars on their fills' pages; their points only they have (bar_shared), so put as theirs. */
+                    UINT at_triangle = bar->of + bar->outside;
+                    own_triangles = bar_triangle[bar->of]; all = bar->outside;
+                    for (UINT k = 0; k < BAR_SLOTS; at_triangle += bar->inside[k++]) if (bar->inside[k]) {
+                        if (n >= QUEUE_RUNS) goto not;
+                        queue_sorted[n++] = (QueueRun){entry, from, bar_triangle[at_triangle], bar->inside[k], base, count, (WORD)own, (BYTE)half, (BYTE)bar_slot[k], bar_uv + bar->uv};
+                        ++at[half * 32u + bar_slot[k]];
+                    }
+                }
                 if (turn) {
                     UINT at_triangle = turn->of + turn->outside;
                     own_triangles = turn_triangle[turn->of]; all = turn->outside;
@@ -237,19 +251,19 @@ static BOOL queue_batch(UINT first, UINT end, BOOL grouped) {
                         if (n >= QUEUE_RUNS || (away && base + (k + 2u) * count + sprites > SCRATCH_PLACES)) goto not;
                         const UINT as = away ? QUEUE_TURNING + k : s;
                         if (away) turning = (k + 1u) * count;
-                        queue_sorted[n++] = (QueueRun){entry, from, turn_triangle[at_triangle], turn->inside[k], away ? base + count + sprites + k * count : base, count, (WORD)own, (BYTE)half, (BYTE)as};
+                        queue_sorted[n++] = (QueueRun){entry, from, turn_triangle[at_triangle], turn->inside[k], away ? base + count + sprites + k * count : base, count, (WORD)own, (BYTE)half, (BYTE)as, 0};
                         ++at[half * 32u + as];
                     }
                 }
                 if (all) {
                     if (n >= QUEUE_RUNS) goto not;
-                    queue_sorted[n++] = (QueueRun){entry, from, own_triangles, all, base, count, (WORD)own, (BYTE)half, (BYTE)s};
+                    queue_sorted[n++] = (QueueRun){entry, from, own_triangles, all, base, count, (WORD)own, (BYTE)half, (BYTE)s, 0};
                     ++at[half * 32u + s];
                 }
             }
             if (quads && of[s]) {
                 if (n >= QUEUE_RUNS) goto not;
-                queue_sorted[n++] = (QueueRun){entry, points, sprite[s], of[s], base + count, sprites, (WORD)theirs, (BYTE)half, (BYTE)s};
+                queue_sorted[n++] = (QueueRun){entry, points, sprite[s], of[s], base + count, sprites, (WORD)theirs, (BYTE)half, (BYTE)s, 0};
                 ++at[half * 32u + s];
             }
         }

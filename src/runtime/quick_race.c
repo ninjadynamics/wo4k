@@ -53,6 +53,7 @@ static void quick_frame(BOOL race) {
     if((double)(now.QuadPart-quick_race.begun.QuadPart)<(double)refresh_frequency.QuadPart*quick_race.seconds)return;
     quick_race.racing=FALSE;
     wo_render_event("quick_race_over",quick_race.seconds);
+    scene_leaving=TRUE; /* (the game lets the level go while it draws its last frames: scene_lighting.c) */
     *(DWORD *)(game+0x65c330)=1;*(DWORD *)(game+0x89c70)=1;*(DWORD *)(game+0x65c364)=0x63; /* 1a7e2 */
     PostQuitMessage(0);
 }

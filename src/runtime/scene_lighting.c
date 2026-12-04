@@ -601,6 +601,8 @@ static BOOL scene_any_dynamic_sat(void) {
 static void rt_forget_level(void);
 static BOOL scene_welded; /* this level's scenery is sealed (scene_weld.c) */
 static void scene_weld_level(void);
+static void board_bars_prepare(void),board_bars_forget(void); /* board_bars.c: the boards' bars filled from their pictures */
+static BOOL scene_leaving; /* quick_race.c: the race was left (its level is let go before its last frames are drawn) */
 static void scene_level_load_frame(void) {
     /* Every load screen frame is loading; the last level is forgotten only when a load begins (none for two
      * seconds before). The game shows a load frame once more after the race's first: forgetting there threw
@@ -611,10 +613,11 @@ static void scene_level_load_frame(void) {
     last=now;
     scene_level_loading=TRUE;
     if(!begins)return;
-    rt_forget_level();view_cull_forget();view_track.track=0;scene_welded=FALSE;
+    rt_forget_level();view_cull_forget();view_track.track=0;scene_welded=FALSE;board_bars_forget();scene_leaving=FALSE;
     scene_track_faces_ptr=0;scene_track_face_count=0;scene_track_applied_gen=0;
 }
 static void scene_light_prepare_now(void) {
+    if(scene_leaving)return; /* (nothing of the level is to be read now) */
     scene_weld_level(); /* (before anything works out from where its corners are) */
     if(scene_yaml_path[0]) {
         DWORD now=GetTickCount();
@@ -630,6 +633,7 @@ static void scene_light_prepare_now(void) {
         if(p->rt_mode!=SCENE_RT_OFF)rt_prepare_track(slot);
         else {rt_prepare_track(slot);scene_light_apply_track(slot);rt_dyn_sat_active=p->rt_dynamic_sat!=0;}
     }
+    board_bars_prepare(); /* (after the bake: it reads the scenery as the game has it) */
 }
 static void scene_light_prepare_frame(void) {
     if(scene_light_capture==SCENE_CAPTURE_LIT || !scene_light_racing())return;

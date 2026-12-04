@@ -1175,6 +1175,7 @@ static void rt_prepare_track(UINT slot) {
     const LONG *tverts = *(const LONG **)(track + 12);
     BYTE *tfaces = *(BYTE **)(track + 16);
     if (!tverts || !tfaces || vcnt <= 0 || vcnt > 16384 || fcnt <= 0 || fcnt > SCENE_TRACK_MAX_FACES) return;
+    if ((ULONG_PTR)tverts < 0x10000u || (ULONG_PTR)tfaces < 0x10000u) return; /* (a level being let go: what is left of it) */
 
     BYTE **objects = *(BYTE ***)(game + 0x6650fc);
     BYTE *scn_head = objects ? objects[0] : 0;

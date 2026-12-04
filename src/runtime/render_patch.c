@@ -661,6 +661,7 @@ void wo_render_initialize(BYTE *image,const WCHAR *root) {
 #include "emit_patch.c"
 #include "tl_patch.c"
 #include "turning.c"
+#include "board_bars.c"
 #include "queue_jobs.c"
 #include "title_overlay.c"
 #include "dx11_gpu.c"
