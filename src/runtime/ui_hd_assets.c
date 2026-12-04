@@ -8,10 +8,15 @@ static BOOL hd_append(WCHAR *out,UINT capacity,const WCHAR *text) {
 }
 static BOOL hd_exists(const WCHAR *path){DWORD attr=GetFileAttributesW(path);return attr!=INVALID_FILE_ATTRIBUTES && !(attr&FILE_ATTRIBUTE_DIRECTORY);}
 /* The authored picture of that name, or the upscaled one where there is none;
- * each only while its setting is on (initialize_ui_hd). */
+ * each only while its setting is on (initialize_ui_hd). If WO4K_LIGHTING_YAML
+ * points at a preset folder with a textures\ subfolder, files there win first. */
 static BOOL ui_hd_authored=TRUE;
+static WCHAR ui_preset_directory[MAX_PATH];
 static BOOL hd_path(WCHAR *out,const WCHAR *relative) {
     WCHAR upscaled[MAX_PATH];upscaled[0]=0;out[0]=0;
+    if(ui_preset_directory[0] && hd_append(out,MAX_PATH,ui_preset_directory) &&
+       hd_append(out,MAX_PATH,relative) && hd_exists(out))return TRUE;
+    out[0]=0;
     if(ui_hd_authored && (!hd_append(out,MAX_PATH,ui_hd_directory) || !hd_append(out,MAX_PATH,relative)))return FALSE;
     if((!ui_hd_authored || !hd_exists(out)) && ui_upscaled_directory[0] && hd_append(upscaled,MAX_PATH,ui_upscaled_directory) &&
        hd_append(upscaled,MAX_PATH,relative) && hd_exists(upscaled))copy((BYTE *)out,(const BYTE *)upscaled,sizeof(upscaled));

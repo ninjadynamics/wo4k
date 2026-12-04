@@ -665,6 +665,19 @@ static void initialize_ui_hd(const WCHAR *root) {
     const WCHAR *upscaled=L"..\\assets\\hd\\";for(UINT i=n;(ui_upscaled_directory[i]=*upscaled++);++i) {}
     if(!upscaled_on)ui_upscaled_directory[0]=0;
     const WCHAR *suffix=L"..\\assets\\auth\\";while((*((WCHAR *)ui_hd_directory+n++)=*suffix++)) {}
+    ui_preset_directory[0]=0;
+    {
+        WCHAR yaml[MAX_PATH];
+        UINT ylen=GetEnvironmentVariableW(L"WO4K_LIGHTING_YAML",yaml,MAX_PATH);
+        if(ylen>0 && ylen<MAX_PATH-16){
+            UINT slash=0;for(UINT i=0;i<ylen;++i)if(yaml[i]==L'\\' || yaml[i]==L'/')slash=i+1;
+            if(slash>0 && slash+10<MAX_PATH){
+                for(UINT i=0;i<slash;++i)ui_preset_directory[i]=yaml[i]==L'/'?L'\\':yaml[i];
+                const WCHAR *tex=L"textures\\";
+                for(UINT i=0;(ui_preset_directory[slash+i]=tex[i])!=0;++i) {}
+            }
+        }
+    }
     /* Replaced pages are released after the next present (ui_hd_retire),
      * which only the refresh hooks see: without them, native art stays. */
     if(!refresh_active){wo_render_event("ui_hd_needs_refresh",1);return;}
