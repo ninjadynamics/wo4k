@@ -146,20 +146,35 @@ static BOOL soft_sprite_submission(BYTE *s,void *v,int n,void *t,void *quads,int
     old_render_skeleton(s,0,0,t,out,count,mode);fix_queued_matrix(before,s);
     return TRUE;
 }
-/* Native billboards rotate only around world Y. Construct the camera-facing
- * axes through the inverse queue matrix, keeping original texture dimensions
- * and bottom anchor. Pitch and banking can no longer flatten the sprite.
- * Camera-facing must not mean screen-upright, though: like the native ones,
- * and like the scenery around them, sprites keep standing along world Y, so
- * roll the camera's axes onto the view direction of world Y (row 1 of the
- * queue matrix). The first-person view rolls with the ship; the chase view
- * does not, so its sprites are unchanged. */
+/* The quads are made again through the inverse queue matrix, keeping the original texture dimensions
+ * and bottom anchor. They face the camera, so pitch cannot flatten them, and keep world Y's direction
+ * on the screen: the camera's axes rolled onto the view direction of world Y (row 1 of the queue
+ * matrix). The first-person view rolls with the ship; the chase view does not.
+ * In the free camera (`stand`), which looks far up and down, what stands in the scenery (Talon's
+ * striped pillars, trees) stands along the object's Y instead, as the game's own (it turns them about
+ * Y only) and as the scenery round it: facing the camera across but never leaning back to it, it rises
+ * and narrows as the poles beside it do instead of staying upright on the screen. Effects (explosions,
+ * emitters) face the camera there too. */
 static float sprite_sqrt(float x) {double y;__asm__("fsqrt":"=t"(y):"0"((double)x));return (float)y;}
-static void correct_billboards(LitVertex *v,int count,const BYTE *quads,const float *m) {
+static void correct_billboards(LitVertex *v,int count,const BYTE *quads,const float *m,BOOL stand) {
     float a=m[0],b=m[4],c=m[8],d=m[1],e=m[5],f=m[9],g=m[2],h=m[6],i=m[10];
     float det=a*(e*i-f*h)-b*(d*i-f*g)+c*(d*h-e*g);if(det>-.000001f && det<.000001f)return;
     float right[3]={(e*i-f*h)/det,(f*g-d*i)/det,(d*h-e*g)/det};
     float up[3]={(c*h-b*i)/det,(a*i-c*g)/det,(b*g-a*h)/det};
+    /* Standing: up is the object's own Y (as long as the camera's up, for the queue's scale), across is
+     * level and square to the view (the camera's forward, flattened), the way the camera's right is. */
+    float ahead[3]={(b*f-c*e)/det,(c*d-a*f)/det,(a*e-b*d)/det};
+    float right_length=sprite_sqrt(right[0]*right[0]+right[1]*right[1]+right[2]*right[2]);
+    float stand_up[3]={0,sprite_sqrt(up[0]*up[0]+up[1]*up[1]+up[2]*up[2]),0};
+    float stand_right[3]={ahead[2],0,-ahead[0]};
+    if(stand_right[0]*stand_right[0]+stand_right[2]*stand_right[2]<.000001f*(ahead[0]*ahead[0]+ahead[1]*ahead[1]+ahead[2]*ahead[2])) {stand_right[0]=right[0];stand_right[2]=right[2];} /* (looking straight up or down) */
+    float level=stand_right[0]*stand_right[0]+stand_right[2]*stand_right[2];
+    BOOL stands=level>.000001f*right_length*right_length;
+    if(stands) {
+        float k=right_length/sprite_sqrt(level);
+        if(stand_right[0]*right[0]+stand_right[2]*right[2]<0)k=-k; /* (the camera's right, not its left) */
+        stand_right[0]*=k;stand_right[2]*=k;
+    }
     /* World Y seen from the camera: (b,e) across and down the screen. Looking
      * straight along it there is no roll to follow; keep the camera's axes. */
     float roll=b*b+e*e;
@@ -173,10 +188,12 @@ static void correct_billboards(LitVertex *v,int count,const BYTE *quads,const fl
     for(int q=0;q<count;++q) {
         const SHORT *s=(const SHORT *)(quads+q*32);
         float width=s[8]*s[10]*(4.0f/256/4096),height=s[9]*s[11]*(1.0f/256/4096);
+        BOOL standing=stand && stands && s[3]!=0x5751 && s[3]!=0x5752 && s[3]!=0x5753;
+        const float *across=standing?stand_right:right,*rise=standing?stand_up:up;
         for(UINT corner=0;corner<4;++corner) {
             float x=(corner&1?1:-1)*width*.5f,y=(corner&2)?0:-height;
             float *p=&v[q*4+corner].x;
-            for(UINT axis=0;axis<3;++axis)p[axis]=s[axis]/4096.0f+x*right[axis]+y*up[axis];
+            for(UINT axis=0;axis<3;++axis)p[axis]=s[axis]/4096.0f+x*across[axis]+y*rise[axis];
             /* The game fills these slots again for every batch and leaves
              * the marker field as it finds it: an explosion's marker must
              * not pass to the plain billboard that gets its slot next. */
@@ -200,7 +217,7 @@ static void correct_billboards(LitVertex *v,int count,const BYTE *quads,const fl
 static void __cdecl billboards(int count,const BYTE *q,const float *m) {
     UINT before=*(UINT *)(game+0x631d4c);old_billboards(count,q,m);
     if(count>0 && before+(UINT)count*4<=1000)
-        correct_billboards((LitVertex *)(game+0x537490)+before,count,q,m);
+        correct_billboards((LitVertex *)(game+0x537490)+before,count,q,m,free_camera_on && !explosion_submission_depth);
 }
 static void __cdecl update_explosions(void) {if(!sprites_active)old_update_explosions();} /* else draw_explosions steps it */
 static void __cdecl update_flares(void) {if(!sprites_active)old_update_flares();}

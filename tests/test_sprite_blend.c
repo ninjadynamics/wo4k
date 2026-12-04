@@ -4,18 +4,18 @@ static void test_sprite_fades(void) {
     quad[8]=quad[9]=quad[10]=quad[11]=64;
     for(UINT i=0;i<4;++i)vertices[i]=(LitVertex){.color=0xff80c040};
     /* Regular foliage keeps its own native color and mask. */
-    correct_billboards(vertices,1,(const BYTE *)quad,identity);
+    correct_billboards(vertices,1,(const BYTE *)quad,identity,FALSE);
     for(UINT i=0;i<4;++i)if(vertices[i].color!=0xff80c040 || vertices[i].reserved)ExitProcess(205);
     quad[3]=0x5753;((BYTE *)quad)[15]=128;
-    correct_billboards(vertices,1,(const BYTE *)quad,identity);
+    correct_billboards(vertices,1,(const BYTE *)quad,identity,FALSE);
     for(UINT i=0;i<4;++i)if(vertices[i].color!=0x80406020 || vertices[i].reserved!=SPRITE_VERTEX_TAG)ExitProcess(206);
     for(UINT i=0;i<4;++i)vertices[i].color=0xff80c040;((BYTE *)quad)[15]=0;
-    correct_billboards(vertices,1,(const BYTE *)quad,identity);
+    correct_billboards(vertices,1,(const BYTE *)quad,identity,FALSE);
     for(UINT i=0;i<4;++i)if(vertices[i].color)ExitProcess(207);
     /* The game reuses the slot for a plain billboard and does not write the
      * marker field: the sprite's marker must not stay behind. */
     quad[3]=0;for(UINT i=0;i<4;++i)vertices[i].color=0xff80c040;
-    correct_billboards(vertices,1,(const BYTE *)quad,identity);
+    correct_billboards(vertices,1,(const BYTE *)quad,identity,FALSE);
     for(UINT i=0;i<4;++i)if(vertices[i].color!=0xff80c040 || vertices[i].reserved)ExitProcess(60);
 }
 static void sprite_gpu_packet(IDirect3DDevice7 *device,const BYTE *input,UINT length,TLVertex *vertices,BOOL corrected) {
