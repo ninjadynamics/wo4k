@@ -34,13 +34,16 @@
 #   key   gain            the moon or the sun of it; hung gain, the lamps the road is painted as lying under
 
 [nrace01] talons_reach
-# Preset Z — Reimagined Vanilla Talon's Reach (Canadian Industrial Night, No Furnace)
+# Preset Y — Natural Light & Shadows (Zero Color Grading, Based on Fixed Preset Z)
 baked 1
 fixed 1
 rig 2000
 texfine 1.15
 hq 0.75
-red 0
+red 0.001
+rline 400
+rglow 0.001
+rfoot 0.001
 rbloom 0
 exstreak 0.36
 lampwhite 1
@@ -62,19 +65,20 @@ indoors 0.5
 paint 0
 raise 0.2
 follow 0.75
-sky 0.014 0.024 0.056
-horizon 0.018 0.028 0.060
-fill 0.005 0.008 0.016
-moon 0.36 0.50 0.78
-moongain 2.2
+sky 0.014 0.014 0.016
+horizon 0.018 0.018 0.020
+fill 0.004 0.004 0.0045
+moon 0.28 0.28 0.30
+moongain 1.0
 cone 0.005
-nsky 0.014 0.024 0.056
+nsky 0.014 0.014 0.016
 ncover 0.35
 bounce 0.65
 lift 1.00
 lamp S16 33 200
-lamp S18 33 70 1.0 0.64 0.24
-lamp S19 33 70 1.0 0.64 0.24
+lamp S18 33 70
+lamp S19 33 70
+lamp S21 24 195
 glow S10 2.6
 glow S13 2.6
 glow S14 2.6

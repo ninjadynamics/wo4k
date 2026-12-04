@@ -80,6 +80,70 @@
     "provenance": "Contributor-enhanced artwork based on user-supplied original WipEout artwork; original creators retain attribution."
   },
   {
+    "file": "assets/auth/pc-sky01-page00-region000.png",
+    "width": 512,
+    "height": 512,
+    "sha256": "5d4a425c94547f7fb41b053fba7e6adfc43b02e28c43648187825956e713b81c",
+    "license": "MIT for mod contributions",
+    "provenance": "Contributor-enhanced artwork based on user-supplied original WipEout artwork; original creators retain attribution."
+  },
+  {
+    "file": "assets/auth/pc-sky02-page00-region000.png",
+    "width": 512,
+    "height": 872,
+    "sha256": "f9ddcef98ce4b23175bd92e2e93f752d66a6dd5686da6e3955f822e11d0f6172",
+    "license": "MIT for mod contributions",
+    "provenance": "Contributor-enhanced artwork based on user-supplied original WipEout artwork; original creators retain attribution."
+  },
+  {
+    "file": "assets/auth/pc-sky03-page00-region000.png",
+    "width": 512,
+    "height": 872,
+    "sha256": "caff3a5af09ebc94bca4492df34bf713ddc4df7642a0d2709d33c964ce539e47",
+    "license": "MIT for mod contributions",
+    "provenance": "Contributor-enhanced artwork based on user-supplied original WipEout artwork; original creators retain attribution."
+  },
+  {
+    "file": "assets/auth/pc-sky06-page00-region000.png",
+    "width": 512,
+    "height": 872,
+    "sha256": "a01ddc3b5cb81e12a83bfacbc45cd0ec7427dbf4b3376b895d401c372bbbf3a9",
+    "license": "MIT for mod contributions",
+    "provenance": "Contributor-enhanced artwork based on user-supplied original WipEout artwork; original creators retain attribution."
+  },
+  {
+    "file": "assets/auth/sky01.page0.png",
+    "width": 1024,
+    "height": 1024,
+    "sha256": "47f48b58a48857a5f3cf2daed1e2b75a8e0573427779f90d7a879bff2f0e58ce",
+    "license": "MIT for mod contributions",
+    "provenance": "Contributor-enhanced artwork based on user-supplied original WipEout artwork; original creators retain attribution."
+  },
+  {
+    "file": "assets/auth/sky02.page0.png",
+    "width": 1024,
+    "height": 1024,
+    "sha256": "edc0e9b9091d5154930e5bb39a559a24e24f66dae39d80061152cfb9d9e1f587",
+    "license": "MIT for mod contributions",
+    "provenance": "Contributor-enhanced artwork based on user-supplied original WipEout artwork; original creators retain attribution."
+  },
+  {
+    "file": "assets/auth/sky03.page0.png",
+    "width": 1024,
+    "height": 1024,
+    "sha256": "f383524959b145529af495cd1b1f7f2a53527748b9b05b084c93a9a684499e57",
+    "license": "MIT for mod contributions",
+    "provenance": "Contributor-enhanced artwork based on user-supplied original WipEout artwork; original creators retain attribution."
+  },
+  {
+    "file": "assets/auth/sky06.page0.png",
+    "width": 1024,
+    "height": 1024,
+    "sha256": "e8bf7b180bb6eed91128f5870eb7625549a33be0a2ebcf0792d6b28223d7188d",
+    "license": "MIT for mod contributions",
+    "provenance": "Contributor-enhanced artwork based on user-supplied original WipEout artwork; original creators retain attribution."
+  },
+  {
     "file": "assets/auth/textures-nured-cmp-1.png",
     "width": 256,
     "height": 128,
@@ -112,6 +176,70 @@
     "provenance": "Contributor-enhanced artwork based on user-supplied original WipEout artwork; original creators retain attribution."
   },
   {
+    "file": "assets/auth/track01-road-0-128.png",
+    "width": 512,
+    "height": 512,
+    "sha256": "b44ee16590a4580eecc4997d0ce66cbce4c8695960bc07cae482819f1c10f077",
+    "license": "MIT for mod contributions",
+    "provenance": "Contributor-enhanced artwork based on user-supplied original WipEout artwork; original creators retain attribution."
+  },
+  {
+    "file": "assets/auth/track01-road-1-128.png",
+    "width": 512,
+    "height": 512,
+    "sha256": "b9dc33c7ea2962a02283458458106f7ac8afe682b4c2d4f7f4fa6bf743ee5d25",
+    "license": "MIT for mod contributions",
+    "provenance": "Contributor-enhanced artwork based on user-supplied original WipEout artwork; original creators retain attribution."
+  },
+  {
+    "file": "assets/auth/track01-road-10-128.png",
+    "width": 512,
+    "height": 512,
+    "sha256": "f46511a0fc2ccd9de2b2eab68aa6dbe8ad5f17346ac7d58d7d235a84970d519b",
+    "license": "MIT for mod contributions",
+    "provenance": "Contributor-enhanced artwork based on user-supplied original WipEout artwork; original creators retain attribution."
+  },
+  {
+    "file": "assets/auth/track01-road-11-128.png",
+    "width": 512,
+    "height": 512,
+    "sha256": "cc90458692ec128cbabbdde101c8d15560930f8858b3a709d9455772eb8185eb",
+    "license": "MIT for mod contributions",
+    "provenance": "Contributor-enhanced artwork based on user-supplied original WipEout artwork; original creators retain attribution."
+  },
+  {
+    "file": "assets/auth/track01-road-5-128.png",
+    "width": 512,
+    "height": 512,
+    "sha256": "ede30739e0841279fd0af8b7911de32a1191c913ae1ef1221711147ec7b18f51",
+    "license": "MIT for mod contributions",
+    "provenance": "Contributor-enhanced artwork based on user-supplied original WipEout artwork; original creators retain attribution."
+  },
+  {
+    "file": "assets/auth/track01-road-6-128.png",
+    "width": 512,
+    "height": 512,
+    "sha256": "8e3b01786e7798b575f6b0d65bf4225e76d27122bf83a08e72b7fe86b667bae1",
+    "license": "MIT for mod contributions",
+    "provenance": "Contributor-enhanced artwork based on user-supplied original WipEout artwork; original creators retain attribution."
+  },
+  {
+    "file": "assets/auth/track01-road-7-128.png",
+    "width": 512,
+    "height": 512,
+    "sha256": "ecf0a99ad28261bbe828085152172fcb76448be2b12ddc2a378a16b692acf3de",
+    "license": "MIT for mod contributions",
+    "provenance": "Contributor-enhanced artwork based on user-supplied original WipEout artwork; original creators retain attribution."
+  },
+  {
+    "file": "assets/auth/track01-road-8-128.png",
+    "width": 512,
+    "height": 512,
+    "sha256": "412e6cfc8656ea4781c44ad05fd573b4ea6eaac86b506e92342fe18a79582c7a",
+    "license": "MIT for mod contributions",
+    "provenance": "Contributor-enhanced artwork based on user-supplied original WipEout artwork; original creators retain attribution."
+  },
+  {
     "file": "assets/auth/track01-scene-cmp-10.png",
     "width": 512,
     "height": 512,
@@ -120,10 +248,50 @@
     "provenance": "Contributor-enhanced artwork based on user-supplied original WipEout artwork; original creators retain attribution."
   },
   {
+    "file": "assets/auth/track01-scene-cmp-13.png",
+    "width": 512,
+    "height": 512,
+    "sha256": "37d6a2b129460a699644bb1918370a2d2d98ab40af4fecf684ef6974fc81f64d",
+    "license": "MIT for mod contributions",
+    "provenance": "Contributor-enhanced artwork based on user-supplied original WipEout artwork; original creators retain attribution."
+  },
+  {
     "file": "assets/auth/track01-scene-cmp-14.png",
     "width": 256,
     "height": 256,
     "sha256": "91061beed4dd3dc107b3d9240d7e0e2090f3b53c6558bc59c862d64aa14c12db",
+    "license": "MIT for mod contributions",
+    "provenance": "Contributor-enhanced artwork based on user-supplied original WipEout artwork; original creators retain attribution."
+  },
+  {
+    "file": "assets/auth/track01-scene-cmp-16.png",
+    "width": 256,
+    "height": 256,
+    "sha256": "93174d38e3f4e8132f5ee2d9bcfbcf8ef9d383fc494ddaeec1587922e6e5c67f",
+    "license": "MIT for mod contributions",
+    "provenance": "Contributor-enhanced artwork based on user-supplied original WipEout artwork; original creators retain attribution."
+  },
+  {
+    "file": "assets/auth/track01-scene-cmp-18.png",
+    "width": 256,
+    "height": 128,
+    "sha256": "db5bde5adb0ad25d4d007ac8ba8def20a60560a8b90c1dcdc4271d680bbfb1cc",
+    "license": "MIT for mod contributions",
+    "provenance": "Contributor-enhanced artwork based on user-supplied original WipEout artwork; original creators retain attribution."
+  },
+  {
+    "file": "assets/auth/track01-scene-cmp-19.png",
+    "width": 256,
+    "height": 128,
+    "sha256": "dd6fb995b21c6ea4b5538a1caacbac59e946873cd3b0a333dcc893ec4969816c",
+    "license": "MIT for mod contributions",
+    "provenance": "Contributor-enhanced artwork based on user-supplied original WipEout artwork; original creators retain attribution."
+  },
+  {
+    "file": "assets/auth/track01-scene-cmp-21.png",
+    "width": 128,
+    "height": 128,
+    "sha256": "5ad51048450c140852bd3046cfd421f40e0dd540af474baa1e8cad97c88606ee",
     "license": "MIT for mod contributions",
     "provenance": "Contributor-enhanced artwork based on user-supplied original WipEout artwork; original creators retain attribution."
   },
@@ -184,6 +352,14 @@
     "provenance": "Contributor-enhanced artwork based on user-supplied original WipEout artwork; original creators retain attribution."
   },
   {
+    "file": "assets/auth/track02-sky-cmp-0.png",
+    "width": 512,
+    "height": 872,
+    "sha256": "e8ac4b21376329e365adffb7b5d2f8511be1728fcb6d0bc8ad39acf23348b1bd",
+    "license": "MIT for mod contributions",
+    "provenance": "Contributor-enhanced artwork based on user-supplied original WipEout artwork; original creators retain attribution."
+  },
+  {
     "file": "assets/auth/track06-scene-cmp-17.png",
     "width": 128,
     "height": 128,
@@ -224,6 +400,14 @@
     "provenance": "Contributor-enhanced artwork based on user-supplied original WipEout artwork; original creators retain attribution."
   },
   {
+    "file": "assets/auth/track06-sky-cmp-0.png",
+    "width": 512,
+    "height": 872,
+    "sha256": "8adae5824011e644d91f74dab4a51e2c849fad0303e19f768031f3a54fcbf9aa",
+    "license": "MIT for mod contributions",
+    "provenance": "Contributor-enhanced artwork based on user-supplied original WipEout artwork; original creators retain attribution."
+  },
+  {
     "file": "assets/auth/track07-scene-cmp-18.png",
     "width": 256,
     "height": 256,
@@ -236,6 +420,14 @@
     "width": 256,
     "height": 128,
     "sha256": "d50866cc1f6d55a3f7fa3ea7f2cc2204a9a55a46c7d4d5d13d0489ddfe6b66d2",
+    "license": "MIT for mod contributions",
+    "provenance": "Contributor-enhanced artwork based on user-supplied original WipEout artwork; original creators retain attribution."
+  },
+  {
+    "file": "assets/auth/track07-sky-cmp-0.png",
+    "width": 512,
+    "height": 824,
+    "sha256": "d588178dd94584ae6b6e1d3588d831c1434d3bada46b6079e7927a64ae713e8e",
     "license": "MIT for mod contributions",
     "provenance": "Contributor-enhanced artwork based on user-supplied original WipEout artwork; original creators retain attribution."
   },
@@ -316,6 +508,14 @@
     "width": 128,
     "height": 64,
     "sha256": "de40dc2f050f91518d285eee6691bec60823fe45fe47fa63eca1587834fc0df1",
+    "license": "MIT for mod contributions",
+    "provenance": "Contributor-enhanced artwork based on user-supplied original WipEout artwork; original creators retain attribution."
+  },
+  {
+    "file": "assets/auth/track20-sky-cmp-0.png",
+    "width": 512,
+    "height": 872,
+    "sha256": "d465a08d1a641913e62a1744c36a35d6a8707bc479c2a067c84eeff464d7c81d",
     "license": "MIT for mod contributions",
     "provenance": "Contributor-enhanced artwork based on user-supplied original WipEout artwork; original creators retain attribution."
   }

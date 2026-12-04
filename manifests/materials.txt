@@ -12,13 +12,13 @@ R1    0   0 128 128 128 paint
 R2    0 128   0 128 128 metal
 R3    0 128 128 128 128 pad
 R4    1   0   0 128 128 pad
-R5    1   0 128 128 128 painted_metal
+R5    1   0 128 128 128 kerb
 R6    1 128   0 128 128 asphalt
 R7    1 128 128 128 128 asphalt
 R8    2   0   0 128 128 asphalt
 R9    2   0 128 128 128 rail
 R10   2 128   0 128 128 asphalt
-R11   2 128 128 128 128 rail
+R11   2 128 128 128 128 kerb
 S0    6   0 128  64  64 concrete_smooth
 S1    6 128  96  64  32 painted_metal
 S2    6  64   0  64  64 concrete
