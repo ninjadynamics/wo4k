@@ -215,6 +215,7 @@ static void track_metal_page(const char *filename,UINT page,BYTE *pixels,UINT wi
 static void mat_gloss_build(UINT slot,const char *name,UINT page,const BYTE *pixels,UINT width);
 static void mat_lamp_build(UINT slot,const char *name,UINT page,const BYTE *pixels,UINT width);
 static void track_relief_build(UINT slot,const char *name,UINT page,const BYTE *pixels,UINT width);
+static void track_detail_page(const char *name,UINT page,BYTE *pixels,UINT width);
 static BOOL prop_page(const char *name,UINT page);
 static void prop_page_build(UINT slot,const BYTE *pixels,UINT width);
 /* Pages are read and put together some at a time; what follows needs them in order. */
@@ -236,6 +237,7 @@ static BOOL ui_hd_load(UINT slot,const char *filename,UINT index,UINT pages,BOOL
     if(cycled)pixels=palette_cycle_page(filename,index,pages,pixels,&width);
     if(advert)pixels=board_advert_page(filename,index,pages,pixels,&width);
     if(!pixels)return FALSE;
+    track_detail_page(filename,index,pixels,width); /* (first: what is worked out from the page has it too) */
     track_metal_page(filename,index,pixels,width);
     mat_gloss_build(slot,filename,index,pixels,width);
     mat_lamp_build(slot,filename,index,pixels,width);

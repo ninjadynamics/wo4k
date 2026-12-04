@@ -208,7 +208,7 @@ static __attribute__((noinline)) void test_scene_lighting(BYTE *image,const WCHA
         if(GetFileAttributesW(yaml_file)!=INVALID_FILE_ATTRIBUTES) {
             if(!scene_light_load_yaml_file(yaml_file,FALSE) || scene_shadow_lift>150 || scene_highlights!=100)ExitProcess(159);
             /* Shipped config enables baked RT and Purkinje dynamic saturation (capped <=1.0x),
-             * except Talon's Reach (slot 1), whose offline bake (Preset Z) sets its own saturation. */
+             * except Talon's Reach (slot 1), whose offline bake (Preset Y) may set its own saturation. */
             for(UINT s=1;s<SCENE_TRACK_SLOTS;++s) {
                 if(scene_profiles[s].rt_mode==SCENE_RT_OFF || (!scene_profiles[s].rt_dynamic_sat && s!=1))ExitProcess(160);
                 if(s<=8 && scene_profiles[s].rt_frosting && scene_profiles[s].rt_track_metal!=1.0f)ExitProcess(391); /* every track's road */
@@ -218,9 +218,9 @@ static __attribute__((noinline)) void test_scene_lighting(BYTE *image,const WCHA
             for(UINT s=1;s<=8;++s)if(shine[s].rt_scene_light!=1.0f || shine[s].rt_track_least<=0 || shine[s].rt_track_dry<=0)ExitProcess(445); /* every road keeps some shine */
             if(shine[5].rt_track_wet<1 || shine[5].rt_track_under!=0 || shine[2].rt_track_ice!=1 || shine[5].rt_track_ice!=0)ExitProcess(446);
             for(UINT s=1;s<=8;++s) {
-                BOOL damp=s==1 || s==6 || s==8;
+                BOOL damp=s==6 || s==8; /* (Talon's is dry since Preset Y, 2026-12-04: natural light, no wet sheen) */
                 if(damp && (shine[s].rt_track_wet<0.2f || shine[s].rt_track_wet>0.6f))ExitProcess(445);
-                if((s==3 || s==4 || s==7) && shine[s].rt_track_wet>0.1f)ExitProcess(445);
+                if((s==1 || s==3 || s==4 || s==7) && shine[s].rt_track_wet>0.1f)ExitProcess(445);
                 if(s!=3 && shine[s].rt_track_dry<=shine[3].rt_track_dry)ExitProcess(446);
             }
             if(shine[2].rt_track_ripple!=0 || shine[2].rt_track_rough>=shine[1].rt_track_rough*0.5f || shine[5].rt_track_ripple<=shine[6].rt_track_ripple)ExitProcess(446);

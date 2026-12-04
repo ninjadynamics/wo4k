@@ -170,6 +170,7 @@ static void test_track_reflect(BYTE *image);
 #include "test_pads.c"
 #include "test_ground.c"
 #include "test_scene_weld.c"
+#include "test_track_detail.c"
 #include "test_track_reflect.c"
 #include "test_keyboard_focus.c"
 #include "test_native_transform_finish.c"
@@ -628,6 +629,7 @@ void __stdcall test_entry(void){
     test_scene_weld(image);
     test_exact_view();
     test_cut_edge();
+    test_track_detail();
     test_projected_shadow_motion(image);
     ExitProcess(0);
 }

@@ -396,6 +396,79 @@ static void track_relief_write(UINT y, void *arg) {
         o[3] = 255;
     }
 }
+/* --- Road detail ---
+ * Neon's grit (2026-12-04): a small picture of it, detail-asphalt.png (512 square, grey: 128 leaves a texel as it
+ * is), laid over the road's own tiles as their page is put together, in place of altered copies of the tiles.
+ * It is looked for in a preset's textures\ folder, then beside lighting.yaml. Asphalt takes as much as its track's
+ * rt_track_detail says (0: none), kerb and paint Neon's 0.22 of 0.38, and strongly coloured paint less, so that
+ * markings stay clean. One repeat to a road tile. Before the gloss and the relief are worked out from the page. */
+#define TRACK_DETAIL 512u
+static BYTE *track_detail;
+static BOOL track_detail_tried;
+static BOOL track_detail_find(WCHAR *path, const WCHAR *name) {
+    path[0] = 0;
+    if (ui_preset_directory[0] && hd_append(path, MAX_PATH, ui_preset_directory) && hd_append(path, MAX_PATH, name) && hd_exists(path)) return TRUE;
+    UINT n = 0, cut = 0;
+    for (; scene_yaml_path[n] && n + 1 < MAX_PATH; ++n) { path[n] = scene_yaml_path[n]; if (path[n] == (WCHAR)92 || path[n] == L'/') cut = n + 1; }
+    if (!cut) { path[0] = 0; return FALSE; }
+    path[cut] = 0;
+    return hd_append(path, MAX_PATH, name) && hd_exists(path);
+}
+static const BYTE *track_detail_map(void) {
+    if (track_detail_tried) return track_detail;
+    track_detail_tried = TRUE;
+    WCHAR path[MAX_PATH];
+    UINT w = 0, h = 0;
+    BYTE *px = track_detail_find(path, L"detail-asphalt.png") ? read_art_png(path, &w, &h) : 0;
+    if (px && w == TRACK_DETAIL && h == TRACK_DETAIL && (track_detail = (BYTE *)rt_valloc(TRACK_DETAIL * TRACK_DETAIL)) != 0)
+        for (UINT i = 0; i < TRACK_DETAIL * TRACK_DETAIL; ++i) track_detail[i] = px[i * 4u + 1u];
+    if (px) VirtualFree(px, 0, MEM_RELEASE);
+    wo_render_event("track_detail", track_detail ? 1u : 0u);
+    return track_detail;
+}
+/* One texel (BGRA): its colour moved by the detail's, by s, less where it is a strong colour. */
+static void track_detail_texel(BYTE *p, float s, BYTE detail) {
+    UINT hi = p[0] > p[1] ? p[0] : p[1], lo = p[0] < p[1] ? p[0] : p[1];
+    if (p[2] > hi) hi = p[2];
+    if (p[2] < lo) lo = p[2];
+    float sat = (float)(hi - lo) / (float)(hi ? hi : 1u);
+    float atten = light_clamp(1.0f - (sat - 0.18f) / 0.25f, 0.35f, 1.0f);
+    float mult = 1.0f + s * atten * ((float)detail - 128.0f) * (1.0f / 128.0f);
+    for (UINT c = 0; c < 3; ++c) p[c] = (BYTE)light_clamp((float)p[c] * mult + 0.5f, 0, 255.0f);
+}
+typedef struct TrackDetail { BYTE *pixels; UINT width, scale; const float *strength; const BYTE *map; } TrackDetail;
+static void track_detail_row(UINT y, void *arg) {
+    const TrackDetail *d = (const TrackDetail *)arg;
+    const float *s = d->strength + (y / d->scale) * 256u;
+    const BYTE *m = d->map + ((y * 4u / d->scale) & (TRACK_DETAIL - 1u)) * TRACK_DETAIL; /* (a tile is 128 of the sheet's texels) */
+    BYTE *p = d->pixels + y * d->width * 4u;
+    for (UINT x = 0; x < d->width; ++x, p += 4) {
+        float k = s[x / d->scale];
+        if (k > 0) track_detail_texel(p, k, m[(x * 4u / d->scale) & (TRACK_DETAIL - 1u)]);
+    }
+}
+static void track_detail_page(const char *name, UINT page, BYTE *pixels, UINT width) {
+    UINT sheet = mat_sheet_of(name);
+    if (!sheet || sheet >= SCENE_TRACK_SLOTS || !pixels || width < 256u || width % 256u || page > 3 || !scene_yaml_loaded) return;
+    float strength = scene_profiles[sheet].rt_track_detail;
+    if (strength <= 0) return;
+    mat_load();
+    const UINT asphalt = mat_named("asphalt", 7), kerb = mat_named("kerb", 4), paint = mat_named("paint", 5);
+    static float each[256 * 256];
+    BOOL any = FALSE;
+    for (UINT i = 0; i < 256u * 256u; ++i) each[i] = 0;
+    for (UINT i = 0; i < mat_rects; ++i) {
+        const MatRect *r = mat_rect + i;
+        if (r->sheet != sheet || r->page != page || r->kind != 'R' || (r->what != asphalt && r->what != kerb && r->what != paint)) continue;
+        float k = r->what == asphalt ? strength : strength * (0.22f / 0.38f);
+        for (UINT y = r->y; y < (UINT)r->y + r->h && y < 256; ++y) for (UINT x = r->x; x < (UINT)r->x + r->w && x < 256; ++x) each[y * 256u + x] = k;
+        any = TRUE;
+    }
+    const BYTE *map = any ? track_detail_map() : 0;
+    if (!map) return;
+    TrackDetail d = {pixels, width, width / 256u, each, map};
+    work_run(track_detail_row, &d, width, 16);
+}
 static void track_relief_build(UINT slot, const char *name, UINT page, const BYTE *pixels, UINT width) {
     UINT sheet = mat_sheet_of(name), n = TRACK_RELIEF * TRACK_RELIEF;
     if (slot >= SHIP_SLOTS || !sheet || !pixels || width < 256 || !scene_yaml_loaded) return;

@@ -56,6 +56,7 @@
 #   rt_track_pools: 0..2 how much of the level road stands under water where it rains
 #   rt_track_rails: 0..2 how much its rails mirror, as rough metal (0 = none)
 #   rt_track_relief: 0..2 how deep the road's grain, joints and plates are cut (its normal map; 0 = flat)
+#   rt_track_detail: 0..1 how much of the grit picture beside this file (detail-asphalt.png) the road's asphalt takes, laid on at load (kerb and paint about 0.6 of it; 0 = none)
 #   rt_scene_gloss: 0..2 how much scenery of metal or glass mirrors (materials.txt)
 #   rt_track_shine: 0..2 lamps on that metal, or by day (rt_mode: day_full) the sky (0 = none)
 #
@@ -135,6 +136,7 @@ tracks:
     rt_track_ripple: 0.00
     rt_track_rails: 0.50
     rt_track_relief: 1.95
+    rt_track_detail: 0.38
     rt_ship_metal: 1.20
     rt_ship_shine: 1.65
     rt_ship_relief: 1.25
