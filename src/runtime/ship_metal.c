@@ -595,7 +595,7 @@ static void ship_track_tints(const BYTE *entry, UINT face_start, UINT face_count
     }
 }
 /* After a bake: what each scenery triangle shows; track faces wait for their first draw. */
-static void ship_scenery_colours(void) {
+static void ship_scenery_colours(const SceneTrackProfile *p) {
     for (UINT t = 0; t < rt_tri_count; ++t) {
         RtTriSource *s = rt_tri_source + t;
         if (s->face != 0xffffffffu || s->object >= rt_scn_obj_count) continue;
@@ -613,7 +613,7 @@ static void ship_scenery_colours(void) {
         }
         ship_surface_light(tint, (sum[0] / 3) << 16 | (sum[1] / 3) << 8 | sum[2] / 3, s->light);
         if (lb_baked_active && !rt_scn_objs[s->object].is_sign) {
-            for (UINT q = 0; q < 3; ++q) s->light[q] = rt_tri_emit[t * 3 + q] * (0.28f + 0.72f * tint[q]);
+            for (UINT q = 0; q < 3; ++q) s->light[q] = rt_tri_emit[t * 3 + q] * (0.28f + 0.72f * tint[q]) * p->rt_ship_bounce; /* (rt_ship_bounce: the bake's light comes out dimmer than the scenery's own) */
         }
     }
 }
@@ -688,6 +688,7 @@ typedef struct ShipShade {
     UINT light_count;
     BYTE away[ICON_MESH_TRIS]; /* panels seen from behind */
     float metal, shine, exhaust;
+    float horizon;      /* the least its mirrored horizon falls to (rt_ship_horizon; 0: as it falls) */
     float cell[FIELD_CELLS][4]; /* the light across the hull, and the sun: ship_field_update */
     float sun_weight;   /* how far the sun and its shadows show on the metal */
     RtVec3 sun_dir;
@@ -864,6 +865,7 @@ static BOOL ship_shade_point(ShipShade *s, const ShipMesh *m, UINT v, LitVertex 
     float look = (m->prop ? 1.05f : (is_hull ? 0.36f : 0.45f))
                + (is_hull ? 1.55f : 1.35f) * s->shine * light_smoothstep(-0.05f, 0.90f, R.y)
                - (is_hull ? 0.32f : 0.24f) * s->shine / (1.0f + across * 44.0f); /* shinier: what it mirrors stands out more, its paint is as bright */
+    if (is_hull && s->horizon > 0 && look < s->horizon) look = s->horizon; /* (shinier than 1.125 it went below nothing: black, on the side away from the sun in open snow) */
     /* (what hangs over the road is seen from below: it mirrors that.) */
     if (m->icon) look = 1.12f + 0.75f * light_smoothstep(-0.30f, 0.95f, R.y); /* there is no horizon in a studio */
     l = _mm_mul_ps(_mm_mul_ps(_mm_mul_ps(_mm_mul_ps(_mm_add_ps(_mm_set1_ps(is_hull ? 0.025f : 0.05f), _mm_mul_ps(env, _mm_set1_ps(look))), _mm_set1_ps(s->metal)), _mm_set1_ps(0.30f + 0.70f * open)), _mm_set1_ps(rim)), _mm_set1_ps(1.48f)); /* its page is as dark as the paint: the light is not */
@@ -1213,6 +1215,7 @@ static BOOL ship_metal_draw(int before, const BYTE *object, int ship, const LitV
     }
     s.metal = p->rt_ship_metal;
     s.shine = p->rt_ship_shine;
+    s.horizon = p->rt_ship_horizon;
     s.relief = p->rt_ship_relief * (1.0f - light_smoothstep(2200.0f, 4200.0f, d));
     s.exhaust = p->rt_ship_exhaust * ship_exhaust_level(ship);
     s.sun_dir = rt_ctx.sun_dir;

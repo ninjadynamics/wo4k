@@ -175,6 +175,14 @@ static float mat_gloss_of(UINT what, float r, float g, float b, float *rgb) { /*
 #define MAT_GRAIN 1.0f
 #endif
 #define TRACK_RELIEF 1024u
+/* Frost on clear asphalt (rt_track_glint, Neon's Sagarmatha B): here and there a texel of the gloss a crystal, cold,
+ * which catches the sky or a lamp as the eye goes by; few, and small. */
+static void mat_glint(float *rgb, float glint, UINT x, UINT y) {
+    DWORD h = rt_hash(x * 73856093u ^ y * 19349663u ^ 0x5eedu);
+    if ((h & 1023u) >= 26u) return; /* (one in forty) */
+    float lift = 1.0f + glint * (1.4f + 1.2f * (float)(h >> 22 & 255u) / 255.0f);
+    rgb[0] *= lift * 0.92f; rgb[1] *= lift; rgb[2] *= lift * 1.12f;
+}
 static float mat_grain(UINT what, UINT x, UINT y) {
     if (!(what >= 5 && what <= 8) && !(what >= 11 && what <= 13) && what != 19) return 1.0f;
     float g = (ship_smooth_noise((int)x + 13, (int)y + 57, 3) - 0.5f) * 1.10f + (ship_smooth_noise((int)x + 13, (int)y + 57, 2) - 0.5f) * 0.70f + (ship_noise((int)x, (int)y) - 0.5f) * 0.45f;
@@ -190,7 +198,9 @@ static void mat_gloss_build(UINT slot, const char *name, UINT page, const BYTE *
     BYTE *out = (BYTE *)rt_valloc(size * size * 4u);
     if (!out) return;
     const SceneTrackProfile *profile = scene_profiles + sheet;
-    BOOL grainy = scene_yaml_loaded && profile->rt_track_dry >= 0.6f && profile->rt_track_ice <= 0 && profile->rt_track_relief > 0;
+    BOOL grainy = scene_yaml_loaded && profile->rt_track_dry >= 0.6f && (profile->rt_track_ice <= 0 || profile->rt_track_glint > 0) && profile->rt_track_relief > 0;
+    const float glint = scene_yaml_loaded ? profile->rt_track_glint : 0;
+    const UINT asphalt = mat_named("asphalt", 7);
     ship_tables();
     static BYTE what[256 * 256];
     for (UINT i = 0; i < sizeof(what); ++i) what[i] = 0;
@@ -212,6 +222,7 @@ static void mat_gloss_build(UINT slot, const char *name, UINT page, const BYTE *
         UINT w = what[(y * 256 / size) * 256 + x * 256 / size];
         mat_gloss_of(w ? w : 5, (float)sum[0] * k, (float)sum[1] * k, (float)sum[2] * k, rgb);
         if (grainy) { float g = mat_grain(w ? w : 5, x * TRACK_RELIEF / size, y * TRACK_RELIEF / size); for (UINT q = 0; q < 3; ++q) rgb[q] *= g; }
+        if (glint > 0 && w == asphalt) mat_glint(rgb, glint, x, y);
         BYTE *d = out + (y * size + x) * 4u;
         for (UINT q = 0; q < 3; ++q) d[2 - q] = (BYTE)(255.5f - light_clamp(rgb[q], 0, 1) * 255.0f);
         d[3] = 255;
@@ -436,37 +447,52 @@ static void track_detail_texel(BYTE *p, float s, BYTE detail) {
     float mult = 1.0f + s * atten * ((float)detail - 128.0f) * (1.0f / 128.0f);
     for (UINT c = 0; c < 3; ++c) p[c] = (BYTE)light_clamp((float)p[c] * mult + 0.5f, 0, 255.0f);
 }
-typedef struct TrackDetail { BYTE *pixels; UINT width, scale; const float *strength; const BYTE *map; } TrackDetail;
+/* Ice made asphalt (rt_track_asphalt, Neon's Sagarmatha B, 2026-12-04): a texel of turquoise ice becomes cold dark
+ * slate, keeping a little of its own tone (the seam between the lanes stays, faintly); the cobalt chevrons, white and
+ * grey (snow, the chevrons' border), and red (kerbs) stay as they are. Soft at the edges: no fringe of either. Matched
+ * to Neon's own converted tiles within 4-6 of 255 on average. BGRA. */
+static float track_soft(float a, float b, float x) { float t = light_clamp((x - a) / (b - a), 0, 1); return t * t * (3.0f - 2.0f * t); }
+static void track_asphalt_texel(BYTE *p, float k) {
+    static const float slate[3] = {63.0f, 55.0f, 50.0f};
+    float b = p[0], g = p[1], r = p[2];
+    if ((r - g < 28.0f && g - r < 28.0f && g - b < 28.0f && b - g < 28.0f) || r > b) return;
+    float cyan = g - 0.60f * b < b - r - 18.0f ? g - 0.60f * b : b - r - 18.0f;
+    float ice = k * track_soft(-8.0f, 8.0f, cyan) * (1.0f - track_soft(-8.0f, 8.0f, b - 1.45f * g - 10.0f));
+    if (ice <= 0) return;
+    float tone = 1.0f + 0.12f * light_clamp((0.3f * r + 0.59f * g + 0.11f * b - 65.0f) / 65.0f, -1.0f, 1.0f);
+    for (UINT c = 0; c < 3; ++c) p[c] = (BYTE)light_clamp((float)p[c] + (slate[c] * tone - (float)p[c]) * ice + 0.5f, 0, 255.0f);
+}
+typedef struct TrackDetail { BYTE *pixels; UINT width, scale; const float *strength, *asphalt; const BYTE *map; } TrackDetail;
 static void track_detail_row(UINT y, void *arg) {
     const TrackDetail *d = (const TrackDetail *)arg;
-    const float *s = d->strength + (y / d->scale) * 256u;
-    const BYTE *m = d->map + ((y * 4u / d->scale) & (TRACK_DETAIL - 1u)) * TRACK_DETAIL; /* (a tile is 128 of the sheet's texels) */
+    const float *s = d->strength + (y / d->scale) * 256u, *a = d->asphalt + (y / d->scale) * 256u;
+    const BYTE *m = d->map ? d->map + ((y * 4u / d->scale) & (TRACK_DETAIL - 1u)) * TRACK_DETAIL : 0; /* (a tile is 128 of the sheet's texels) */
     BYTE *p = d->pixels + y * d->width * 4u;
     for (UINT x = 0; x < d->width; ++x, p += 4) {
-        float k = s[x / d->scale];
-        if (k > 0) track_detail_texel(p, k, m[(x * 4u / d->scale) & (TRACK_DETAIL - 1u)]);
+        float ice = a[x / d->scale], k = s[x / d->scale];
+        if (ice > 0) track_asphalt_texel(p, ice); /* (first: the grit is the asphalt's) */
+        if (k > 0 && m) track_detail_texel(p, k, m[(x * 4u / d->scale) & (TRACK_DETAIL - 1u)]);
     }
 }
 static void track_detail_page(const char *name, UINT page, BYTE *pixels, UINT width) {
     UINT sheet = mat_sheet_of(name);
     if (!sheet || sheet >= SCENE_TRACK_SLOTS || !pixels || width < 256u || width % 256u || page > 3 || !scene_yaml_loaded) return;
-    float strength = scene_profiles[sheet].rt_track_detail;
-    if (strength <= 0) return;
+    float strength = scene_profiles[sheet].rt_track_detail, ice = scene_profiles[sheet].rt_track_asphalt;
+    if (strength <= 0 && ice <= 0) return;
     mat_load();
     const UINT asphalt = mat_named("asphalt", 7), kerb = mat_named("kerb", 4), paint = mat_named("paint", 5);
-    static float each[256 * 256];
-    BOOL any = FALSE;
-    for (UINT i = 0; i < 256u * 256u; ++i) each[i] = 0;
+    static float each[256 * 256], made[256 * 256];
+    BOOL grit = FALSE, any = FALSE;
+    for (UINT i = 0; i < 256u * 256u; ++i) each[i] = made[i] = 0;
     for (UINT i = 0; i < mat_rects; ++i) {
         const MatRect *r = mat_rect + i;
         if (r->sheet != sheet || r->page != page || r->kind != 'R' || (r->what != asphalt && r->what != kerb && r->what != paint)) continue;
-        float k = r->what == asphalt ? strength : strength * (0.22f / 0.38f);
-        for (UINT y = r->y; y < (UINT)r->y + r->h && y < 256; ++y) for (UINT x = r->x; x < (UINT)r->x + r->w && x < 256; ++x) each[y * 256u + x] = k;
-        any = TRUE;
+        float k = r->what == asphalt ? strength : strength * (0.22f / 0.38f), m = r->what != paint ? ice : 0; /* (a kerb's ice beside it too) */
+        for (UINT y = r->y; y < (UINT)r->y + r->h && y < 256; ++y) for (UINT x = r->x; x < (UINT)r->x + r->w && x < 256; ++x) { each[y * 256u + x] = k; made[y * 256u + x] = m; }
+        grit |= k > 0; any |= k > 0 || m > 0;
     }
-    const BYTE *map = any ? track_detail_map() : 0;
-    if (!map) return;
-    TrackDetail d = {pixels, width, width / 256u, each, map};
+    if (!any) return;
+    TrackDetail d = {pixels, width, width / 256u, each, made, grit ? track_detail_map() : 0};
     work_run(track_detail_row, &d, width, 16);
 }
 static void track_relief_build(UINT slot, const char *name, UINT page, const BYTE *pixels, UINT width) {

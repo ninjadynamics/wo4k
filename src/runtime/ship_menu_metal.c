@@ -85,6 +85,7 @@ static void ship_menu_metal(const BYTE *object, int before) {
     s.light_count = 1;
     s.metal = p->rt_ship_metal;
     s.shine = p->rt_ship_shine;
+    s.horizon = 0; /* (no horizon in a menu) */
     s.relief = p->rt_ship_relief;
     s.exhaust = 0;
     ship_metal_submit(before, m, &s, TRUE);

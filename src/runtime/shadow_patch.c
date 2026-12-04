@@ -596,11 +596,11 @@ static UINT rewrite_effect_material_ps1(const BYTE *input,UINT length,BYTE *outp
                     touched=TRUE;first=last;continue;
                 }
                 if(kind>=KIND_LIGHT && kind<=KIND_REDMAP){
-                    UINT run=(last-first)*8;DWORD own=kind==KIND_LIGHT?lm_handle:(kind==KIND_REDMAP?redmap_handle:(kind==KIND_CLOUD || kind==KIND_DAMP?cloud_handle:(kind>=KIND_RING?ring_handle:(kind==KIND_RAIL?rough_handle:(kind==KIND_PUDDLE?water_handle:(kind==KIND_PUDDLE_FRAME?puddle_handle:(kind==KIND_GLOSS?mat_gloss_handle(texture):(kind==KIND_LAMP?mat_lamp_handle(texture):(kind>=KIND_BUMP?ship_relief_handle(texture):ref_handle)))))))));
+                    UINT run=(last-first)*8;DWORD own=kind==KIND_LIGHT?lm_handle:(kind==KIND_REDMAP?redmap_handle:(kind==KIND_CLOUD || kind==KIND_DAMP?cloud_handle:(kind>=KIND_RING?ring_handle:(kind==KIND_RAIL?rough_handle:(kind==KIND_PUDDLE?(puddle_frozen?ice_handle:water_handle):(kind==KIND_PUDDLE_FRAME?(puddle_frozen?ref_handle:puddle_handle):(kind==KIND_GLOSS?mat_gloss_handle(texture):(kind==KIND_LAMP?mat_lamp_handle(texture):(kind>=KIND_BUMP?ship_relief_handle(texture):ref_handle)))))))));
                     static const UINT *const layer[16]={scene_light_values,mirror_values,mirror2_values,mirror_cloud_values,mirror_gloss_values,mirror_gloss_values,puddle_values,puddle_frame_values,light_screen_values,light_screen_values,ship_mirror_values,mirror_gloss_values,ship_mirror_values,mirror_gloss_values,light_screen_values,light_screen_values};
                     if(own){
-                        if(!ps1_texture_state(output,&written,capacity,own) || !ship_filter(output,&written,capacity,kind>=KIND_CLOUD && kind!=KIND_SHEEN && kind!=KIND_PUDDLE && kind!=KIND_PUDDLE_FRAME && kind!=KIND_RAIL && kind!=KIND_REDMAP?6:2,kind==KIND_RAIL,kind==KIND_RAIL) ||
-                           !emit_material(output,&written,capacity,effective,layer[kind-KIND_LIGHT]) ||
+                        if(!ps1_texture_state(output,&written,capacity,own) || !ship_filter(output,&written,capacity,(kind>=KIND_CLOUD && kind!=KIND_SHEEN && kind!=KIND_PUDDLE && kind!=KIND_PUDDLE_FRAME && kind!=KIND_RAIL && kind!=KIND_REDMAP) || (kind==KIND_PUDDLE && puddle_frozen)?6:2,kind==KIND_RAIL,kind==KIND_RAIL) ||
+                           !emit_material(output,&written,capacity,effective,puddle_frozen && kind==KIND_PUDDLE?shadow_values:(puddle_frozen && kind==KIND_PUDDLE_FRAME?ps1_add_values:layer[kind-KIND_LIGHT])) || /* (ice: its picture over the road, and the sheen added) */
                            written+4+run>capacity)return effect_rewrite_failed();
                         output[written]=3;output[written+1]=8;*(WORD *)(output+written+2)=(WORD)(last-first);
                         copy(output+written+4,triangle,run);written+=4+run;

@@ -57,6 +57,11 @@
 #   rt_track_rails: 0..2 how much its rails mirror, as rough metal (0 = none)
 #   rt_track_relief: 0..2 how deep the road's grain, joints and plates are cut (its normal map; 0 = flat)
 #   rt_track_detail: 0..1 how much of the grit picture beside this file (detail-asphalt.png) the road's asphalt takes, laid on at load (kerb and paint about 0.6 of it; 0 = none)
+#   rt_track_asphalt: 0..1 turquoise ice on the road's asphalt and kerb tiles made cold dark asphalt as the page loads (chevrons, snow and kerbs kept; 0 = none)
+#   rt_track_sheets: 0..1 frozen sheets: the pools as ice where it does not rain, on slopes too, some whole stretches; no drops or ripples (needs rt_track_pools; 0 = none)
+#   rt_track_glint: 0..1 frost on clear asphalt: sparse cold glints in its gloss, also on an icy track (0 = none)
+#   rt_ship_horizon: 0..1 the least a hull's mirrored horizon falls to (shiny hulls went black on their side away from the sun; 0 = as it falls)
+#   rt_ship_bounce: 0..4 how much of the lit scenery's light reaches a ship's shadowed side on a baked track (1 = as baked)
 #   rt_scene_gloss: 0..2 how much scenery of metal or glass mirrors (materials.txt)
 #   rt_track_shine: 0..2 lamps on that metal, or by day (rt_mode: day_full) the sky (0 = none)
 #

@@ -444,7 +444,7 @@ laid:
             for(UINT i=0;i<o->points;++i){
                 const PuddlePoint *q=puddle_point+o->point+i;
                 if(rt_fabs(q->at.y)>0.01f || q->edge<0 || q->edge>1 || q->n.y<0.999f)ExitProcess(607);
-                float deep=puddle_deep(q->at.x,q->at.z,1,0.5f);
+                float deep=puddle_deep(q->at.x,q->at.z,1,0.5f,0);
                 if(!c && ((q->edge<0.001f && rt_fabs(deep)>0.07f) || deep< -0.07f))ExitProcess(608); /* (straight between the points it was found at) */
             }
             for(UINT i=0;i<o->triangles;++i){
@@ -494,14 +494,14 @@ laid:
             for(UINT i=0;i<RINGS/RAIN_EACH;++i){
                 const LONG *at=(const LONG *)(drops+i*RAIN_DROP+16);
                 float x=(float)at[0]-400.0f,z=(float)at[2]; /* as it went through: half of its first tick */
-                float deep=puddle_deep(x,z,1,0.8f);
+                float deep=puddle_deep(x,z,1,0.8f,0);
                 if(deep>PUDDLE_RIM+0.004f){++want;BOOL has=FALSE;for(UINT r=0;r<RINGS;++r)if(ring[r].live && rt_fabs(ring[r].at.x-x)<2 && rt_fabs(ring[r].at.z-z)<2)has=TRUE;if(!has && deep>PUDDLE_RIM*1.2f)ExitProcess(634);}
                 else if(deep<PUDDLE_RIM-0.004f)++dry;
             }
             if(want<4 || !dry || wet<want || wet>RINGS)ExitProcess(635);
             for(UINT r=0;r<RINGS;++r)if(ring[r].live){
                 const PuddleRing *o=ring+r;
-                if(puddle_deep(o->at.x,o->at.z,1,0.8f)<PUDDLE_RIM*0.99f || rt_fabs(o->at.y)>0.01f || o->size<15 || o->size>170 || o->life<0.4f || o->life>1.1f || o->born>5.2f || o->born<5.2f-1.001f/30.0f)ExitProcess(638);
+                if(puddle_deep(o->at.x,o->at.z,1,0.8f,0)<PUDDLE_RIM*0.99f || rt_fabs(o->at.y)>0.01f || o->size<15 || o->size>170 || o->life<0.4f || o->life>1.1f || o->born>5.2f || o->born<5.2f-1.001f/30.0f)ExitProcess(638);
             }
             /* A new drop in an old one's place, two ticks on at once, and none on a slope or under a roof. */
             rain_forget();
@@ -509,7 +509,7 @@ laid:
             for(UINT r=0;r<2;++r){
                 BYTE *d=drops;LONG *m=(LONG *)(d+4),*at=(LONG *)(d+16);
                 const PuddlePoint *q=0;
-                for(UINT k=0;k<puddle_points && !q;++k)if(puddle_point[k].edge>=0.999f && puddle_deep(puddle_point[k].at.x,puddle_point[k].at.z,1,0.8f)>PUDDLE_RIM*2 && rt_fabs(puddle_point[k].at.x)<1000)q=puddle_point+k;
+                for(UINT k=0;k<puddle_points && !q;++k)if(puddle_point[k].edge>=0.999f && puddle_deep(puddle_point[k].at.x,puddle_point[k].at.z,1,0.8f,0)>PUDDLE_RIM*2 && rt_fabs(puddle_point[k].at.x)<1000)q=puddle_point+k;
                 if(!q)ExitProcess(639);
                 rain_left[0]=5;d[0]=3;m[0]=0;m[1]=480;at[0]=(LONG)q->at.x;at[1]=600;at[2]=(LONG)q->at.z;*(LONG *)(d+40)=18;
                 if(r)for(UINT f=0;f<SECTIONS;++f)for(UINT k=0;k<4;++k)track_normal[f][k]=rv3(0,0.9f,0.43f);

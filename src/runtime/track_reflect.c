@@ -59,6 +59,7 @@ static void ref_release(void) {
 }
 static void puddle_forget(void);
 static BOOL puddle_rains(void);
+static BOOL puddle_water(void); /* (rain's pools, or frozen sheets) */
 static void ref_forget(void) { ref_handle = cloud_handle = water_handle = rough_handle = 0; ref_count = ref_scene_verts = 0; puddle_forget(); }
 static BOOL ref_pools(void) {
     if (!ref_face) ref_face = (RefFace *)rt_valloc(SCENE_TRACK_MAX_FACES * sizeof(RefFace));
@@ -831,7 +832,7 @@ static BOOL ref_make(UINT size) {
         if (ui_hd_upload(ref_pixels, ref_wide, high, &ref_page)) { ref_handle = ref_page.handle; ref_device = *(void **)(game + 0xc8d10); }
         if (ref_handle) ref_rough_make(high);
         ui_hd_release(&ref_water);
-        if (ref_handle && puddle_rains()) {
+        if (ref_handle && puddle_water()) {
             work_run(ref_water_row, 0, ref_count * size, 8);
             if (ui_hd_upload(ref_pixels, ref_wide, high, &ref_water)) water_handle = ref_water.handle;
         }

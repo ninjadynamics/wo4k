@@ -1115,7 +1115,7 @@ static void rt_restore_scenery(void) {
 }
 
 /* The level's memory is about to be reused: no restoring, nothing to look up. */
-static void ship_scenery_colours(void);
+static void ship_scenery_colours(const SceneTrackProfile *p);
 static void ship_probes_reset(void);
 static void track_metal_forget(void);
 static void lm_forget(void);
@@ -1415,7 +1415,7 @@ static void rt_prepare_track(UINT slot) {
     }
     ship_mesh_forget_props();
     prop_preload();
-    ship_scenery_colours();
+    ship_scenery_colours(p);
 
     /* Keep base TRACK.TRF face RGBs synced to center sample (for any non-subdivided fallback) */
     for (UINT f = 0; f < (UINT)fcnt; ++f) {

@@ -15,8 +15,8 @@
 #define PUDDLE_FAR 26000.0f
 #define WATER_FAR 30000.0f          /* what it shows of what is small */
 #define PUDDLE_FINE 5500.0f        /* farther off its cells are twice as wide */
-#define PUDDLE_POINTS 131072u
-#define PUDDLE_TRIANGLES 196608u
+#define PUDDLE_POINTS 393216u      /* (frozen sheets cover whole stretches: three times rain's) */
+#define PUDDLE_TRIANGLES 589824u
 #define PUDDLE_FACE_POINTS 1900u
 typedef struct PuddlePoint { RtVec3 at, n; float edge, w; } PuddlePoint; /* 0 at the shore, 1 in it; how far it is the second picture's */
 typedef struct PuddleFace { UINT point, triangle; WORD points, triangles; } PuddleFace;
@@ -59,8 +59,37 @@ static UINT puddle_mirror_us;  /* the dearest there was */
 
 static void rain_forget(void);
 static void puddle_release(void);
+static UiHdPage ice_page;
+static void *ice_device;
+static BYTE *ice_pixels; /* detail-ice.png, as read (each upload halves a copy for its smaller sizes) */
+static BOOL ice_tried;
+static void puddle_ice_ready(void) {
+    void *device = *(void **)(game + 0xc8d10);
+    if (ice_page.handle && ice_device == device) { ice_handle = ice_page.handle; return; }
+    ice_handle = 0;
+    if (!ice_tried) {
+        WCHAR path[MAX_PATH];
+        UINT w = 0, h = 0;
+        ice_tried = TRUE;
+        BYTE *px = track_detail_find(path, L"detail-ice.png") ? read_art_png(path, &w, &h) : 0;
+        if (px && w == 512 && h == 512) ice_pixels = px;
+        else if (px) VirtualFree(px, 0, MEM_RELEASE);
+        wo_render_event("track_ice_picture", ice_pixels ? 1u : 0u);
+    }
+    BYTE *copy_of = ice_pixels && device ? (BYTE *)rt_valloc(512u * 512u * 4u) : 0;
+    if (!copy_of) return;
+    copy(copy_of, ice_pixels, 512u * 512u * 4u);
+    if (ship_upload_as(copy_of, 512, 7, &ice_page, TRUE)) { ice_device = device; ice_handle = ice_page.handle; }
+    VirtualFree(copy_of, 0, MEM_RELEASE);
+}
 static void puddle_forget(void) { rain_forget(); puddle_release(); tl_forget(); puddle_option = 0; puddle_cut = FALSE; puddle_points = puddle_triangles = puddle_failed = 0; puddle_now.serial = 0; puddle_now.mirrors = puddle_wanted = FALSE; }
 static BOOL puddle_rains(void) { return ref_profile->rt_track_rain > 0 && ref_profile->rt_track_wet > 0 && ref_profile->rt_track_ice <= 0 && ref_profile->rt_track_pools > 0; }
+/* Frozen sheets (rt_track_sheets, Neon's Sagarmatha B, 2026-12-04): the same pools where it does not rain, as ice: on
+ * slopes and banked turns too, some of them whole stretches; no drops, no rings, no ripples. Not a mirror (ice is no
+ * flat liquid; and the pass it would take is saved): Neon's picture of it (detail-ice.png, its alpha how frosted),
+ * over the road in the road's own light, and the road's soft sheen, a third of water's. Never with rain. */
+static float puddle_sheet(void) { return puddle_rains() ? 0 : ref_profile->rt_track_sheets * (ref_profile->rt_track_pools > 0 ? 1.0f : 0); }
+static BOOL puddle_water(void) { return puddle_rains() || puddle_sheet() > 0; }
 static float puddle_noise(float u, float v, UINT cells, UINT seed) { /* 0..1, tiling at 1 */
     float fx = u * (float)cells, fy = v * (float)cells;
     int x = (int)fx, y = (int)fy, n = (int)cells;
@@ -76,33 +105,38 @@ static float puddle_noise(float u, float v, UINT cells, UINT seed) { /* 0..1, ti
     return (c[0] * (1 - fx) + c[1] * fx) * (1 - fy) + (c[2] * (1 - fx) + c[3] * fx) * fy;
 }
 /* How deep it stands: above 0 there is water. `stays`: how far out in the rain it is, and how level. */
-static float puddle_deep(float x, float z, float stays, float much) {
+static float puddle_deep(float x, float z, float stays, float much, float sheet) {
     float u = x * (1.0f / PUDDLE_SPAN), v = z * (1.0f / PUDDLE_SPAN);
     /* Drawn awry, or the shores would run along the noise's own squares. */
     float a = u + 0.060f * (puddle_noise(u, v, 11, 71) - 0.5f) + 0.006f * (puddle_noise(u, v, 47, 5) - 0.5f);
     float b = v + 0.060f * (puddle_noise(u, v, 11, 83) - 0.5f) + 0.006f * (puddle_noise(u, v, 47, 9) - 0.5f);
     float hollow = 0.60f * puddle_noise(a, b, 17, 47) + 0.33f * puddle_noise(a, b, 35, 61) + 0.07f * puddle_noise(a, b, 79, 13);
+    if (sheet > 0) { /* and a broad one: stretches of the road under a sheet, as well as patches */
+        float broad = 0.70f * puddle_noise(a, b, 4, 29) + 0.30f * puddle_noise(a, b, 7, 37);
+        hollow = hollow * (1.0f - 0.45f * sheet) + broad * 0.45f * sheet + 0.05f * sheet;
+    }
     return hollow - (0.665f - 0.20f * much) - (1.0f - stays) * 0.60f;
 }
 static void puddle_probe(UINT f, void *arg) {
     (void)arg;
     const BYTE *face = rt_baked_track_ptr + f * 20;
     const RefFace *r = ref_face + f;
-    float *out = puddle_depth[f], much = ref_profile->rt_track_pools;
+    float *out = puddle_depth[f], much = ref_profile->rt_track_pools, sheet = puddle_sheet();
     out[0] = -2.0f; /* none */
     if (!r->shiny || r->axis != 1 || (face[15] & 0x3a) || !(face[15] & 1) || much <= 0) return;
     RtVec3 c[4];
     float stay[4], most = 0, st[4][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}}, uv[2];
     for (UINT k = 0; k < 4; ++k) {
         c[k] = rt_tr_verts[((const WORD *)face)[k]];
-        stay[k] = light_smoothstep(0.25f, 0.95f, r->rain[k]) * light_smoothstep(0.55f, 0.97f, ref_stays(track_normal[f][k].y)); /* not on a slope */
+        float open = light_smoothstep(0.25f, 0.95f, r->rain[k]), level = light_smoothstep(0.55f, 0.97f, ref_stays(track_normal[f][k].y)); /* not on a slope */
+        stay[k] = (open + (1.0f - open) * 0.5f * sheet) * (level + (1.0f - level) * sheet); /* (ice stays where water runs off) */
         if (stay[k] > most) most = stay[k];
     }
     if (most <= 0.02f) return;
     for (UINT i = 0; i < PUDDLE_GRID * PUDDLE_GRID; ++i) {
         float fu = (float)(i % PUDDLE_GRID) / (float)PUDDLE_CELLS, fv = (float)(i / PUDDLE_GRID) / (float)PUDDLE_CELLS;
         RtVec3 at = track_surface(c, (const float (*)[2])st, 1u << rt_track_level[f], fu, fv, uv);
-        out[i] = puddle_deep(at.x, at.z, (stay[0] * (1 - fu) + stay[1] * fu) * (1 - fv) + (stay[3] * (1 - fu) + stay[2] * fu) * fv, much);
+        out[i] = puddle_deep(at.x, at.z, (stay[0] * (1 - fu) + stay[1] * fu) * (1 - fv) + (stay[3] * (1 - fu) + stay[2] * fu) * fv, much, sheet);
     }
 }
 /* One face's, put together: its own points where they are deep, and points where a cell's
@@ -228,7 +262,7 @@ static BOOL puddle_make(void) {
     return puddle_triangles != 0;
 }
 /* --- The mirror image --- */
-static void puddle_release(void) { ui_hd_release(&puddle_page); puddle_handle = 0; puddle_device = 0; }
+static void puddle_release(void) { ui_hd_release(&puddle_page); puddle_handle = 0; puddle_device = 0; ui_hd_release(&ice_page); ice_handle = 0; ice_device = 0; }
 static void puddle_smaller(HRESULT why) { /* this one will not do */
     puddle_error = why; wo_render_event("puddle_copy_error", (DWORD)why);
     puddle_release();
@@ -518,9 +552,11 @@ static BOOL water_shows(const BYTE *entry) {
     return u + wide > w[0] - 0.03f && u - wide < w[1] + 0.03f && v + tall > w[2] - 0.03f && v - tall < w[3] + 0.03f;
 }
 static BOOL puddle_frame(const BYTE *entry, RtVec3 moved) {
-    if (!ref_handle || !water_handle || !ref_profile || !track_metal_built || !puddle_rains()) return FALSE;
+    if (!ref_handle || !water_handle || !ref_profile || !track_metal_built || !puddle_water()) return FALSE;
     if (!puddle_cut) { puddle_cut = TRUE; puddle_make(); }
     if (!puddle_triangles) return FALSE;
+    puddle_frozen = puddle_sheet() > 0;
+    if (puddle_frozen) { puddle_ice_ready(); if (!ice_handle) return FALSE; } /* (without its picture there is no ice to draw) */
     if (puddle_now.serial != ui_present_serial + 1u) {
         const float *view = (const float *)(game + 0x8b210), *projection = (const float *)(game + 0x8b190);
         copy((BYTE *)puddle_now.m, entry, 64);
@@ -529,7 +565,7 @@ static BOOL puddle_frame(const BYTE *entry, RtVec3 moved) {
         puddle_now.x = view[10] != 0 ? view[0] * projection[0] / view[10] : 0;
         puddle_now.y = view[10] != 0 ? view[5] * projection[5] / view[10] : 0;
         puddle_now.rect[0] = puddle_now.rect[2] = 2.0f; puddle_now.rect[1] = puddle_now.rect[3] = -1.0f;
-        puddle_now.mirrors = frame_patched && puddle_failed <= 3 && puddle_plane(&puddle_now);
+        puddle_now.mirrors = !puddle_frozen && frame_patched && puddle_failed <= 3 && puddle_plane(&puddle_now);
         if (puddle_now.mirrors) {
             const RtVec3 up = puddle_now.up;
             float n[3] = {up.x, -up.y, up.z};
@@ -552,18 +588,28 @@ static BOOL puddle_frame(const BYTE *entry, RtVec3 moved) {
 static BOOL puddle_mirrors(const BYTE *entry, RtVec3 moved) { return puddle_frame(entry, moved) && puddle_now.mirrors; }
 static UINT puddle_drawn; /* triangles, for the tests */
 typedef struct PuddleBatch { UINT faces, points, triangles; WORD face[16]; BYTE coarse[16]; } PuddleBatch;
+/* The road's own light on a face (its bake, at its corners): what the ice over it is lit by, so it is bright in the
+ * sun, cold in the snow cavern, soft in a tunnel, and never shines of itself. */
+static DWORD puddle_face_light(UINT f) {
+    if (!rt_baked_valid || f >= rt_baked_face_count) return 0x808080u;
+    UINT sum[3] = {0, 0, 0};
+    for (UINT k = 0; k < 4; ++k) { DWORD c = rt_face_colour(f, rt_grid1_idx[k]); for (UINT q = 0; q < 3; ++q) sum[q] += (c >> (16 - q * 8)) & 255u; }
+    return (sum[0] / 4u) << 16 | (sum[1] / 4u) << 8 | sum[2] / 4u;
+}
 static void puddle_queue(const BYTE *entry, const PuddleBatch *b, RtVec3 moved) {
     BOOL mirrors = puddle_now.mirrors;
     UINT layers = mirrors ? 1u : 2u;
     TrackLayer l;
     if (!b->faces || rt_frame_tri_used + b->triangles * layers > RT_FRAME_MAX_TRIS || !track_layer(&l, b->points * layers, 0)) return;
-    float ripple = ref_profile->rt_track_ripple * 0.26f * (dx_on ? 0.1f : 1.0f), *rect = puddle_now.rect; /* (the new renderer: a tenth, the user's choice 2026-12-04: the full one looked like a tsunami beside the rain drops) */
+    const float sheet = puddle_sheet();
+    float ripple = sheet > 0 ? 0 : ref_profile->rt_track_ripple * 0.26f * (dx_on ? 0.1f : 1.0f), *rect = puddle_now.rect; /* (the new renderer: a tenth, the user's choice 2026-12-04: the full one looked like a tsunami beside the rain drops; ice: none) */
     UINT first = 0;
     for (UINT i = 0; i < b->faces; ++i) {
         UINT f = b->face[i];
         const PuddleFace *o = puddle_face[b->coarse[i]] + f;
         const RefFace *r = ref_face + f;
         BOOL both = (r->w[0] > 0 || r->w[1] > 0 || r->w[2] > 0 || r->w[3] > 0) && (r->w[0] < 1 || r->w[1] < 1 || r->w[2] < 1 || r->w[3] < 1);
+        DWORD light = sheet > 0 ? puddle_face_light(f) : 0;
         for (UINT k = 0; k < o->points; ++k) {
             const PuddlePoint *p = puddle_point + o->point + k;
             LitVertex *v = l.v + first + k, *w = v + b->points;
@@ -586,6 +632,15 @@ static void puddle_queue(const BYTE *entry, const PuddleBatch *b, RtVec3 moved) 
             RtVec3 local = rv3_sub(p->at, moved);
             rt_zero(v, sizeof(*v));
             v->x = local.x * (1.0f / 4096.0f) * nearer; v->y = -local.y * (1.0f / 4096.0f) * nearer; v->z = local.z * (1.0f / 4096.0f) * nearer;
+            if (sheet > 0) { /* ice: its picture, as thick as its shore and frost say, in the road's light; then the road's sheen */
+                copy((BYTE *)w, (const BYTE *)v, sizeof(*v));
+                v->reserved = PUDDLE_TAG; w->reserved = PUDDLE_FRAME_TAG;
+                v->color = (DWORD)light_clamp(edge * 0.72f * sheet * 255.0f + 0.5f, 0, 255.0f) << 24 | (light & 0xffffffu);
+                v->u = p->at.x * (1.0f / 2400.0f); v->v = p->at.z * (1.0f / 2400.0f);
+                w->color = track_grey(shows * 0.35f * (255.0f / REF_HEADROOM)) & 0xffffffu; /* (added: no dark bed) */
+                ref_uv((UINT)(r->second ? r->b : r->a), p->at, ray, &w->u, &w->v);
+                continue;
+            }
             if (mirrors) {
                 float u, t;
                 puddle_place(&puddle_now, p->at, ray, puddle_near((UINT)(r->second ? r->b : r->a), ray), &u, &t);
@@ -715,7 +770,7 @@ static float rain_meets(UINT f, RtVec3 a, RtVec3 b, RtVec3 *at, RtVec3 *n, float
         }
         *n = rv3_norm(*n);
         *at = track_surface(c, (const float (*)[2])st, 1u << rt_track_level[f], fu, fv, uv);
-        *deep = puddle_deep(at->x, at->z, stays, ref_profile->rt_track_pools);
+        *deep = puddle_deep(at->x, at->z, stays, ref_profile->rt_track_pools, puddle_sheet());
         return t;
     }
     return -1.0f;

@@ -631,5 +631,6 @@ void __stdcall test_entry(void){
     test_cut_edge();
     test_track_detail();
     test_projected_shadow_motion(image);
+    test_sagarmatha_b();
     ExitProcess(0);
 }

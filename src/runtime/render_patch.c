@@ -122,7 +122,8 @@ static DWORD ship_sky_handle,ship_icon_handle,ship_studio_handle;
 static DWORD redmap_handle; /* light_bake.c (lb_redmap) */
 static float lb_rbloom_now,lb_exstreak_now; /* light_bake.c -> shadow_patch.c, track_metal.c */
 static BOOL lb_baked_active; /* light_bake.c -> rt_lighting.c, ship_metal.c, prop_metal.c, shadow_patch.c */
-static DWORD lm_handle,ref_handle,cloud_handle,puddle_handle,water_handle,rough_handle,ring_handle,grain_handle,coat_handle; /* scene_lightmap.c, track_reflect.c, track_materials.c, track_puddles.c */
+static DWORD lm_handle,ref_handle,cloud_handle,puddle_handle,water_handle,rough_handle,ring_handle,grain_handle,coat_handle,ice_handle;
+static BOOL puddle_frozen; /* track_puddles.c: this level's pools are ice: their two layers draw its picture (ice_handle) and the road's soft sheen */ /* scene_lightmap.c, track_reflect.c, track_materials.c, track_puddles.c */
 static DWORD mat_gloss_handle(DWORD texture),mat_lamp_handle(DWORD texture);
 static void ship_sky_load(void);
 static void ship_sky_at(float x,float z,float *rgb);

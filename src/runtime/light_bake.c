@@ -3969,7 +3969,7 @@ static BOOL lb_kept_load(UINT slot) {
     copy((BYTE *)lb_light, (const BYTE *)(lb_patch + k->patches), k->lamps * sizeof(LbLight));
     for (UINT q = 0; q < 3; ++q) { lb_sky[q] = k->sky[q]; lb_horizon[q] = k->horizon[q]; lb_sun[q] = k->sun[q]; }
     for (UINT i = 0; i < 256; ++i) { float x = light_clamp(light_pow((float)i / 255.0f, 2.2f), 0, 0.985f); lb_kept_light[i] = x / (1.0f - x); }
-    if (lb_now && lb_now->baked > 0 && lb_kept_path(slot, L"-over.png", path)) {
+    if (lb_now && lb_now->baked > 0 && lb_kept_path(slot, L"-over.png", path) && hd_exists(path)) { /* (it may not be there: no error for that) */
         UINT ow = 0, oh = 0;
         BYTE *ov = read_art_png(path, &ow, &oh);
         if (ov && ow == k->wide && oh == k->high) lb_over_kept = ov;
@@ -4618,7 +4618,7 @@ static BOOL lb_bake(const SceneTrackProfile *p, UINT slot, UINT sets) {
         if (lb_now->form > 0 && lb_now->baked <= 0 && !lb_form_anew) { /* the light that shapes; without it, it is traced */
             WCHAR path[MAX_PATH];
             UINT wide = 0, high_ = 0;
-            if (lb_kept_path(slot, L"-form.png", path) && (lb_form_kept = read_art_png(path, &wide, &high_)) != 0 && (wide != lb_kept_wide || high_ != lb_kept_high)) { VirtualFree(lb_form_kept, 0, MEM_RELEASE); lb_form_kept = 0; }
+            if (lb_kept_path(slot, L"-form.png", path) && hd_exists(path) && (lb_form_kept = read_art_png(path, &wide, &high_)) != 0 && (wide != lb_kept_wide || high_ != lb_kept_high)) { VirtualFree(lb_form_kept, 0, MEM_RELEASE); lb_form_kept = 0; }
             wo_render_event("light_form_kept", lb_form_kept != 0);
         }
     } else if (ok && (lb_dir = (float *)rt_valloc(lm_texels * 3u * sizeof(float))) != 0) {
