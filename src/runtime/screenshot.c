@@ -32,6 +32,8 @@ typedef struct Screenshot {
     char fields[SHOT_FIELDS][SHOT_TEXT];
 } Screenshot;
 static Screenshot shot_job;
+static BOOL shot_job_whole; /* the new renderer's own frame at the display's size: nothing in front of the game is in it */
+static BYTE *dx_shot_frame(UINT *wide,UINT *high); /* (dx5_ddraw.c) */
 static volatile LONG shot_busy;
 static BOOL shot_key_down;
 static void shot_text(char *out,const char *text) {
@@ -130,13 +132,13 @@ static DWORD WINAPI shot_worker(void *unused) {
     /* The job arrives holding the game's own frame; a display-resolution
      * picture replaces it when Windows provides one. */
     static Screenshot display;display.bitmap=0;display.pixels=0;
-    UINT source=shot_duplicate(&display)?2:shot_screen(&display)?1:0;
+    UINT source=shot_job_whole?0:shot_duplicate(&display)?2:shot_screen(&display)?1:0;
     if(source) {
         shot_free(&shot_job);
         shot_job.pixels=display.pixels;shot_job.bitmap=display.bitmap;
         shot_job.width=display.width;shot_job.height=display.height;shot_job.stride=display.stride;
     }
-    wo_render_event("screenshot_source",source);
+    wo_render_event("screenshot_source",shot_job_whole?3:source);
     HRESULT hr=shot_encode(&shot_job);
     shot_free(&shot_job);
     if(hr<0)wo_render_event("screenshot_failed",(DWORD)hr);else wo_render_event("screenshot_saved",shot_job.width);
@@ -303,7 +305,10 @@ static BOOL shot_surface(Screenshot *shot,HRESULT *hr) {
 static void shot_take(void) {
     if(shot_busy)return;
     HRESULT hr=E_FAIL;
-    if(!shot_surface(&shot_job,&hr)){wo_render_event("screenshot_failed",(DWORD)hr);return;}
+    UINT wide=0,high=0;BYTE *whole=dx_on?dx_shot_frame(&wide,&high):0;
+    shot_job_whole=whole!=0;
+    if(whole){shot_job.bitmap=0;shot_job.pixels=whole;shot_job.width=wide;shot_job.height=high;shot_job.stride=wide*3;}
+    else if(!shot_surface(&shot_job,&hr)){wo_render_event("screenshot_failed",(DWORD)hr);return;}
     shot_describe(&shot_job);
     HANDLE thread=shot_path(shot_job.path)?(shot_busy=1,CreateThread(0,0,shot_worker,0,0,0)):0;
     if(thread){CloseHandle(thread);return;}
@@ -325,7 +330,24 @@ static void light_capture_poll(void) {
     scene_light_capture=(scene_light_capture+1)%SCENE_CAPTURE_STATES;
     wo_render_event("render_light_capture",scene_light_capture);
 }
+/* (tests: WO2097_MENUSHOOT "ms,ms,..." a screenshot at each, counted from the first frame, menus included) */
+static void menu_shots_poll(void) {
+    static int shots=-1,done;static DWORD at[12],start;
+    if(shots<0) {
+        WCHAR w[160];DWORD n=GetEnvironmentVariableW(L"WO2097_MENUSHOOT",w,160);shots=0;
+        for(DWORD k=0;k<n&&k<159&&shots<12;) {
+            while(k<n&&(w[k]==L' '||w[k]==L','))++k;
+            DWORD v=0;BOOL any=FALSE;
+            while(k<n&&w[k]>=L'0'&&w[k]<=L'9'){v=v*10+(DWORD)(w[k++]-L'0');any=TRUE;}
+            if(any)at[shots++]=v;else ++k;
+        }
+    }
+    if(done>=shots)return;
+    if(!start)start=GetTickCount();
+    if(GetTickCount()-start>=at[done] && !shot_busy){shot_take();++done;}
+}
 static void screenshot_poll(void) {
+    menu_shots_poll();
     light_capture_poll();
     BOOL down=(GetAsyncKeyState(VK_SNAPSHOT)&0x8000) && (GetAsyncKeyState(VK_SHIFT)&0x8000);
     if(down && !shot_key_down) {

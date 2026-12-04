@@ -58,7 +58,11 @@ static void loading_text(void) {
     static const char native[]="  LOAD          33    33    33";
     if(equal((const BYTE *)text,(const BYTE *)native,sizeof(native)))text[24]=0;
 }
+static DWORD loading_frame_at; /* when the load screen was last drawn (GetTickCount) */
+static LARGE_INTEGER present_at; /* when a frame was last shown */
 static void __cdecl loading_ui(void) {
+    { DWORD now=GetTickCount(); if(loading_frame_at && now-loading_frame_at>40u && now-loading_frame_at<10000u) wo_render_event("loading_gap_ms",now-loading_frame_at); } /* (a load screen that stood still) */
+    loading_frame_at=GetTickCount();
     scene_level_load_frame();
     loading_text();
     if(!refresh_active) {++loading_depth;old_loading_ui();--loading_depth;return;}
@@ -231,7 +235,7 @@ static DWORD refresh_elapsed_us(LARGE_INTEGER begin,LARGE_INTEGER end) {
 static int __cdecl refresh_present(void) {
     if(!refresh_active)return old_refresh_present();
     motion_draw_end();
-    ++present_serial;
+    ++present_serial;QueryPerformanceCounter(&present_at);
     hide_game_cursor();
     prepare_intro_movie();
     startup_present();
@@ -313,6 +317,10 @@ static int __cdecl refresh_present(void) {
 static UINT advance_refresh_clock(double seconds) {
     if(seconds<0)seconds=0;
     refresh_phase+=seconds*30;
+    /* What a one-off stall left behind (a level's last loads, a bake) is let go, all but three steps: run off
+     * at eight a frame it played the start of a race back like a tape fast-forwarded. A frame at 165 Hz is a
+     * fifth of a step, so play never comes near it. */
+    if(refresh_phase>3)refresh_phase=3;
     UINT steps=refresh_phase>=8?8:(UINT)refresh_phase;
     refresh_phase-=steps;
     refresh_alpha=refresh_phase<1?(float)refresh_phase:1;
@@ -516,9 +524,63 @@ static void __cdecl __attribute__((noinline)) refresh_input(void) {
     controller_input();
     if(simulation_active)wo_sim_restore_input();
 }
+/* The level's own setup (its light and the road's mirror, half a second and more) was done in the race's
+ * first frame: the load screen stood still while the race's sound played. Now, once the game has loaded the
+ * level and before its first race frame, the setup runs on a thread of its own and the game's load screen
+ * goes on as the game draws it (its own routine, as between its loading steps) until the setup is done.
+ * The two meet only under level_guard (DirectDraw). */
+static DWORD WINAPI level_setup(void *unused) {
+    (void)unused;
+    DWORD_PTR own=0,all=0;
+    if(GetProcessAffinityMask(GetCurrentProcess(),&own,&all) && own)SetThreadAffinityMask(GetCurrentThread(),own); /* (DDrawCompat pins the game's to one core) */
+    scene_light_prepare_now();
+    return 0;
+}
+/* One load screen frame as the game's loader makes one between its steps: 39790 begins it, the load screen,
+ * d070 shows it. */
+static BOOL load_screen_known(void) { /* (the supported game's two routines, as they begin) */
+    return game[0x39790]==0x83 && game[0x39791]==0xec && game[0x39792]==0x28 && game[0xd070]==0x53 && game[0xd071]==0xa1;
+}
+static void load_screen_frame(void) {
+    level_guard_take();((void (__cdecl *)(void))(game+0x39790))();loading_ui();((void (__cdecl *)(void))(game+0xd070))();level_guard_give();
+}
+/* Within one of the loader's steps that this mod makes long (the level's HD pages): a load screen frame
+ * whenever the display has shown the last for a whole refresh, so the load screen keeps moving. */
+static void load_screen_breath(void) {
+    static LONGLONG period;
+    if(!refresh_active || !loading_frame_at || GetTickCount()-loading_frame_at>500u || !present_at.QuadPart || !load_screen_known())return; /* (a level's load, not a menu's) */
+    if(!period) {
+        DEVMODEW mode;rt_zero(&mode,sizeof(mode));mode.dmSize=sizeof(mode);
+        double hz=EnumDisplaySettingsW(0,ENUM_CURRENT_SETTINGS,&mode) && mode.dmDisplayFrequency>=24?(double)mode.dmDisplayFrequency:60.0;
+        period=(LONGLONG)((double)refresh_frequency.QuadPart/hz);
+    }
+    LARGE_INTEGER now;QueryPerformanceCounter(&now);
+    if(now.QuadPart-present_at.QuadPart>=period)load_screen_frame();
+}
+static void level_setup_behind_load_screen(void) {
+    if(!scene_yaml_loaded || scene_light_capture)return;
+    backdrop_from_level();
+    if(!load_screen_known()) {scene_light_prepare_now();return;}
+    DWORD began=GetTickCount(),frames=0,presents_before=present_serial;
+    HANDLE setup=CreateThread(0,0,level_setup,0,0,0);
+    if(!setup) {scene_light_prepare_now();return;}
+    level_setup_running=TRUE;
+    if(WaitForSingleObject(setup,5)==WAIT_TIMEOUT) /* (nothing to do, on a restart: no load screen) */
+        while(WaitForSingleObject(setup,0)==WAIT_TIMEOUT) {
+            while(level_guard_waiting && WaitForSingleObject(setup,0)==WAIT_TIMEOUT)Sleep(0); /* (the setup wants it: its turn) */
+            LARGE_INTEGER a,b;QueryPerformanceCounter(&a);
+            load_screen_frame();++frames;
+            QueryPerformanceCounter(&b);
+            if((double)(b.QuadPart-a.QuadPart)<(double)refresh_frequency.QuadPart*0.001)Sleep(1); /* (when it drew nothing) */
+        }
+    level_setup_running=FALSE;
+    CloseHandle(setup);
+    wo_render_event("level_setup_ms",GetTickCount()-began);wo_render_event("level_setup_load_frames",frames);wo_render_event("level_setup_presents",present_serial-presents_before);
+}
 static void __cdecl __attribute__((noinline)) refresh_reset(void) {
     old_refresh_reset();
     if(!refresh_active || __builtin_return_address(0)!=game+0x2ab07)return;
+    level_setup_behind_load_screen();
     refresh_race=TRUE;refresh_phase=0;refresh_alpha=1;free_camera_on=FALSE;
     apply_race_preferences();
     target_animation_valid=FALSE;

@@ -37,13 +37,15 @@ static UINT warm_make(BYTE *data, const DWORD *handles, UINT n, UINT *at) {
     *(DWORD *)p = 11; /* the end */
     return (UINT)(p + 4 - data);
 }
-/* In a scene. */
-static void warm_draw(IDirect3DDevice *device, IDirect3DViewport *viewport) {
+/* In a scene: at most `most` of them (a few in each load screen frame while the level is set up). */
+static void warm_draw(IDirect3DDevice *device, IDirect3DViewport *viewport, UINT most) {
     static DWORD handles[WARM_PAGES];
     UINT n = 0, at;
     if (!warm_cold) return;
-    for (UINT i = 0; i < warm_pages; ++i) if (!warm_page[i].warm) { warm_page[i].warm = TRUE; if (warm_page[i].device == device) handles[n++] = warm_page[i].handle; } /* (another's went with it) */
-    warm_cold = 0;
+    for (UINT i = 0; i < warm_pages; ++i) if (!warm_page[i].warm) {
+        if (warm_page[i].device == device) { if (n >= most) continue; handles[n++] = warm_page[i].handle; } /* (another's went with it) */
+        warm_page[i].warm = TRUE; --warm_cold;
+    }
     if (!n) return;
     D3DEXECUTEBUFFERDESC make = {0};
     make.dwSize = sizeof(make);

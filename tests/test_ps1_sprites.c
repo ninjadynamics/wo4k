@@ -52,7 +52,7 @@ static void test_ps1_native_emitters(BYTE *image){
     *(UINT *)(entry+0x40)=3;*(BYTE **)(entry+0x44)=ps1_captured_quads;
     if(render_stage(entry)!=3 || !entry_budget(entry,&budget,triangles) || budget!=20)ExitProcess(242);
     static float identity[16]={1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1};static LitVertex vertices[12];
-    correct_billboards(vertices,3,ps1_captured_quads,identity);
+    correct_billboards(vertices,3,ps1_captured_quads,identity,FALSE);
     for(UINT j=0;j<12;++j)if(vertices[j].reserved!=(j<4?PS1_ADD_VERTEX_TAG:PS1_SUB_VERTEX_TAG) || vertices[j].color!=(j<8?0x80804020u:0x80101020u))ExitProcess(223);
     if(soft_sprite_submission(skeleton,0,0,0,ps1_captured_quads,3,1))ExitProcess(224);
     old_render_skeleton=saved_submit;sprite_opacity=saved_opacity;

@@ -58,3 +58,10 @@ SetEvent@4
 InitializeProcThreadAttributeList@16
 UpdateProcThreadAttribute@28
 DeleteProcThreadAttributeList@4
+InitializeCriticalSection@4
+EnterCriticalSection@4
+LeaveCriticalSection@4
+GetProcessHeap@0
+HeapAlloc@12
+HeapFree@12
+LoadLibraryExW@12

@@ -39,6 +39,23 @@ static BOOL exhaust_active;
 static BOOL refresh_active,refresh_race,simulation_active;
 static DWORD refresh_frame;
 static DWORD present_serial; /* every presented frame, menus included */
+/* The level's setup runs on a thread of its own while the game shows its load screen (refresh_patch.c):
+ * what either does with DirectDraw is done under this, never both at once. */
+static CRITICAL_SECTION level_guard;
+static volatile LONG level_guard_state; /* 0, 1 being made, 2 made */
+static volatile LONG level_guard_waiting; /* (the load screen lets the setup in first: the lock is not fair) */
+static void level_guard_take(void) {
+    if (level_guard_state != 2) {
+        if (InterlockedCompareExchange(&level_guard_state, 1, 0) == 0) { InitializeCriticalSection(&level_guard); InterlockedExchange(&level_guard_state, 2); }
+        else while (level_guard_state != 2) Sleep(0);
+    }
+    InterlockedIncrement(&level_guard_waiting);
+    EnterCriticalSection(&level_guard);
+    InterlockedDecrement(&level_guard_waiting);
+}
+static void level_guard_give(void) { LeaveCriticalSection(&level_guard); }
+static BOOL level_setup_running; /* the load screen is up while the level is set up (refresh_patch.c) */
+static BOOL dx_on; /* the new renderer (dx11_gpu.c) */
 static DWORD hd_low_alpha_triangles; /* opaque HD world triangles whose vertex alpha would fail a key test */
 static const BYTE *refresh_last_matrix,*refresh_last_skeleton;
 static BOOL refresh_drawing; /* from the race's clock to the frame's end (frame_motion.c) */
@@ -643,3 +660,7 @@ void wo_render_initialize(BYTE *image,const WCHAR *root) {
 #include "turning.c"
 #include "queue_jobs.c"
 #include "title_overlay.c"
+#include "dx11_gpu.c"
+#include "dx5_ddraw.c"
+#include "dx5_d3d.c"
+#include "dx11_bloom.c"
