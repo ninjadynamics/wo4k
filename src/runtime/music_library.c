@@ -47,7 +47,7 @@ static BOOL audio_load_bank(UINT bank) {
         copyw(section,L"Track00");section[5]=L'0'+i/10;section[6]=L'0'+i%10;
         if(!GetPrivateProfileIntW(section,L"Frames",0,toc))return FALSE;
     }
-    if(player) {send(L"close wo2097music",0,0);player=FALSE;}
+    if(player) {music_post(L"close wo2097music",MCI_MODE_STOP,TRUE,0);player=FALSE;}
     total=advertised;audio_bank=bank;
     for(UINT i=1;i<=LAST_TRACK;++i) {
         files[i][0]=0;lengths[i]=starts[i]=startframes[i]=0;

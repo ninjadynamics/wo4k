@@ -46,8 +46,10 @@ static HANDLE submit_device(const BYTE *at) {
     const DWORD *const *head = (const DWORD *const *)(UINT_PTR)map[0];
     return (HANDLE)(UINT_PTR)head[0][4];
 }
+static BOOL dx_on; /* dx11_gpu.c: under the new renderer DDrawCompat has no device */
 static void submit_now(void) {
     static BOOL asked;
+    if (dx_on) return;
     if (!asked) { asked = TRUE; wo_render_event("early_submit", submit_find((BYTE *)GetModuleHandleW(L"ddraw.dll"))); }
     HANDLE device = submit_at ? submit_device(submit_at) : 0;
     if (!device) return;

@@ -64,4 +64,11 @@ help:
 	@echo Targets: all test clean $(sort $(HELP_TARGETS))
 	@echo Options: TOOLCHAIN=C:/path/to/mingw64/bin DEPS_DIR=.work/deps
 
+# Stop a running screensaver: one makes the game crash at startup. It is only stopped, never
+# turned off: its settings are left as they are.
+.PHONY: stop-screensaver
+stop-screensaver:
+	@powershell -NoProfile -Command "$$s = @(Get-Process | Where-Object { $$_.ProcessName -like '*.scr' }); if ($$s.Count) { $$s | Stop-Process -Force; 'Stopped ' + ($$s.ProcessName -join ', ') + '.' } else { 'No screensaver is running.' }"
+HELP_TARGETS += stop-screensaver
+
 -include $(DEPFILES)

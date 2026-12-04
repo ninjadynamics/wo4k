@@ -102,6 +102,7 @@ static void ui_hd_presented(void) {
     board_advert_present();
 }
 static void ui_hd_release(UiHdPage *page) {
+    level_guard_take();
     warm_gone(page->handle);
     ui_hd_retire((IUnknown *)page->texture);
     ui_hd_retire((IUnknown *)page->surface);
@@ -109,6 +110,7 @@ static void ui_hd_release(UiHdPage *page) {
     page->frame_art.valid=FALSE;
     page->world=FALSE;
     if(page->hud_coverage)VirtualFree(page->hud_coverage,0,MEM_RELEASE);page->hud_coverage=0;
+    level_guard_give();
 }
 static void ui_hd_capture_states(IDirect3DDevice *device) {
     IDirect3DDevice2 *device2=0;ui_hd_extra_states=FALSE;
@@ -126,6 +128,8 @@ static BOOL ui_hd_upload(const BYTE *pixels,UINT width,UINT height,UiHdPage *pag
     IDirectDraw *dd=*(IDirectDraw **)(game+0xc8b50);
     IDirect3DDevice *device=*(IDirect3DDevice **)(game+0xc8d10);
     HRESULT hr=E_FAIL;
+    BOOL whole=!dx_on; /* (the new renderer keeps its calls apart itself: the setup's copying need not hold up the load screen) */
+    if(whole)level_guard_take();
     if(ok && dd && device) {
         DDSURFACEDESC desc={0};desc.dwSize=sizeof(desc);
         desc.dwFlags=DDSD_CAPS|DDSD_WIDTH|DDSD_HEIGHT|DDSD_PIXELFORMAT;
@@ -145,11 +149,12 @@ static BOOL ui_hd_upload(const BYTE *pixels,UINT width,UINT height,UiHdPage *pag
             }
             if(hr>=0)hr=page->surface->lpVtbl->QueryInterface(page->surface,&ui_hd_texture_iid,(void **)&page->texture);
             if(hr>=0 && page->texture)hr=page->texture->lpVtbl->GetHandle(page->texture,device,&page->handle);
-            if(hr>=0 && page->handle){page->width=width;warm_made(page->handle);}
+            if(hr>=0 && page->handle){page->width=width;level_guard_take();warm_made(page->handle);level_guard_give();}
             else hr=E_FAIL;
         }
     }
-    if(hr<0) {wo_render_event("ui_hd_load_error",(DWORD)hr);ui_hd_release(page);return FALSE;}
+    if(hr<0) {wo_render_event("ui_hd_load_error",(DWORD)hr);ui_hd_release(page);if(whole)level_guard_give();return FALSE;}
+    if(whole)level_guard_give();
     return TRUE;
 }
 /* The supported EXE places the second half at x304, abutting the first half's
@@ -298,6 +303,7 @@ static void __cdecl ui_native_load(int unused,const char *filename,SHORT first,S
         ui_hd_release(ui_hd_sun_pages+(UINT)first+i);ui_hd_sun_pages[(UINT)first+i]=sun;
         if((int)i==cycled)palette_cycle_make((UINT)first+i);
         if((int)i==advert)board_advert_make((UINT)first+i);
+        load_screen_breath(); /* (refresh_patch.c: the load screen moves on between pages) */
     }
     IDirect3DDevice *device=*(IDirect3DDevice **)(game+0xc8d10);
     if(loaded && device)ui_hd_capture_states(device);

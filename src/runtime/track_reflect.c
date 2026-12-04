@@ -929,8 +929,8 @@ static void ref_bake(const SceneTrackProfile *p) {
 static float ref_wave[3];
 static BOOL ref_frame(void) { /* once a section */
     if (!ref_handle || !ref_profile) return FALSE;
-    if (*(void **)(game + 0xc8d10) != ref_device) { ref_forget(); rt_baked_valid = FALSE; return FALSE; }
-    if (ref_skyless && backdrop_count) { rt_baked_valid = FALSE; return FALSE; }
+    if (*(void **)(game + 0xc8d10) != ref_device) { wo_render_event("rt_invalid_ref_device", 1); ref_forget(); rt_baked_valid = FALSE; return FALSE; }
+    if (ref_skyless && backdrop_count) { wo_render_event("rt_invalid_ref_skyless", 1); rt_baked_valid = FALSE; return FALSE; }
     if (ref_spare.surface && ui_present_serial - ref_spare_serial > 4u) ui_hd_release(&ref_spare);
     if (ui_present_serial - cloud_spare_serial > 4u && cloud_spare.surface) ui_hd_release(&cloud_spare);
     float t = (float)ship_trail_clock;
@@ -1051,7 +1051,7 @@ static void ref_point(RefPoint *o, RtVec3 at, RtVec3 n, const RefFace *f, float 
     const SceneTrackProfile *p = ref_profile;
     /* On a slope water runs off; ice stays. */
     float frozen = p->rt_track_ice, stays = level + (1.0f - level) * frozen, wet = ref_wetness(p->rt_track_wet * rain) * stays;
-    if (moves && p->rt_track_ripple > 0 && wet > 0 && dist < 8000.0f) n = ref_rippled(at, n, p->rt_track_ripple * wet * (1.0f - light_smoothstep(3500.0f, 8000.0f, dist)));
+    if (moves && p->rt_track_ripple > 0 && wet > 0 && dist < 8000.0f) n = ref_rippled(at, n, p->rt_track_ripple * (dx_on ? 0.1f : 1.0f) * wet * (1.0f - light_smoothstep(3500.0f, 8000.0f, dist))); /* (the new renderer: a tenth, the user's choice) */
     n = track_unit(n);
     float facing = -rv3_dot(look, n);
     if (facing < 0.015f) { n = track_unit(rv3_add(n, rv3_mul(look, -(0.015f - facing)))); facing = 0.015f; }

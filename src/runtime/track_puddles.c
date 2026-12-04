@@ -412,7 +412,8 @@ static HRESULT __stdcall frame_execute(IDirect3DDevice *device, IDirect3DExecute
     mirrored = begin;
     if (!frame_begun) {
         frame_begun = TRUE;
-        if (refresh_race) warm_draw(device, viewport);
+        if (level_setup_running) warm_draw(device, viewport, 8u);
+        else if (refresh_race) warm_draw(device, viewport, WARM_PAGES);
         frame_submitted = water_mirror(device, viewport);
         if (frame_submitted) submit_now(); /* the mirror image, and what is next in the meantime */
         QueryPerformanceCounter(&mirrored); frame_mirror_us += frame_us(begin, mirrored);
@@ -556,7 +557,7 @@ static void puddle_queue(const BYTE *entry, const PuddleBatch *b, RtVec3 moved) 
     UINT layers = mirrors ? 1u : 2u;
     TrackLayer l;
     if (!b->faces || rt_frame_tri_used + b->triangles * layers > RT_FRAME_MAX_TRIS || !track_layer(&l, b->points * layers, 0)) return;
-    float ripple = ref_profile->rt_track_ripple * 0.26f, *rect = puddle_now.rect;
+    float ripple = ref_profile->rt_track_ripple * 0.26f * (dx_on ? 0.1f : 1.0f), *rect = puddle_now.rect; /* (the new renderer: a tenth, the user's choice 2026-12-04: the full one looked like a tsunami beside the rain drops) */
     UINT first = 0;
     for (UINT i = 0; i < b->faces; ++i) {
         UINT f = b->face[i];

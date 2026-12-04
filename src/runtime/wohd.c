@@ -21,6 +21,7 @@ static DWORD total, format=MCI_FORMAT_MSF, current, volume=0xffffffff;
 static BOOL initialized, opened, player;
 static HANDLE logfile=INVALID_HANDLE_VALUE;
 void wo_render_initialize(BYTE *image,const WCHAR *root);
+BOOL wo_dx_install(BYTE *image); /* dx5_ddraw.c: the Direct3D 11 renderer, with WO4K_RENDERER=d3d11 */
 BOOL wo_render_active(void);
 
 static void copyw(WCHAR *dst, const WCHAR *src) { while ((*dst++=*src++)) {} }
@@ -140,18 +141,97 @@ static MCIERROR send(const WCHAR *s,WCHAR *answer,UINT size) {
     if(error) logevent("file_player_error",error);
     return error;
 }
-/* As a number: the word for it may be Windows' own language's. 0: unknown. */
-static DWORD music_mode(void) {
+/* As a number: the word for it may be Windows' own language's. 0: unknown. (The music thread's.) */
+static DWORD music_device_mode(void) {
     MCI_STATUS_PARMS status;
     status.dwCallback=status.dwReturn=0;status.dwItem=MCI_STATUS_MODE;status.dwTrack=0;
-    MCIDEVICEID id=player?mciGetDeviceIDW(L"wo2097music"):0;
+    MCIDEVICEID id=mciGetDeviceIDW(L"wo2097music");
     return id && !mciSendCommandA(id,MCI_STATUS,MCI_STATUS_ITEM|MCI_WAIT,(DWORD_PTR)&status)?(DWORD)status.dwReturn:0;
+}
+/* The music file is opened, played and asked about by a thread of its own: opening one held the game's
+ * thread 50 to 100 ms, at a race's start as its load screen ended. The game is answered from what that
+ * thread last found, or from what it has been asked to do since and has not done yet. */
+#define MUSIC_QUEUE 32u
+static WCHAR music_queue[MUSIC_QUEUE][MAX_PATH+96];
+static UINT music_head,music_tail;           /* next to be done, next free (under music_lock) */
+static CRITICAL_SECTION music_lock;
+static HANDLE music_wake;
+static volatile LONG music_asked;            /* asked for and not done yet */
+static volatile DWORD music_mode_now,music_position_at; /* the mode, and the position (ms) as of music_seen */
+static LARGE_INTEGER music_seen,music_ticks;
+static void music_saw(DWORD mode,DWORD position) {
+    music_mode_now=mode;music_position_at=position;QueryPerformanceCounter(&music_seen);
+}
+static DWORD music_mode(void) {return player?music_mode_now:0;}
+static DWORD music_position(void) {
+    DWORD at=music_position_at;
+    if(music_mode_now==MCI_MODE_PLAY && music_ticks.QuadPart>0) {
+        LARGE_INTEGER now;QueryPerformanceCounter(&now);
+        at+=(DWORD)((double)(now.QuadPart-music_seen.QuadPart)*1000.0/(double)music_ticks.QuadPart);
+    }
+    return at;
+}
+/* (the game's thread) To be done by the music thread, in order; `mode` is what it will then be (0: as it is). */
+static void music_post(const WCHAR *command,DWORD mode,BOOL from_start,DWORD position) {
+    if(!music_wake) {send(command,0,0);if(mode)music_saw(mode,from_start?position:music_position());return;} /* (no thread) */
+    for(UINT tries=0;;++tries) {
+        EnterCriticalSection(&music_lock);
+        if((music_tail+1u)%MUSIC_QUEUE!=music_head) break;
+        LeaveCriticalSection(&music_lock);
+        if(tries>500) {logevent("music_queue_full",1);return;} /* (the thread is stuck: dropped) */
+        Sleep(1);
+    }
+    InterlockedIncrement(&music_asked);
+    if(mode)music_saw(mode,from_start?position:music_position());
+    copyw(music_queue[music_tail],command);music_tail=(music_tail+1u)%MUSIC_QUEUE;
+    LeaveCriticalSection(&music_lock);
+    SetEvent(music_wake);
+}
+static DWORD WINAPI music_run(void *unused) {
+    (void)unused;
+    static WCHAR command[MAX_PATH+96];
+    WCHAR answer[40];
+    BOOL open=FALSE;
+    for(;;) {
+        DWORD_PTR own=0,all=0;
+        if(GetProcessAffinityMask(GetCurrentProcess(),&own,&all) && own)SetThreadAffinityMask(GetCurrentThread(),own); /* (DDrawCompat pins threads to one core) */
+        WaitForSingleObject(music_wake,50);
+        MSG message;
+        while(PeekMessageW(&message,0,0,0,PM_REMOVE)) {TranslateMessage(&message);DispatchMessageW(&message);}
+        for(;;) {
+            EnterCriticalSection(&music_lock);
+            if(music_head==music_tail) {LeaveCriticalSection(&music_lock);break;}
+            copyw(command,music_queue[music_head]);music_head=(music_head+1u)%MUSIC_QUEUE;
+            LeaveCriticalSection(&music_lock);
+            MCIERROR error=send(command,0,0);
+            if(command[0]==L'o')open=!error; else if(command[0]==L'c')open=FALSE;
+            InterlockedDecrement(&music_asked);
+        }
+        /* What it is now, when nothing more is asked (or that would be put back by what is out of date). */
+        if(music_asked)continue;
+        DWORD mode=open?music_device_mode():0,position=0;
+        if(open && !send(L"status wo2097music position",answer,40))position=number(answer);
+        EnterCriticalSection(&music_lock);
+        if(!music_asked) {static DWORD told=0xffffffffu;if(mode!=told) {told=mode;logevent("music_device_mode",mode);}music_saw(mode,position);}
+        LeaveCriticalSection(&music_lock);
+    }
+}
+static void music_start(void) {
+    QueryPerformanceFrequency(&music_ticks);
+    InitializeCriticalSection(&music_lock);
+    HANDLE wake=CreateEventW(0,FALSE,FALSE,0);
+    if(!wake)return;
+    music_wake=wake;
+    HANDLE thread=CreateThread(0,0,music_run,0,0,0);
+    if(!thread) {music_wake=0;CloseHandle(wake);return;}
+    CloseHandle(thread);
 }
 BOOL wo_audio_movie_pause(void) {
     BOOL playing=music_mode()==MCI_MODE_PLAY;
-    return playing && !send(L"pause wo2097music",0,0);
+    if(playing)music_post(L"pause wo2097music",MCI_MODE_PAUSE,FALSE,0);
+    return playing;
 }
-void wo_audio_movie_resume(BOOL playing) {if(playing && player)send(L"resume wo2097music",0,0);}
+void wo_audio_movie_resume(BOOL playing) {if(playing && player)music_post(L"resume wo2097music",MCI_MODE_PLAY,FALSE,0);}
 static BOOL resolve_root(void) {
     UINT n=GetModuleFileNameW(module,root,MAX_PATH);
     if(!n || n>=MAX_PATH-40) return FALSE;
@@ -167,6 +247,7 @@ static void prepare_game_folder(void) {
     /* The debugger may place a breakpoint on the first WinMain byte. */
     if(image[0x5b8b1]!=0xec || image[0x5b8b2]!=0x48 || image[0x5b8b3]!=0x53) return;
     SetCurrentDirectoryW(root);
+    logevent("dx_installed",wo_dx_install(image));
     WCHAR ddraw[MAX_PATH];copyw(ddraw,root);copyw(ddraw+lenw(ddraw),L"ddraw.dll");
     logevent("video_memory_lifted",video_memory_lift((BYTE *)GetModuleHandleW(ddraw)));
     logevent("startup_code_kept_executable",wo_startup_keep_code_executable(image));
@@ -176,26 +257,27 @@ static void prepare_game_folder(void) {
     wo_startup_install(image,settings);
 }
 static MCIERROR fileopen(UINT track) {
-    WCHAR command[MAX_PATH+96]; MCIERROR error;
-    if(player) {send(L"close wo2097music",0,0);player=FALSE;}
+    WCHAR command[MAX_PATH+96];
+    if(player) {music_post(L"close wo2097music",MCI_MODE_STOP,TRUE,0);player=FALSE;}
     if(track<2 || track>total || !files[track][0]) return MCIERR_OUTOFRANGE;
     copyw(command,L"open \""); copyw(command+lenw(command),files[track]);
     copyw(command+lenw(command),L"\" type mpegvideo alias wo2097music");
-    error=send(command,0,0);
-    if(error) return error;
+    music_post(command,MCI_MODE_STOP,TRUE,0); /* (the music thread opens it: an error is logged there) */
     player=TRUE;current=track;
-    return send(L"set wo2097music time format milliseconds",0,0);
+    music_post(L"set wo2097music time format milliseconds",0,FALSE,0);
+    return 0;
 }
 static void setvolume(void) {
     WCHAR command[80]; DWORD v=((volume&65535)+(volume>>16))/2;
     if(!player) return;
     copyw(command,L"setaudio wo2097music volume to ");
-    appendnum(command,v*1000/65535);send(command,0,0);
+    appendnum(command,v*1000/65535);music_post(command,0,FALSE,0);
 }
 #include "music_library.c"
 static void initialize(void) {
     if(initialized) return; initialized=TRUE;
     if(!resolve_root()) return;
+    music_start();
     logevent("startup_setup_bypassed",wo_startup_bypassed);
     logevent("startup_sound_mode",wo_startup_sound_mode);
     audio_setting_path();
@@ -229,7 +311,7 @@ static UINT findtrack(DWORD absolute) {
 MCIERROR WINAPI wo_mci(MCIDEVICEID id,UINT msg,DWORD_PTR flags,DWORD_PTR parameter) {
     MCI_STATUS_PARMS *status=(MCI_STATUS_PARMS *)parameter;
     MCI_PLAY_PARMS *play=(MCI_PLAY_PARMS *)parameter;
-    WCHAR answer[40],command[120];DWORD result=0,position=0;UINT track;
+    WCHAR command[120];DWORD result=0,position=0;UINT track;
     if(msg==MCI_OPEN) {
         MCI_OPEN_PARMSA *p=(MCI_OPEN_PARMSA *)parameter;
         if(!p || !(flags&MCI_OPEN_TYPE_ID) || (UINT_PTR)p->lpstrDeviceType!=MCI_DEVTYPE_CD_AUDIO)
@@ -237,7 +319,7 @@ MCIERROR WINAPI wo_mci(MCIDEVICEID id,UINT msg,DWORD_PTR flags,DWORD_PTR paramet
         initialize();opened=TRUE;p->wDeviceID=VIRTUAL_CD;logevent("virtual_cd_open",total);return 0;
     }
     if(id!=VIRTUAL_CD) return mciSendCommandA(id,msg,flags,parameter);
-    if(msg==MCI_CLOSE) {if(player) send(L"close wo2097music",0,0);player=FALSE;opened=FALSE;return 0;}
+    if(msg==MCI_CLOSE) {if(player) music_post(L"close wo2097music",MCI_MODE_STOP,TRUE,0);player=FALSE;opened=FALSE;return 0;}
     if(!opened) return MCIERR_INVALID_DEVICE_ID;
     switch(msg) {
     case MCI_SET:
@@ -262,7 +344,7 @@ MCIERROR WINAPI wo_mci(MCIDEVICEID id,UINT msg,DWORD_PTR flags,DWORD_PTR paramet
                 if(track<1||track>total)return MCIERR_OUTOFRANGE;
                 result=format==MCI_FORMAT_TMSF?track:(format==MCI_FORMAT_MSF?framemsf(startframes[track]):starts[track]);
             } else {
-                if(player && !send(L"status wo2097music position",answer,40)) position=number(answer);
+                if(player) position=music_position();
                 result=fromms(format==MCI_FORMAT_TMSF?position:starts[current]+position,current,TRUE);
             }break;
         case MCI_STATUS_MODE:
@@ -280,7 +362,7 @@ MCIERROR WINAPI wo_mci(MCIDEVICEID id,UINT msg,DWORD_PTR flags,DWORD_PTR paramet
         track=current;
         switch(music_play_means((flags&MCI_FROM)!=0,player,(flags&MCI_FROM)?0:music_mode())) {
         case MUSIC_RESUME:
-            if(send(L"resume wo2097music",0,0))break;
+            music_post(L"resume wo2097music",MCI_MODE_PLAY,FALSE,0);
             logevent("music_resumed",track);
             setvolume();return 0;
         case MUSIC_LEAVE:return 0;
@@ -295,10 +377,11 @@ MCIERROR WINAPI wo_mci(MCIDEVICEID id,UINT msg,DWORD_PTR flags,DWORD_PTR paramet
         setvolume();copyw(command,L"play wo2097music from ");appendnum(command,position);
         /* The original game's MCI_TO is the next track boundary. A file ends
          * there naturally. Do not notify the real CD driver or use its clock. */
-        return send(command,0,0);
-    case MCI_STOP: logevent("music_stop",current);return player?send(L"stop wo2097music",0,0):0;
-    case MCI_PAUSE:return player?send(L"pause wo2097music",0,0):0;
-    case MCI_RESUME:return player?send(L"resume wo2097music",0,0):0;
+        music_post(command,MCI_MODE_PLAY,TRUE,position);
+        return 0;
+    case MCI_STOP: logevent("music_stop",current);if(player)music_post(L"stop wo2097music",MCI_MODE_STOP,FALSE,0);return 0;
+    case MCI_PAUSE:if(player)music_post(L"pause wo2097music",MCI_MODE_PAUSE,FALSE,0);return 0;
+    case MCI_RESUME:if(player)music_post(L"resume wo2097music",MCI_MODE_PLAY,FALSE,0);return 0;
     default: logevent("unsupported_virtual_command",msg);return MCIERR_UNSUPPORTED_FUNCTION;
     }
 }

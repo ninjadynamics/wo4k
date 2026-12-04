@@ -1044,7 +1044,7 @@ static BOOL lm_bake(const SceneTrackProfile *p, UINT sets) {
  * after it and before anything that is blended. */
 static void lm_draw(UINT o, int before) {
     if (!lm_valid || o >= rt_scn_obj_count || !lm_object[o].count) return;
-    if (*(void **)(game + 0xc8d10) != lm_device) { lm_forget(); rt_baked_valid = FALSE; return; } /* another device: baked again */
+    if (*(void **)(game + 0xc8d10) != lm_device) { wo_render_event("rt_invalid_lm_device", 1); lm_forget(); rt_baked_valid = FALSE; return; } /* another device: baked again */
     if (lm_spare.surface && ui_present_serial - lm_spare_serial > 4u) ui_hd_release(&lm_spare);
     int at = *(int *)(game + 0x53f19c);
     if (at < 1 || at + 1 > 4096) return;

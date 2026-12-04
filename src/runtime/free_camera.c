@@ -188,8 +188,9 @@ static double free_camera_frame(double seconds) {
     }
     free_tab_down=tab;
     { /* (tests: WO2097_FREECAM "x,y,z,heading,up;..." as screenshots give them, from 8 s on, each for 3 s) */
-        static int poses=-1;static float pose[8][5];static DWORD start;
+        static int poses=-1;static float pose[8][5];static DWORD start;static BOOL shots_alone;
         if(poses<0) {
+            WCHAR any[4];shots_alone=GetEnvironmentVariableW(L"WO2097_RACESHOOT",any,4)>0; /* (race shots with no poses: the camera stays the race's) */
             WCHAR w[400];char t[400];DWORD n=GetEnvironmentVariableW(L"WO2097_FREECAM",w,400);poses=0;for(DWORD k=0;k<n&&k<399;++k)t[k]=(char)w[k];if(n<400)t[n]=0;
             if(n>0&&n<sizeof(t)) {
                 const char *p=t;
@@ -199,7 +200,7 @@ static double free_camera_frame(double seconds) {
                 }
             }
         }
-        if(poses>0&&refresh_race) {
+        if((poses>0||shots_alone)&&refresh_race) {
             if(!start)start=GetTickCount();
             DWORD ms=GetTickCount()-start;
             { /* (tests: WO2097_RACESHOOT "ms,ms,..." live race shots before freecam) */
@@ -215,7 +216,7 @@ static double free_camera_frame(double seconds) {
                 }
                 if(rdone<rshots&&ms>=rshot[rdone]&&!shot_busy&&!free_camera_on){shot_take();++rdone;}
             }
-            int at=ms<8000u?-1:(int)((ms-8000u)/3000u);
+            int at=poses<=0||ms<8000u?-1:(int)((ms-8000u)/3000u);
             if(at>=poses&&free_camera_on){free_camera_end();poses=0;}
             else if(at>=0&&at<poses) {
                 if(!free_camera_on&&free_camera_possible())free_camera_begin();

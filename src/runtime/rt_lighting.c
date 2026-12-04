@@ -1140,6 +1140,7 @@ static void level_space(void) {
 }
 static void ship_mesh_forget_props(void);
 static void prop_preload(void);
+static BOOL backdrop_from_level(void); /* (backdrop_patch.c) */
 static void lm_draw(UINT o, int before);
 static void lb_past_draw(UINT o, int before);
 static void lb_redmap_draw(UINT o, int before);
@@ -1205,6 +1206,9 @@ static void rt_prepare_track(UINT slot) {
         return;
     }
 
+    /* The road's mirror needs the sky (track_reflect.c): made without it, the whole level was lit again the
+     * moment a sky was drawn (half a second more of a frozen start). So it is taken from the level itself. */
+    if (!backdrop_count) backdrop_from_level();
     if (!rt_ensure_pools()) { rt_baked_valid = FALSE; return; }
     DWORD t_start = GetTickCount();
 

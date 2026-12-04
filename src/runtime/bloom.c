@@ -20,6 +20,9 @@ static UINT bloom_wide, bloom_high, bloom_failed, bloom_shown_much;
 static float bloom_scale[2]; /* how much larger */
 static UINT bloom_screen_at = 0xffffffffu; /* (frame_presented) the first buffer of what is drawn on the screen: the instruments */
 static DWORD bloom_done;
+static BOOL dx_on;                   /* dx11_gpu.c: the Direct3D 11 renderer draws the glow its own way */
+static void dx_bloom_frame(UINT much); /* dx11_bloom.c */
+static int bloom_emit_part = -1; /* (dx11_bloom.c) 0: the bake's lamps alone; 1: the rest alone (flat shapes, kept soft) */
 /* A device draws to the surface it was made on: the two it is spread between have each their own. */
 static IDirect3DDevice *bloom_on[2];
 static IDirect3DViewport *bloom_view[2];
@@ -102,6 +105,7 @@ static void bloom_emits(BloomMake *m, float wide, float high) {
     /* Page by page (the emits of one need not be together), then what has none. */
     for (UINT slot = 0; slot < SHIP_SLOTS + 1u; ++slot) {
         BOOL plain = slot == SHIP_SLOTS;
+        if ((bloom_emit_part == 0 && plain) || (bloom_emit_part == 1 && !plain)) continue;
         if (!plain && (!lb_valid || !lb_lamp_wanted[slot] || !bloom_mask[slot])) continue;
         bloom_state(m, 1, plain ? 0 : bloom_mask[slot]);
         list = m->p; n = 0;
@@ -269,6 +273,7 @@ static void bloom_frame(IDirect3DDevice *device, IDirect3DViewport *viewport) {
     UINT wide = puddle_full.dwWidth, high = puddle_full.dwHeight, much = bloom_wanted();
     if (!much || bloom_done == present_serial + 1u) return;
     bloom_done = present_serial + 1u;
+    if (dx_on) { dx_bloom_frame(much); return; }
     if (!target || !device || !viewport || !bloom_prepare(device, wide, high)) return;
     float pw = (float)(wide / BLOOM_PER), ph = (float)(high / BLOOM_PER);
     if (bloom_shown_much != much) { if (!bloom_make(device, BLOOM_SHOWN, pw, ph, (float)much * 0.01f)) return; bloom_shown_much = much; }

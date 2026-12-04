@@ -38,13 +38,8 @@ static void queue_backdrop_flash(void) {
     *(ShadowList **)(entry+0x50)=backdrop_flash_lists;*(UINT *)(entry+0x54)=1;
     *(int *)(game+0x53f19c)=at+1;
 }
-static void capture_backdrop(int before) {
-    int after=*(int *)(game+0x53f19c);
-    if(!distance_active || !exhaust_active || before<0 || after!=before+1)return;
-    BYTE *entry=render_entries+before*96;
-    UINT count=*(UINT *)(entry+0x4c);
-    if(!count || count>2048 || *(UINT *)(entry+0x40))return;
-    copy((BYTE *)backdrop_vertices,*(const BYTE **)(entry+0x48),count*32);
+static void backdrop_take(const BYTE *vertices,UINT count) {
+    copy((BYTE *)backdrop_vertices,vertices,count*32);
     BOOL lit=lb_backdrop_lit();
     for(UINT i=0;i<count;++i) {
         LitVertex *v=backdrop_vertices+i;
@@ -57,6 +52,29 @@ static void capture_backdrop(int before) {
         }
         v->color=colour;
     }
+}
+static void capture_backdrop(int before) {
+    int after=*(int *)(game+0x53f19c);
+    if(!distance_active || !exhaust_active || before<0 || after!=before+1)return;
+    BYTE *entry=render_entries+before*96;
+    UINT count=*(UINT *)(entry+0x4c);
+    if(!count || count>2048 || *(UINT *)(entry+0x40))return;
+    backdrop_take(*(const BYTE **)(entry+0x48),count);
     *(void **)(entry+0x48)=backdrop_vertices;backdrop_count=count;
     backdrop_lists=*(const ShadowList *const *)(entry+0x50);
+}
+/* The sky as the race's first frame will draw it, from the level as loaded: the second of the game's two
+ * skies (0x517de0, the one drawn on every track), its own points and faces (what the game queues are the
+ * same), so the level can be lit before a race frame is drawn. */
+static BOOL backdrop_from_level(void) {
+    BYTE *sky=*(BYTE **)(game+0x517de0+4);
+    if(!sky)sky=*(BYTE **)(game+0x517de0);
+    if(!distance_active || !exhaust_active || !sky)return FALSE;
+    UINT count=(UINT)*(const SHORT *)(sky+0x10);
+    const BYTE *vertices=*(const BYTE *const *)(sky+0x2c);
+    const ShadowList *lists=*(const ShadowList *const *)(sky+0x1c);
+    if(!count || count>2048 || !vertices || !lists)return FALSE;
+    backdrop_take(vertices,count);
+    backdrop_count=count;backdrop_lists=lists;
+    return TRUE;
 }
