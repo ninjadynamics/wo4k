@@ -960,12 +960,11 @@ static WINBOOL WINAPI dx_direct_draw_enumerate(LPDDENUMCALLBACKA cb, LPVOID cont
     if (cb) cb(0, (LPSTR) "Primary Display Driver", (LPSTR) "display", context);
     return DD_OK;
 }
-/* From DllMain (wohd.c), before the game's code runs: with WO4K_RENDERER=d3d11, the game's DirectDraw is this one. */
+/* From DllMain (wohd.c), before the game's code runs: the game's DirectDraw is this one. (The game's own
+ * Direct3D 5, as DDrawCompat ran it, is no longer drawn with: Bruno, 2026-12-05.) */
 BOOL wo_dx_install(BYTE *image);
 BOOL wo_dx_install(BYTE *image) {
-    WCHAR want[16];
-    DWORD n = GetEnvironmentVariableW(L"WO4K_RENDERER", want, 16);
-    if (n != 5 || (want[0] | 32) != L'd' || want[1] != L'3' || (want[2] | 32) != L'd' || want[3] != L'1' || want[4] != L'1') return FALSE;
+    DWORD n;
     void **create = (void **)(image + 0x7ce300), **enumerate = (void **)(image + 0x7ce304);
     HMODULE ddraw = GetModuleHandleW(L"ddraw.dll");
     if (!ddraw || *create != (void *)GetProcAddress(ddraw, "DirectDrawCreate") || *enumerate != (void *)GetProcAddress(ddraw, "DirectDrawEnumerateA")) return FALSE;

@@ -65,3 +65,4 @@ GetProcessHeap@0
 HeapAlloc@12
 HeapFree@12
 LoadLibraryExW@12
+ExitProcess@4

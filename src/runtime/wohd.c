@@ -21,7 +21,7 @@ static DWORD total, format=MCI_FORMAT_MSF, current, volume=0xffffffff;
 static BOOL initialized, opened, player;
 static HANDLE logfile=INVALID_HANDLE_VALUE;
 void wo_render_initialize(BYTE *image,const WCHAR *root);
-BOOL wo_dx_install(BYTE *image); /* dx5_ddraw.c: the Direct3D 11 renderer, with WO4K_RENDERER=d3d11 */
+BOOL wo_dx_install(BYTE *image); /* dx5_ddraw.c: the Direct3D 11 renderer */
 BOOL wo_render_active(void);
 
 static void copyw(WCHAR *dst, const WCHAR *src) { while ((*dst++=*src++)) {} }

@@ -254,7 +254,6 @@ static int __cdecl refresh_present(void) {
     }
     title_overlay_present();
     if(race && !*(UINT *)(game+0x8f8dc))++pacing_empty;
-    if(race)frame_submit();
     profile_into(3);
     int result=old_refresh_present();QueryPerformanceCounter(&end);
     profile_into(0);

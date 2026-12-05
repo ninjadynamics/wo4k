@@ -32,3 +32,4 @@ GetMonitorInfoW@8
 SetWindowLongW@12
 SetWindowPos@28
 PeekMessageW@20
+MessageBoxW@16

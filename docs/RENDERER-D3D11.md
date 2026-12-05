@@ -1,8 +1,11 @@
 # A Direct3D 11 renderer for WO4K
 
-Work in progress on branch `renderer-d3d11`, in its own copy of the game
-(`Desktop\Wipeout\wo-renderer`). The shipped mod is untouched: the new
-renderer is off unless `WO4K_RENDERER=d3d11` is set.
+The game's only renderer since 2026-12-05: the game's own Direct3D 5, as
+DDrawCompat ran it, is no longer drawn with, and `WO4K_RENDERER` is gone. A
+PC without Direct3D 11 (feature level 10.0, Windows 10) is told so, and the
+game ends. DDrawCompat's `ddraw.dll` is still the one the game loads: its
+`DirectDrawCreate` is what this renderer takes the place of. (The sections
+below describe the work as it was planned, beside the old renderer.)
 
 ## Why
 

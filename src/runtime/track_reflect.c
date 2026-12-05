@@ -1052,7 +1052,7 @@ static void ref_point(RefPoint *o, RtVec3 at, RtVec3 n, const RefFace *f, float 
     const SceneTrackProfile *p = ref_profile;
     /* On a slope water runs off; ice stays. */
     float frozen = p->rt_track_ice, stays = level + (1.0f - level) * frozen, wet = ref_wetness(p->rt_track_wet * rain) * stays;
-    if (moves && p->rt_track_ripple > 0 && wet > 0 && dist < 8000.0f) n = ref_rippled(at, n, p->rt_track_ripple * (dx_on ? 0.1f : 1.0f) * wet * (1.0f - light_smoothstep(3500.0f, 8000.0f, dist))); /* (the new renderer: a tenth, the user's choice) */
+    if (moves && p->rt_track_ripple > 0 && wet > 0 && dist < 8000.0f) n = ref_rippled(at, n, p->rt_track_ripple * 0.1f * wet * (1.0f - light_smoothstep(3500.0f, 8000.0f, dist))); /* (a tenth: Bruno's choice, 2026-12-04) */
     n = track_unit(n);
     float facing = -rv3_dot(look, n);
     if (facing < 0.015f) { n = track_unit(rv3_add(n, rv3_mul(look, -(0.015f - facing)))); facing = 0.015f; }

@@ -253,7 +253,6 @@ static void *hook(UINT rva,const BYTE *expected,UINT n,const void *replacement) 
 #include "exhaust_patch.c"
 static void profile_frame(BOOL race);
 static void profile_report(void);
-static void frame_submit(void);
 static void quick_frame(BOOL race);
 static void profile_frame_was(double work,double execute,double mirror,double present,double interval,UINT buffers);
 #include "refresh_patch.c"
@@ -283,7 +282,6 @@ static void profile_frame_was(double work,double execute,double mirror,double pr
 #include "pads.c"
 #include "track_reflect.c"
 #include "tl_view.c"
-#include "early_submit.c"
 #include "track_puddles.c"
 #include "bloom.c"
 #include "prop_metal.c"

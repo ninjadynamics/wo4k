@@ -1,4 +1,4 @@
-/* The glow of what gives light, as a modern renderer makes it (under WO4K_RENDERER=d3d11; bloom.c keeps
+/* The glow of what gives light, as a modern renderer makes it (the Direct3D 11 renderer's; bloom.c keeps
  * the DX5 one for DDrawCompat). What gives light is still bloom.c's to say: its emits (the bake's lamps,
  * screens and lit signs, flames, sparks, trails and the ships' engines) are drawn through the DX5 front end
  * into two masks: the lamps, shaped by their own pictures, at half the display's size; the rest, flat

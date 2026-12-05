@@ -2,7 +2,7 @@
  * and a flip-model swap chain on the game's window; render targets at the display's size for what the
  * game draws at 640x480; DX5's fixed function as one small shader family compiled at load by Windows'
  * own d3dcompiler_47.dll; state objects kept by what they are; vertices streamed through one ring.
- * Off unless WO4K_RENDERER=d3d11 (docs/RENDERER-D3D11.md). */
+ * The game's only renderer (docs/RENDERER-D3D11.md). */
 #include <d3d11.h>
 #include <dxgi1_2.h>
 
@@ -431,6 +431,14 @@ static ID3D11SamplerState *dx_sampler_state(UINT mag, UINT min, UINT address) {
 
 /* --- The device and the window -------------------------------------------------------------- */
 typedef HRESULT (WINAPI *DxCreateDeviceFn)(IDXGIAdapter *, D3D_DRIVER_TYPE, HMODULE, UINT, const D3D_FEATURE_LEVEL *, UINT, UINT, ID3D11Device **, D3D_FEATURE_LEVEL *, ID3D11DeviceContext **);
+/* There is no other renderer to fall back on: said plainly, and the game ends (rather than a black screen). */
+static void dx_gpu_unsupported(HWND window, const char *what, DWORD code) {
+    wo_render_event(what, code);
+    ShowWindow(window, SW_HIDE);
+    MessageBoxW(0, L"Wipeout 2097 needs a graphics card and driver with Direct3D 11 (feature level 10.0 or newer), on Windows 10 or later.",
+                L"Wipeout 2097", MB_OK | MB_ICONERROR | MB_TOPMOST | MB_SETFOREGROUND);
+    ExitProcess(0xd3d11u);
+}
 static BOOL dx_gpu_start(HWND window, UINT logical_w, UINT logical_h) {
     if (dx_gpu.device) return !dx_gpu.failed;
     dx_gpu.logical_w = logical_w; dx_gpu.logical_h = logical_h;
@@ -439,7 +447,7 @@ static BOOL dx_gpu_start(HWND window, UINT logical_w, UINT logical_h) {
     static const D3D_FEATURE_LEVEL levels[2] = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0};
     if (!create || create(0, D3D_DRIVER_TYPE_HARDWARE, 0, D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, 2, D3D11_SDK_VERSION, &dx_gpu.device, 0, &dx_gpu.context) < 0) {
         dx_gpu.failed = TRUE;
-        wo_render_event("dx_device_failed", 1);
+        dx_gpu_unsupported(window, "dx_device_failed", 1);
         return FALSE;
     }
     /* The window covers its monitor, without a frame: the game asked for 640x480 full screen. */
@@ -479,7 +487,7 @@ static BOOL dx_gpu_start(HWND window, UINT logical_w, UINT logical_h) {
     if (GetEnvironmentVariableW(L"WO4K_RENDERER_MSAA", msaa, 4) == 1 && (msaa[0] == L'1' || msaa[0] == L'2')) dx_gpu.samples = (UINT)(msaa[0] - L'0');
     if (hr < 0 || !dx_shaders()) {
         dx_gpu.failed = TRUE;
-        wo_render_event("dx_swap_chain_failed", (DWORD)hr);
+        dx_gpu_unsupported(window, "dx_swap_chain_failed", (DWORD)hr);
         return FALSE;
     }
     D3D11_BUFFER_DESC b;
@@ -495,7 +503,7 @@ static BOOL dx_gpu_start(HWND window, UINT logical_w, UINT logical_h) {
     RECT one = {0, 0, 1, 1};
     ok = ok && dx_image_make(&dx_gpu.white, 1, 1, 1, 0);
     if (ok) dx_image_put(&dx_gpu.white, 0, &one, &white, 4);
-    if (!ok) { dx_gpu.failed = TRUE; wo_render_event("dx_buffers_failed", 1); return FALSE; }
+    if (!ok) { dx_gpu.failed = TRUE; dx_gpu_unsupported(window, "dx_buffers_failed", 1); return FALSE; }
     wo_render_event("dx_display_width", dx_gpu.wide);
     wo_render_event("dx_display_height", dx_gpu.high);
     dx_glow_prepare(); /* (its shaders compiled here, as the game starts: in a race's first frame they took 60 ms) */
