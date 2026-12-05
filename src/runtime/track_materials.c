@@ -151,6 +151,48 @@ static void grain_ready(float much) {
     if (ship_upload_as(out, GRAIN_SIZE, 6, &grain_page, TRUE)) { grain_handle = grain_page.handle; grain_device = device; grain_made = much; coat_make(); }
     VirtualFree(out, 0, MEM_RELEASE);
 }
+/* --- Screens --- A screen's lines (rt_board_scan): a picture that tiles, one dark line and one clear, laid
+ * over the screen (track_reflect.c), twice it times its corners' colour times what is there (as the grain):
+ * the clear lines lighter than grey, so that the flicker can go over all of it as well as under. The smaller copies are the lines' mean, so far off they are an
+ * even shade, never a pattern of their own. */
+#define SCAN_SIZE 32u
+#define SCAN_CLEAR 160.0f /* a clear line: twice it times the most a corner's colour is, 1.25 and a hair (the flicker's top) */
+static UiHdPage scan_page;
+static void *scan_device;
+static float scan_made = -1.0f;
+static BYTE scan_texel(UINT y, float much) { return (BYTE)(SCAN_CLEAR * (y < SCAN_SIZE / 2u ? 1.0f : 1.0f - 0.5f * much) + 0.5f); }
+/* The corners' colour that shows a screen at `k` of its brightness on its clear lines. */
+static DWORD scan_colour(float k) { return (DWORD)light_clamp(k * 255.0f * 127.5f / SCAN_CLEAR + 0.5f, 0, 255.0f); }
+static void scan_ready(float much) {
+    void *device = *(void **)(game + 0xc8d10);
+    if (scan_page.handle && scan_device == device && scan_made == much) { scan_handle = scan_page.handle; return; }
+    scan_handle = 0;
+    BYTE *out = device ? (BYTE *)rt_valloc(SCAN_SIZE * SCAN_SIZE * 4u) : 0;
+    if (!out) return;
+    for (UINT y = 0; y < SCAN_SIZE; ++y) for (UINT x = 0; x < SCAN_SIZE; ++x) { BYTE *o = out + (y * SCAN_SIZE + x) * 4u; o[0] = o[1] = o[2] = scan_texel(y, much); o[3] = 255; }
+    if (ship_upload_as(out, SCAN_SIZE, 6, &scan_page, TRUE)) { scan_handle = scan_page.handle; scan_device = device; scan_made = much; }
+    VirtualFree(out, 0, MEM_RELEASE);
+}
+/* sin(2 pi x), for x in [0, 1) (a polynomial: within a thousandth). */
+static float screen_wave(float x) {
+    float t = (x - (float)(LONG)x) * 2.0f - 1.0f; /* -1..1: a half turn back to a half turn on */
+    float a = t * 3.14159265f, a2 = a * a;
+    return -(a * (1.0f - a2 / 6.0f * (1.0f - a2 / 20.0f * (1.0f - a2 / 42.0f * (1.0f - a2 / 72.0f * (1.0f - a2 / 110.0f)))))); /* sin(a + pi) = -sin(a) */
+}
+/* A screen's brightness as it is shown now (rt_board_flicker): between 1 - flicker / 4 and 1 + flicker / 4
+ * (Bruno: "between 75% and 125%"), at rt_board_flicker_hz in real time, whatever the frames come at; one value
+ * for all of a frame. */
+static float screen_brightness(const SceneTrackProfile *p) {
+    static LONGLONG at = -1;
+    static float now = 1.0f;
+    if (!p || p->rt_board_flicker <= 0 || p->rt_board_flicker_hz <= 0 || !refresh_frequency.QuadPart) return 1.0f;
+    if (present_at.QuadPart != at) {
+        at = present_at.QuadPart;
+        const double turns = (double)at / (double)refresh_frequency.QuadPart * (double)p->rt_board_flicker_hz;
+        now = 1.0f + 0.25f * p->rt_board_flicker * screen_wave((float)(turns - (double)(LONGLONG)turns));
+    }
+    return now;
+}
 /* Does scenery of it mirror, by itself? Metal and glass do; boards and lamps are their own light. */
 static BOOL mat_mirrors(UINT what) { return (what >= 1 && what <= 4) || what == 9 || what == 15 || what == 24 || what == MAT_RAIL; }
 /* Damp is all of wet, in fewer places: the clouds say where. */

@@ -118,6 +118,7 @@ static void bloom_emits(BloomMake *m, float wide, float high) {
         float x = e->mid.x * to[0] + e->mid.y * to[4] + e->mid.z * to[8] + to[12], reach = z > near_by ? z : near_by;
         if ((rt_fabs(x) - size) * projection[0] > (reach + deep) * 0.5f) continue;
         float far_off = (1.0f - light_smoothstep(9000.0f * deep_by, 16000.0f * deep_by, z)) * light_smoothstep(0.3f, 1.2f, size * px / reach), level = e->level * far_off;
+        if (e->screen) level *= screen_brightness(rt_ctx.prof); /* (a screen's glow is as bright as it is now: track_materials.c) */
         if (level < 0.02f) continue;
         RtVec3 at[3];
         for (UINT k = 0; k < 3; ++k) at[k] = rv3(e->p[k].x * to[0] + e->p[k].y * to[4] + e->p[k].z * to[8] + to[12], e->p[k].x * to[1] + e->p[k].y * to[5] + e->p[k].z * to[9] + to[13], e->p[k].x * to[2] + e->p[k].y * to[6] + e->p[k].z * to[10] + to[14]);

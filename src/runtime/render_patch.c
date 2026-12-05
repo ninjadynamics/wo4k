@@ -113,6 +113,7 @@ static BYTE *refresh_camera(void);
 #define SCENE_LAMP_TAG 0x574f545fu   /* the lamps in a wall's picture: they are their own light */
 #define SCENE_COAT_TAG 0x574f5464u  /* and the light in its clear coat */
 #define SCENE_GRAIN_TAG 0x574f5463u /* a board's own grain */
+#define SCENE_SCAN_TAG 0x574f5465u  /* a screen's scanlines and flicker (frozen: no kind of its own yet; 1 is the ships' shadows, shadow_patch.c) */
 #define SCENE_MIRROR_TAG 0x574f545cu /* what is metal or glass beside it, over its own picture */
 #define RT_OVER_SHADE_TAG 0x574f4f53u /* ... and its picture over them, in the bake's three tones */
 #define RT_OVER_MID_TAG 0x574f4f4du
@@ -122,7 +123,7 @@ static DWORD ship_sky_handle,ship_icon_handle,ship_studio_handle;
 static DWORD redmap_handle; /* light_bake.c (lb_redmap) */
 static float lb_rbloom_now,lb_exstreak_now; /* light_bake.c -> shadow_patch.c, track_metal.c */
 static BOOL lb_baked_active; /* light_bake.c -> rt_lighting.c, ship_metal.c, prop_metal.c, shadow_patch.c */
-static DWORD lm_handle,ref_handle,cloud_handle,puddle_handle,water_handle,rough_handle,ring_handle,grain_handle,coat_handle,ice_handle;
+static DWORD lm_handle,ref_handle,cloud_handle,puddle_handle,water_handle,rough_handle,ring_handle,grain_handle,coat_handle,ice_handle,scan_handle;
 static BOOL puddle_frozen; /* track_puddles.c: this level's pools are ice: their two layers draw its picture (ice_handle) and the road's soft sheen */ /* scene_lightmap.c, track_reflect.c, track_materials.c, track_puddles.c */
 static DWORD mat_gloss_handle(DWORD texture),mat_lamp_handle(DWORD texture);
 static void ship_sky_load(void);

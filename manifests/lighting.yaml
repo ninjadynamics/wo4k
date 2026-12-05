@@ -63,6 +63,11 @@
 #   rt_ship_horizon: 0..1 the least a hull's mirrored horizon falls to (shiny hulls went black on their side away from the sun; 0 = as it falls)
 #   rt_ship_bounce: 0..4 how much of the lit scenery's light reaches a ship's shadowed side on a baked track (1 = as baked)
 #   rt_scene_gloss: 0..2 how much scenery of metal or glass mirrors (materials.txt)
+#   rt_board_scan:  0..1 a screen's scanlines (a sign whose picture lights itself, lights.txt "glow"): how dark every other
+#                   line is, 1 = half as bright (default 0 = none: frozen 2026-12-05)
+#   rt_board_scan_lines: 4..480 how many pairs of lines from a screen's top to its bottom, whatever its size (default 48)
+#   rt_board_flicker: 0..1 a screen's flicker, its glow with it: 1 = its brightness between 75% and 125% (default 0 = none: frozen 2026-12-05)
+#   rt_board_flicker_hz: 0..240 how many times a second, in real time whatever the frame rate (default 60)
 #   rt_track_shine: 0..2 lamps on that metal, or by day (rt_mode: day_full) the sky (0 = none)
 #
 # Scenery lit by the texel (a light texture traced when a level loads):

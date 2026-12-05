@@ -617,13 +617,13 @@ static RefScene *ref_scene;
 static LitVertex *ref_scene_v;
 static ShadowTriangle *ref_scene_t;
 static ShadowList *ref_scene_l; /* RT_MAX_SCN_OBJS * 32 */
-static struct { UINT first, count, lamps, shown; DWORD serial; } ref_object[RT_MAX_SCN_OBJS];
+static struct { UINT first, count, lamps, shown, screens; DWORD serial; } ref_object[RT_MAX_SCN_OBJS]; /* screens: corners of its screens' lines */
 #define REF_LAMP 0xffffu /* in place of a picture */
 #define REF_BOARD 0.35f
 #define REF_BOARD_STRAIGHT 0.05f
 #define REF_COAT 0.11f /* how strong the streaks are, seen straight on by day */
 /* What lies over a face of a material, layer by layer. */
-enum { ROLE_MIRROR = 0, ROLE_ROUGH = 1, ROLE_GLINT = 2, ROLE_GRAIN = 3, ROLE_COAT = 4, ROLE_GRIT = 5, ROLE_DENT = 6, ROLE_BUMP = 7, ROLE_NONE = 9 };
+enum { ROLE_MIRROR = 0, ROLE_ROUGH = 1, ROLE_GLINT = 2, ROLE_GRAIN = 3, ROLE_COAT = 4, ROLE_GRIT = 5, ROLE_DENT = 6, ROLE_BUMP = 7, ROLE_SCAN = 8, ROLE_NONE = 9 };
 static UINT ref_role(const SceneTrackProfile *p, UINT what, UINT layer) {
     static const BYTE board[4] = {ROLE_GRAIN, ROLE_MIRROR, ROLE_COAT, ROLE_NONE}, rust[4] = {ROLE_GRAIN, ROLE_DENT, ROLE_BUMP, ROLE_ROUGH}, rail[4] = {ROLE_MIRROR, ROLE_ROUGH, ROLE_GLINT, ROLE_NONE};
     UINT role = what == MAT_BOARD ? board[layer] : what == MAT_RUST ? rust[layer] : what == MAT_RAIL ? rail[layer] : layer ? ROLE_NONE : ROLE_MIRROR;
@@ -633,7 +633,73 @@ static UINT ref_role(const SceneTrackProfile *p, UINT what, UINT layer) {
     if ((role == ROLE_ROUGH || role == ROLE_GLINT) && (!rough_handle || p->rt_track_rails <= 0)) return ROLE_NONE;
     return role;
 }
-static const DWORD ref_role_tag[8] = {SCENE_MIRROR_TAG, TRACK_RAIL_TAG, TRACK_GLEAM_TAG, SCENE_GRAIN_TAG, SCENE_COAT_TAG, SCENE_GRAIN_TAG, SHIP_DENT_TAG, SHIP_BUMP_TAG};
+static const DWORD ref_role_tag[9] = {SCENE_MIRROR_TAG, TRACK_RAIL_TAG, TRACK_GLEAM_TAG, SCENE_GRAIN_TAG, SCENE_COAT_TAG, SCENE_GRAIN_TAG, SHIP_DENT_TAG, SHIP_BUMP_TAG, SCENE_SCAN_TAG};
+/* A screen (Bruno, 2026-12-05): its lines and its flicker are of the screen, over what it shows, under its
+ * glass (the layer after the picture and its light, before what the glass mirrors). A screen is a sign's
+ * face whose picture lights all of itself (lights.txt "glow", as light_bake.c's lb_screens has them). */
+/* (Frozen, 2026-12-05: off whatever the keys say. Its layer needs a kind of its own in shadow_patch.c first: it had
+ * 1, which is the ships' shadows' (drawn by their page, kind=1), and took them over: a black square, then none.) */
+#define REF_SCAN_FROZEN 1
+static BOOL ref_scan_wanted(const SceneTrackProfile *p) { return !REF_SCAN_FROZEN && p->rt_screens > 0 && (p->rt_board_scan > 0 || p->rt_board_flicker > 0) && scan_handle; }
+static BOOL ref_screen_face(const SceneTrackProfile *p, const RtScnObjRef *ref, UINT slot, float u, float v) {
+    if (!ref_scan_wanted(p) || !ref->is_sign || ref->prop || ref->is_translucent || slot >= SHIP_SLOTS) return FALSE;
+    const LbSource *s = lb_source_of(lb_picture(slot, u, v));
+    return s && s->how == 1;
+}
+/* Its lines as many to a screen as rt_board_scan_lines, whatever its size (Bruno: "relative to the screen"):
+ * a screen is its faces that meet, its lines across its own up from its top. Laid once its faces are all in. */
+static void ref_scan_lay(const SceneTrackProfile *p) {
+    static WORD root[5000];
+    const float lines = p->rt_board_scan_lines >= 1.0f ? p->rt_board_scan_lines : 48.0f;
+    UINT laid = 0;
+    for (UINT o = 0; o < rt_scn_obj_count; ++o) {
+        const UINT first = ref_object[o].first, count = ref_object[o].count;
+        if (!ref_object[o].screens || count > 5000u) continue;
+        for (UINT i = 0; i < count; ++i) root[i] = (WORD)i;
+        #define REF_ROOT(x) ({ UINT r_ = (x); while (root[r_] != r_) r_ = root[r_] = root[root[r_]]; r_; })
+        /* What meets: the corners of a face, and corners at one place (each face has its own). */
+        for (UINT k = 0; k < 32u; ++k) {
+            const ShadowList *l = ref_scene_l + o * 32u + k;
+            for (UINT t = 0; l->triangles && t < l->count; ++t) {
+                const ShadowTriangle *q = l->triangles + t;
+                if (q->a >= count || q->b >= count || q->c >= count || ref_scene[first + q->a].rough != ROLE_SCAN) continue;
+                const UINT a = REF_ROOT(q->a), b = REF_ROOT(q->b), c = REF_ROOT(q->c);
+                root[b] = (WORD)a; root[c] = (WORD)a;
+            }
+        }
+        static WORD mine[5000];
+        UINT mines = 0;
+        for (UINT i = 0; i < count; ++i) if (ref_scene[first + i].rough == ROLE_SCAN) mine[mines++] = (WORD)i;
+        for (UINT x = 0; x < mines; ++x) for (UINT y = x + 1u; y < mines; ++y) {
+            const RtVec3 d = rv3_sub(ref_scene[first + mine[x]].at, ref_scene[first + mine[y]].at);
+            if (rv3_dot(d, d) < 1.0f) { const UINT a = REF_ROOT(mine[x]), b = REF_ROOT(mine[y]); if (a != b) root[b] = (WORD)a; }
+        }
+        /* Each screen: which way is up on it, and how far it goes that way. */
+        for (UINT i = 0; i < count; ++i) {
+            if (ref_scene[first + i].rough != ROLE_SCAN || REF_ROOT(i) != i) continue;
+            RtVec3 n = rv3(0, 0, 0);
+            for (UINT j = 0; j < count; ++j) if (ref_scene[first + j].rough == ROLE_SCAN && REF_ROOT(j) == i) n = rv3_add(n, ref_scene[first + j].n);
+            if (rv3_dot(n, n) < 1e-12f) continue;
+            n = rv3_norm(n);
+            const RtVec3 side = rt_fabs(n.y) > 0.95f ? rv3(1, 0, 0) : rv3_norm(rv3_cross(rv3(0, 1, 0), n)), up = rv3_norm(rv3_cross(n, side));
+            float top = -1e30f, bottom = 1e30f, left = 1e30f;
+            for (UINT j = 0; j < count; ++j) if (ref_scene[first + j].rough == ROLE_SCAN && REF_ROOT(j) == i) {
+                const float h = rv3_dot(ref_scene[first + j].at, up), w = rv3_dot(ref_scene[first + j].at, side);
+                top = h > top ? h : top; bottom = h < bottom ? h : bottom; left = w < left ? w : left;
+            }
+            if (top - bottom < 1.0f) continue;
+            const float pitch = (top - bottom) / lines;
+            for (UINT j = 0; j < count; ++j) if (ref_scene[first + j].rough == ROLE_SCAN && REF_ROOT(j) == i) {
+                LitVertex *d = ref_scene_v + first + j;
+                d->u = (rv3_dot(ref_scene[first + j].at, side) - left) / pitch;
+                d->v = (top - rv3_dot(ref_scene[first + j].at, up)) / pitch;
+            }
+            ++laid;
+        }
+        #undef REF_ROOT
+    }
+    wo_render_event("scene_screens", laid);
+}
 /* Rust is rougher than a rail, and paint is on it. */
 static float ref_role_share(UINT what, UINT role) { return role == ROLE_ROUGH ? (what == MAT_RUST ? 0.16f : 1.0f) : role == ROLE_GLINT ? (what == MAT_RUST ? 0.45f : 1.0f) : what == MAT_RAIL ? 0.50f : what == 1 || what == 2 ? 0.34f : what == MAT_BOARD ? REF_BOARD_STRAIGHT : 0.07f; } /* metal; paint and glass mirror along them */
 #define REF_RELIEF 0.56f /* how deep a plate's flakes and pits are */
@@ -653,8 +719,40 @@ static void ref_grain_uv(RtVec3 at, RtVec3 n, RtVec3 mid, float *u, float *v) {
     float u0 = rv3_dot(mid, side) * (1.0f / GRAIN_UNITS), v0 = rv3_dot(mid, up) * (1.0f / GRAIN_UNITS); /* small numbers */
     *u = rv3_dot(at, side) * (1.0f / GRAIN_UNITS) - (float)(int)u0; *v = rv3_dot(at, up) * (1.0f / GRAIN_UNITS) - (float)(int)v0;
 }
+/* WO4K_BOARD_DUMP=<folder>: screens-nraceNN.txt, each object with screens and a free camera pose before its
+ * first (x,y,z,heading,up as WO2097_FREECAM takes them: the game keeps its camera's place negated, upside down). */
+static void ref_screens_dump(void) {
+    WCHAR path[MAX_PATH];
+    UINT n = GetEnvironmentVariableW(L"WO4K_BOARD_DUMP", path, MAX_PATH - 40), slot = scene_current_track_slot();
+    if (!n || n >= MAX_PATH - 40) return;
+    static const WCHAR name[] = L"\\screens-nrace";
+    for (UINT i = 0; name[i]; ++i) path[n++] = name[i];
+    path[n++] = (WCHAR)(L'0' + slot / 10u % 10u); path[n++] = (WCHAR)(L'0' + slot % 10u);
+    path[n++] = L'.'; path[n++] = L't'; path[n++] = L'x'; path[n++] = L't'; path[n] = 0;
+    HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, 0, CREATE_ALWAYS, 0, 0);
+    if (f == INVALID_HANDLE_VALUE) return;
+    scene_weld_put(f, "# x y z heading up, corners, object"); scene_weld_put(f, line_end);
+    for (UINT o = 0; o < rt_scn_obj_count; ++o) {
+        if (!ref_object[o].screens) continue;
+        RtVec3 mid = rv3(0, 0, 0), nn = rv3(0, 0, 0);
+        UINT k = 0;
+        for (UINT i = ref_object[o].first; i < ref_object[o].first + ref_object[o].count; ++i) if (ref_scene[i].rough == ROLE_SCAN) { mid = rv3_add(mid, ref_scene[i].at); nn = rv3_add(nn, ref_scene[i].n); ++k; }
+        if (!k) continue;
+        mid = rv3_mul(mid, 1.0f / (float)k); nn = rv3_norm(nn);
+        const RtVec3 eye = rv3_add(mid, rv3_mul(nn, 1800.0f)), look = rv3_sub(mid, eye);
+        float heading = refresh_atan2(look.x, look.z) * (180.0f / 3.14159265f), up = refresh_atan2(look.y, light_sqrt(look.x * look.x + look.z * look.z)) * (180.0f / 3.14159265f);
+        if (heading < 0) heading += 360.0f;
+        scene_weld_number(f, (float)(LONG)-eye.x, FALSE); scene_weld_number(f, (float)(LONG)eye.y, FALSE); scene_weld_number(f, (float)(LONG)-eye.z, FALSE);
+        scene_weld_number(f, (float)(LONG)(heading + 0.5f), FALSE); scene_weld_number(f, (float)(LONG)(up < 0 ? up - 0.5f : up + 0.5f), FALSE);
+        scene_weld_number(f, (float)ref_object[o].screens, FALSE);
+        char obj[17]; for (UINT c = 0; c < 16; ++c) obj[c] = (char)(rt_scn_objs[o].obj[c] >= 32 && rt_scn_objs[o].obj[c] < 127 ? rt_scn_objs[o].obj[c] : 0); obj[16] = 0;
+        scene_weld_put(f, obj); scene_weld_put(f, line_end);
+    }
+    CloseHandle(f);
+}
 static void ref_scene_collect(const SceneTrackProfile *p) {
     grain_ready(p->rt_board_gloss);
+    if (!REF_SCAN_FROZEN && p->rt_screens > 0 && (p->rt_board_scan > 0 || p->rt_board_flicker > 0)) scan_ready(p->rt_board_scan); else scan_handle = 0; /* (no screens, no page for their lines) */
     UINT tris = 0;
     ref_scene_verts = 0;
     if (!lm_lit) return; /* (scene_lightmap.c has no faces) */
@@ -668,7 +766,7 @@ static void ref_scene_collect(const SceneTrackProfile *p) {
     for (UINT o = 0; o < rt_scn_obj_count; ++o) {
         const RtScnObjRef *ref = rt_scn_objs + o;
         const ShadowList *own = *(const ShadowList *const *)(ref->obj + 0x1c);
-        ref_object[o].first = ref_scene_verts; ref_object[o].count = ref_object[o].lamps = ref_object[o].shown = 0; ref_object[o].serial = 0;
+        ref_object[o].first = ref_scene_verts; ref_object[o].count = ref_object[o].lamps = ref_object[o].shown = ref_object[o].screens = 0; ref_object[o].serial = 0;
         /* A rail has two layers, one after the other, page by page. */
         for (UINT from = lm_object[o].face, end = from + lm_object[o].faces, to; from < end; from = to) {
         for (to = from + 1u; to < end && lm_faces[to].slot == lm_faces[from].slot; ++to) {}
@@ -681,10 +779,12 @@ static void ref_scene_collect(const SceneTrackProfile *p) {
             UINT what = mat_at(sheet, ship_page_source[f->slot].page, u, v);
             BOOL lamps = what == MAT_WALL_LAMPS && !lb_valid; /* (light_bake.c has them in the light) */
             UINT role = lamps ? (layer ? ROLE_NONE : ROLE_MIRROR) : ref_role(p, what, layer);
+            const BOOL scan = layer == 3 && !lamps && ref_screen_face(p, ref, f->slot, u, v);
+            if (scan) role = ROLE_SCAN;
             if (role == ROLE_NONE || ((role == ROLE_DENT || role == ROLE_BUMP) && !ship_relief_ready(f->slot))) continue;
             float lean[2] = {0, 0};
             if (role == ROLE_DENT) { float uv[3][2]; for (UINT k = 0; k < 3; ++k) { uv[k][0] = ref->verts[f->v[k]].u; uv[k][1] = ref->verts[f->v[k]].v; } ref_relief_lean(f->p, (const float (*)[2])uv, f->n, lean); }
-            if (!own || (!lamps && (!(mat_mirrors(what) || what == MAT_BOARD || what == MAT_RUST) || p->rt_scene_gloss <= 0 || !ref_handle))) continue;
+            if (!own || (!lamps && !scan && (!(mat_mirrors(what) || what == MAT_BOARD || what == MAT_RUST) || p->rt_scene_gloss <= 0 || !ref_handle))) continue;
             if (lamps && !layer) ++ref_object[o].lamps;
             RtVec3 mid = rv3(0, 0, 0);
             for (UINT k = 0; k < f->corners; ++k) mid = rv3_add(mid, rv3_mul(f->p[k], 1.0f / (float)f->corners));
@@ -715,6 +815,7 @@ static void ref_scene_collect(const SceneTrackProfile *p) {
                 d->reserved = lamps ? SCENE_LAMP_TAG : ref_role_tag[role]; /* (what its lamps are on it, through its picture: colours alone were even grey over a post, or a hull) */
                 d->specular = 0;
                 if (role == ROLE_GRAIN || role == ROLE_GRIT) { d->color = 0xffffffffu; ref_grain_uv(s->at, f->n, mid, &d->u, &d->v); if (role == ROLE_GRIT) { d->u *= 2.7f; d->v *= 2.7f; } }
+                if (role == ROLE_SCAN) { d->color = 0xffffffffu; d->u = d->v = 0; ++ref_object[o].screens; } /* (its lines: ref_scan_lay) */
                 if (role == ROLE_DENT || role == ROLE_BUMP) { UINT c8 = (UINT)((role == ROLE_DENT ? REF_RELIEF : REF_RELIEF / (1.0f - 0.5f * REF_RELIEF)) * 255.0f); /* even at middle height */ d->color = 0xff000000u | c8 << 16 | c8 << 8 | c8; d->u += lean[0]; d->v += lean[1]; }
                 if (lamps) { /* as the wall was painted there, and full on: what lights the wall is nothing to them */
                     DWORD paint = rt_scn_orig_rgb[ref->orig_offset + f->v[k]], top = 1;
@@ -732,7 +833,8 @@ static void ref_scene_collect(const SceneTrackProfile *p) {
         }
     }
     /* Boards that are no part of the light (signs): their pictures and glass side bars. */
-    for (UINT o = 0; o < rt_scn_obj_count && p->rt_board_gloss > 0 && p->rt_scene_gloss > 0 && ref_handle; ++o) {
+    const BOOL glass = p->rt_board_gloss > 0 && p->rt_scene_gloss > 0 && ref_handle;
+    for (UINT o = 0; o < rt_scn_obj_count && (glass || ref_scan_wanted(p)); ++o) {
         const RtScnObjRef *ref = rt_scn_objs + o;
         const ShadowList *own = *(const ShadowList *const *)(ref->obj + 0x1c);
         if (!ref->is_sign || ref->prop || ref->is_translucent || !own || ref_object[o].count) continue;
@@ -756,16 +858,19 @@ static void ref_scene_collect(const SceneTrackProfile *p) {
                 if (q->a >= ref->vert_count || q->b >= ref->vert_count || q->c >= ref->vert_count || ref_scene_verts + 3u > REF_SCENE_VERTS || tris >= REF_SCENE_VERTS || ref_object[o].count + 3u > 5000 || ref_scene_l[o * 32u + k].count > 1700) continue;
                 const WORD id[3] = {q->a, q->b, q->c};
                 UINT what = MAT_BOARD, role;
+                float u = 0, v = 0;
+                for (UINT j = 0; j < 3; ++j) { u += ref->verts[id[j]].u * (1.0f / 3.0f); v += ref->verts[id[j]].v * (1.0f / 3.0f); }
                 if (untex_bar) {
                     /* Untextured glass side bars share the screen's mirror + clear coat (no paper grain) */
                     role = ref_role(p, MAT_BOARD, layer);
                     if (role == ROLE_GRAIN || role == ROLE_GRIT) role = ROLE_NONE;
                 } else {
-                    float u = 0, v = 0;
-                    for (UINT j = 0; j < 3; ++j) { u += ref->verts[id[j]].u * (1.0f / 3.0f); v += ref->verts[id[j]].v * (1.0f / 3.0f); }
                     what = mat_at(sheet, ship_page_source[k].page, u, v);
                     role = what == MAT_BOARD || what == MAT_RUST ? ref_role(p, what, layer) : ROLE_NONE;
                 }
+                const BOOL scan = layer == 3 && !untex_bar && ref_screen_face(p, ref, k, u, v);
+                if (scan) role = ROLE_SCAN;
+                else if (!glass) continue;
                 if (role == ROLE_NONE || ((role == ROLE_DENT || role == ROLE_BUMP) && (k >= SHIP_SLOTS || !ship_relief_ready(k)))) continue;
                 RtVec3 w[3], mid = rv3(0, 0, 0);
                 for (UINT j = 0; j < 3; ++j) { w[j] = rt_scn_world[ref->orig_offset + id[j]]; mid = rv3_add(mid, rv3_mul(w[j], 1.0f / 3.0f)); }
@@ -791,6 +896,7 @@ static void ref_scene_collect(const SceneTrackProfile *p) {
                     d->reserved = ref_role_tag[role]; d->specular = 0;
                     if (role == ROLE_DENT || role == ROLE_BUMP) { UINT c8 = (UINT)((role == ROLE_DENT ? REF_RELIEF : REF_RELIEF / (1.0f - 0.5f * REF_RELIEF)) * 255.0f); /* even at middle height */ d->color = 0xff000000u | c8 << 16 | c8 << 8 | c8; d->u += lean[0]; d->v += lean[1]; }
                     if (role == ROLE_GRAIN || role == ROLE_GRIT) { d->color = 0xffffffffu; ref_grain_uv(w[j], n, mid, &d->u, &d->v); if (role == ROLE_GRIT) { d->u *= 2.7f; d->v *= 2.7f; } }
+                    if (role == ROLE_SCAN) { d->color = 0xffffffffu; d->u = d->v = 0; ++ref_object[o].screens; } /* (its lines: ref_scan_lay) */
                 }
                 ref_scene_t[tris++] = (ShadowTriangle){(WORD)(a + 0), (WORD)(a + 1), (WORD)(a + 2), q->flags};
                 ++l->count;
@@ -799,6 +905,11 @@ static void ref_scene_collect(const SceneTrackProfile *p) {
         }
     }
     wo_render_event("scene_mirror_points", ref_scene_verts);
+    UINT scans = 0;
+    for (UINT o = 0; o < rt_scn_obj_count; ++o) scans += ref_object[o].screens;
+    wo_render_event("scene_screen_points", scans);
+    if (scans) ref_scan_lay(p);
+    ref_screens_dump();
 }
 /* What the pictures are made in: two blocks of sixteen megabytes and more. A process of two
  * gigabytes that has been through a level has no such room in one piece; the addresses are
@@ -1131,8 +1242,12 @@ static void ref_scene_draw(UINT o, int before) {
     if (at < 1 || at + 1 > 4096) return;
     float scene_far = lb_baked_active ? 42000.0f : REF_SCENE_FAR;
     if (light_sqrt(rv3_dot(gone, gone)) - track_object_size[o] > scene_far || !track_metal_seen(track_object_at[o], track_object_size[o], scene_far)) mirrors = FALSE;
-    if (!mirrors && !ref_object[o].lamps) return;
+    if (!mirrors && !ref_object[o].lamps && !ref_object[o].screens) return;
     UINT shown = 0;
+    if (ref_object[o].screens) { /* its screens' brightness, every frame (and at any distance: their lines are of them) */
+        const DWORD c = scan_colour(screen_brightness(ref_profile));
+        for (UINT i = ref_object[o].first; i < ref_object[o].first + ref_object[o].count; ++i) if (ref_scene[i].rough == ROLE_SCAN) ref_scene_v[i].color = 0xff000000u | c * 0x010101u;
+    }
     /* The far ones in turn. */
     float gone_by = light_sqrt(rv3_dot(gone, gone)) - track_object_size[o];
     UINT period = gone_by < 9000.0f ? 1u : (gone_by < 22000.0f ? 3u : 8u);
@@ -1145,7 +1260,7 @@ static void ref_scene_draw(UINT o, int before) {
         const RefScene *s = ref_scene + i;
         LitVertex *v = ref_scene_v + i;
         if (s->pic == REF_LAMP) { ++shown; continue; }
-        if (s->rough == ROLE_GRAIN || s->rough == ROLE_GRIT || s->rough == ROLE_DENT || s->rough == ROLE_BUMP) { ++shown; continue; } /* (a grain is as it is) */
+        if (s->rough == ROLE_GRAIN || s->rough == ROLE_GRIT || s->rough == ROLE_DENT || s->rough == ROLE_BUMP || s->rough == ROLE_SCAN) { ++shown; continue; } /* (a grain is as it is; a screen's lines, as above) */
         if (!mirrors) { v->color = 0xff000000u; continue; }
         if (s->rough == 4) { /* the streaks in a clear coat: where the mirrored ray goes says which of them */
             RtVec3 to = rv3_sub(s->at, track_eye);

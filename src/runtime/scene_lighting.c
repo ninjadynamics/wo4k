@@ -51,6 +51,10 @@ typedef struct SceneTrackProfile {
     float rt_bloom; /* 0..1.5 how strong the glow is (bloom.c) */
     float rt_screens; /* 0..1 boards that change, signs and start lights are their own light */
     float rt_board_gloss; /* 0..2 what the boards mirror */
+    float rt_board_scan; /* 0..1 a screen's scanlines: how dark every other line is (1: half as bright; track_reflect.c) */
+    float rt_board_scan_lines; /* 4..480 a screen's lines, dark and clear, as many pairs from its top to its bottom whatever its size */
+    float rt_board_flicker; /* 0..1 a screen's flicker: 1, its brightness between three quarters and five quarters of it */
+    float rt_board_flicker_hz; /* 0..240 how many times a second, in real time */
     float rt_sat_hold; /* 0..1 and how much the strongest colours are held back */
     float rt_sat; /* 0..1 how much of the saturation curve (ui_hd.c) */
     float rt_track_expose; /* 0.2..8 how bright what is mirrored is shown */
@@ -157,6 +161,7 @@ static void scene_profile_neutral(SceneTrackProfile *p) {
     p->rt_mode=SCENE_RT_OFF;p->rt_bounces=3;
     p->rt_sun_boost=1.18f;p->rt_sky_fill=0.70f;p->rt_gi_bounce=0.55f;
     p->rt_screens=p->rt_board_gloss=p->rt_bloom=p->rt_sat=p->rt_sat_hold=0;p->rt_sun_cone=0.060f;p->rt_ship_metal=1;p->rt_ship_shine=1;p->rt_ship_relief=1;p->rt_ship_round=0.6f;p->rt_ship_exhaust=1;p->rt_track_metal=0;p->rt_track_shine=1;p->rt_scene_metal=0;p->rt_scene_light=1;p->rt_track_wet=0;p->rt_track_dry=1;p->rt_track_ice=0;p->rt_track_least=0.45f;p->rt_track_expose=1.4f;p->rt_track_under=0;p->rt_scene_gloss=1;p->rt_frosting=1;p->rt_track_rough=0.5f;p->rt_track_ripple=0.35f;p->rt_track_pools=0.5f;p->rt_track_rails=1;p->rt_track_relief=1;p->rt_track_detail=0;p->rt_track_asphalt=0;p->rt_track_sheets=0;p->rt_track_glint=0;p->rt_ship_horizon=0;p->rt_ship_bounce=1;p->rt_dynamic_sat=1;
+    p->rt_board_scan=0;p->rt_board_scan_lines=48.0f;p->rt_board_flicker=0;p->rt_board_flicker_hz=60.0f; /* (screens' lines and flicker: frozen and off, Bruno 2026-12-05) */
 }
 static UINT scene_track_slot_for_id(UINT track_id) {
     for(UINT i=1;i<SCENE_TRACK_SLOTS;++i)if(scene_track_ids[i]==track_id)return i;
@@ -350,6 +355,10 @@ static void yaml_apply_field(SceneTrackProfile *p,const char *key,UINT klen,cons
     else if(yaml_ieq(key,klen,"rt_track_under")) {if(yaml_parse_float(&vp,end,&f))p->rt_track_under=light_clamp(f,0.0f,1.0f);}
     else if(yaml_ieq(key,klen,"rt_screens")) {if(yaml_parse_float(&vp,end,&f))p->rt_screens=light_clamp(f,0.0f,1.0f);}
     else if(yaml_ieq(key,klen,"rt_board_gloss")) {if(yaml_parse_float(&vp,end,&f))p->rt_board_gloss=light_clamp(f,0.0f,2.0f);}
+    else if(yaml_ieq(key,klen,"rt_board_scan")) {if(yaml_parse_float(&vp,end,&f))p->rt_board_scan=light_clamp(f,0.0f,1.0f);}
+    else if(yaml_ieq(key,klen,"rt_board_scan_lines")) {if(yaml_parse_float(&vp,end,&f))p->rt_board_scan_lines=light_clamp(f,4.0f,480.0f);}
+    else if(yaml_ieq(key,klen,"rt_board_flicker")) {if(yaml_parse_float(&vp,end,&f))p->rt_board_flicker=light_clamp(f,0.0f,1.0f);}
+    else if(yaml_ieq(key,klen,"rt_board_flicker_hz")) {if(yaml_parse_float(&vp,end,&f))p->rt_board_flicker_hz=light_clamp(f,0.0f,240.0f);}
     else if(yaml_ieq(key,klen,"rt_bloom")) {if(yaml_parse_float(&vp,end,&f))p->rt_bloom=light_clamp(f,0.0f,1.5f);}
     else if(yaml_ieq(key,klen,"rt_sat_hold")) {if(yaml_parse_float(&vp,end,&f))p->rt_sat_hold=light_clamp(f,0.0f,1.0f);}
     else if(yaml_ieq(key,klen,"rt_sat")) {if(yaml_parse_float(&vp,end,&f))p->rt_sat=light_clamp(f,0.0f,1.0f);}

@@ -322,7 +322,7 @@ static void lb_hue(const float *paint, float *hue) {
 typedef struct LbPart { RtVec3 at; float rgb[3], area; } LbPart;
 /* What gives light, for its glow (bloom.c): the triangles, and how much of one they are. */
 #define LB_EMITS 6144u
-typedef struct LbEmit { RtVec3 p[3], mid; float uv[3][2], size, level; BYTE slot; } LbEmit; /* slot: whose page of lamps; 255 none, all of it is one */
+typedef struct LbEmit { RtVec3 p[3], mid; float uv[3][2], size, level; BYTE slot, screen; } LbEmit; /* slot: whose page of lamps; 255 none, all of it is one. screen: a picture that lights all of itself (its glow flickers with it) */
 static LbEmit *lb_emit;
 static UINT lb_emits;
 static BOOL lb_noting;
@@ -353,6 +353,7 @@ static void lb_note(const RtVec3 *p, const LbSource *s, float area, const float 
     for (UINT k = 0; k < 3; ++k) { RtVec3 d = rv3_sub(p[k], e->mid); float far_off = rv3_dot(d, d); e->p[k] = p[k]; if (far_off > most) most = far_off; }
     e->size = light_sqrt(most);
     e->slot = s->how == 2 || slot >= SHIP_SLOTS ? 255 : (BYTE)slot;
+    e->screen = s->how == 1;
     for (UINT k = 0; k < 3; ++k) { e->uv[k][0] = uv[k][0]; e->uv[k][1] = uv[k][1]; }
     if (e->slot != 255) lb_lamp_wanted[slot] = TRUE;
     e->level = light_clamp(top, 0, 1) * (s->how == 1 ? (rt_ctx.prof->rt_screens > 0 ? 0.90f : 0.55f) : s->how == 3 ? 0.70f : 1.0f);

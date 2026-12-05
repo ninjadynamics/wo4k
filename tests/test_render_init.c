@@ -172,6 +172,7 @@ static void test_track_reflect(BYTE *image);
 #include "test_scene_weld.c"
 #include "test_track_detail.c"
 #include "test_board_faces.c"
+#include "test_screens.c"
 #include "test_track_reflect.c"
 #include "test_keyboard_focus.c"
 #include "test_native_transform_finish.c"
@@ -633,6 +634,7 @@ void __stdcall test_entry(void){
     test_track_detail();
     test_sagarmatha_b();
     test_board_faces(image);
+    test_screens();
     test_projected_shadow_motion(image);
     ExitProcess(0);
 }
