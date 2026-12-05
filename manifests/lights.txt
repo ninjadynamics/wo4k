@@ -84,18 +84,35 @@ glow S13 2.6
 glow S14 2.6
 
 [nrace02] sagarmatha
+# Remaster — 2026 Vivid Himalayan Glacier (Cycles OptiX 8-bounce baked)
+baked 1
+fixed 1
+texfine 1.0
+hq 0.75
+red 0
+rbloom 0
+refred 0.35
+exstreak 0.30
+lampwhite 1.15
+roadwhite 4.4
 round 1
 middle 0.8
 edge 1.10 1.00 0.97
-shade 0.627 0.913 1.461
+shade 0.560 0.880 1.520
 outside 0.62
-cone 0.008
+cone 0.006
 reach 520
-sky 0.349 0.594 1.239
-horizon 0.394 0.594 1.072
-sun 10.117 8.773 7.500
-lift 5.0
-lamp R13 54 190 1.0 0.84 0.55
+sky 0.240 0.560 1.350
+horizon 0.340 0.720 1.240
+sun 2.950 2.600 2.000
+lift 1.00
+lampwhite 1
+lamp R13 54 190 1.0 0.92 0.74
+glow S0 0.85
+glow S6 0.85
+glow S14 0.85
+glow S24 0.85
+glow S26 0.85
 
 [nrace03] valparaiso
 glow S23 1.5

@@ -223,7 +223,8 @@ static __attribute__((noinline)) void test_scene_lighting(BYTE *image,const WCHA
                 if((s==1 || s==3 || s==4 || s==7) && shine[s].rt_track_wet>0.1f)ExitProcess(445);
                 if(s!=3 && shine[s].rt_track_dry<=shine[3].rt_track_dry)ExitProcess(446);
             }
-            if(shine[2].rt_track_ripple!=0 || shine[2].rt_track_rough>=shine[1].rt_track_rough*0.5f || shine[5].rt_track_ripple<=shine[6].rt_track_ripple)ExitProcess(446);
+            /* (Sagarmatha's road is frosted asphalt since Preset C, 2026-12-05: rougher than the mirror ice it was, still smoother than Talon's) */
+            if(shine[2].rt_track_ripple!=0 || shine[2].rt_track_rough>=shine[1].rt_track_rough || shine[5].rt_track_ripple<=shine[6].rt_track_ripple)ExitProcess(446);
         }
     }
     /* Verify stray-caster exclusion rules (drones, airships, translucent/water excluded; cliffs/arches kept). */

@@ -154,17 +154,18 @@ tracks:
     rt_sat: 1.00
     rt_dynamic_sat: true
 
-  # TRACK08 — Sagarmatha
+  # TRACK08 — Sagarmatha Preset C (Frosted Asphalt + Organic Ice Sheets + HDR Sun-Crest Overbright)
   sagarmatha:
-    rt_board_gloss: 1.0
+    rt_board_gloss: 1.40
     rt_screens: 1.0
-    rt_bloom: 0
-    shadows: 80
-    exposure: 1.78
+    rt_bloom: 0.30
+    shadows: 0
+    highlights: 100
+    exposure: 1.00
     contrast: 1.00
-    gamma: 0.86
-    sky_exposure: 2.35
-    track_boost: 1.18
+    gamma: 1.00
+    sky_exposure: 2.55
+    track_boost: 1.15
     sun_dir: [0.612, 0.707, 0.354]
     sun_strength: 0.42
     sky_strength: 0.22
@@ -172,19 +173,35 @@ tracks:
     shadow_floor: 0.07
     shadow_ceil: 0.20
     rt_track_metal: 1.00
-    rt_track_relief: 0.00
-    rt_track_expose: 0.60
-    rt_track_rough: 0.12
+    rt_scene_metal: 0.75
+    rt_scene_gloss: 1.45
+    rt_track_relief: 1.55
+    rt_track_expose: 1.95
+    rt_track_rough: 0.28
     rt_track_ripple: 0.00
-    rt_track_wet: 0.90
-    rt_track_dry: 1.00
+    rt_track_wet: 0.00
+    rt_track_rain: 0
+    rt_track_pools: 0.90
+    rt_track_dry: 1.45
     rt_track_ice: 1.00
-    rt_track_least: 0.30
+    rt_track_under: 0.35
+    rt_track_least: 0.35
+    rt_track_rails: 1.45
+    rt_track_detail: 0.27
+    rt_track_asphalt: 1.00
+    rt_track_sheets: 1.00
+    rt_track_glint: 0.65
+    rt_ship_metal: 1.25
+    rt_ship_shine: 1.20
+    rt_ship_relief: 1.05
+    rt_ship_exhaust: 1.00
+    rt_ship_horizon: 0.18
+    rt_ship_bounce: 1.60
     rt_mode: day_full
     rt_sun_boost: 1.15
-    rt_sky_fill: 0.84
+    rt_sky_fill: 1.20
     rt_gi_bounce: 0.68
-    rt_sun_cone: 0.060
+    rt_sun_cone: 0.050
     rt_dynamic_sat: true
 
   # TRACK13 — Valparaiso

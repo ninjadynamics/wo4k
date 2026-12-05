@@ -69,11 +69,11 @@ R2    0 128   0 128 128 metal
 R3    0 128 128 128 128 pad
 R4    1   0   0 128 128 pad
 R5    1   0 128 128 128 painted_metal
-R6    1 128   0 128 128 ice
-R7    1 128 128 128 128 ice
-R8    2   0   0 128 128 ice
-R9    2   0 128 128 128 ice
-R10   2 128   0 128 128 ice
+R6    1 128   0 128 128 asphalt
+R7    1 128 128 128 128 asphalt
+R8    2   0   0 128 128 asphalt
+R9    2   0 128 128 128 asphalt
+R10   2 128   0 128 128 asphalt
 R11   2 128 128 128 128 kerb
 R12   3   0   0 128 128 rock
 R13   3   0 128 128 128 rock_lamps
