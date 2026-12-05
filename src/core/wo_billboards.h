@@ -57,4 +57,12 @@
 bool wo_billboards_apply(const WoJson *entries, const WoJson *shown, WoBuf *archive,
                          size_t *changed, WoError *error);
 
+/* The same, and each board with bars listed in `listed` (appended, text), for the game to draw from a
+ * texture of its own made as a level loads (BOARDS.TXT beside the track's archive: "board" lines of
+ * object, aspect, mode, stretch, scale, tiles, source x y w h and corner count; then each corner of its
+ * faces as written: x y z in the object's units, its place on the board x (0..aspect) and y (0..1),
+ * and the texel u v it shows). */
+bool wo_billboards_apply_listed(const WoJson *entries, const WoJson *shown, WoBuf *archive,
+                                size_t *changed, WoBuf *listed, WoError *error);
+
 #endif

@@ -539,6 +539,27 @@ static bool board_light(const Board *b, double x, double y, uint8_t out[4]) {
     return false;
 }
 
+/* The texel a textured piece's corner shows (`right`, `bottom`: which corner): the picture's part, or
+ * for a bar one texel of the picture in the bars colour. */
+static void piece_texel(const Board *b, const Piece *p, bool right, bool bottom, int *u, int *v) {
+    int u0 = texel(p->u0), u1 = texel(p->u1) - !p->cut_right, v0 = texel(p->v0), v1 = texel(p->v1) - 1;
+    /* Where the picture's edge meets a bar or another tile rather than the board's edge, a texel in:
+     * the game's filtering reads past the edge, into the art beside the picture on its page, and draws a
+     * line of it there at a glancing angle. */
+    u0 += !p->cut_left && p->x0 > 1e-4 && u1 - u0 > 2;
+    u1 -= !p->cut_right && p->x1 < b->aspect - 1e-4 && u1 - u0 > 2;
+    v0 += p->y0 > 1e-4 && v1 - v0 > 2;
+    v1 -= p->y1 < 1 - 1e-4 && v1 - v0 > 2;
+    u1 = u1 < u0 ? u0 : u1;
+    v1 = v1 < v0 ? v0 : v1;
+    if (!p->textured) {
+        u0 = u1 = b->bar_u;
+        v0 = v1 = b->bar_v;
+    }
+    *u = right ? u1 : u0;
+    *v = bottom ? v1 : v0;
+}
+
 static bool add_piece(const Board *b, const Piece *p, const uint8_t bar[3], Built *built,
                       WoError *error) {
     /* Corners in the board's order: top left, top right, bottom left, bottom
@@ -579,21 +600,8 @@ static bool add_piece(const Board *b, const Piece *p, const uint8_t bar[3], Buil
         for (int c = 0; c < QUAD; c++) {
             put_be16(face + 4 + c * 2, index[c]);
             bool right = xs[c] == p->x1, bottom = ys[c] == p->y1;
-            int u0 = texel(p->u0), u1 = texel(p->u1) - !p->cut_right, v0 = texel(p->v0), v1 = texel(p->v1) - 1;
-            /* Where the picture's edge meets a bar or another tile rather
-             * than the board's edge, a texel in: the game's filtering reads
-             * past the edge, into the art beside the picture on its page,
-             * and draws a line of it there at a glancing angle. */
-            u0 += !p->cut_left && p->x0 > 1e-4 && u1 - u0 > 2;
-            u1 -= !p->cut_right && p->x1 < b->aspect - 1e-4 && u1 - u0 > 2;
-            v0 += p->y0 > 1e-4 && v1 - v0 > 2;
-            v1 -= p->y1 < 1 - 1e-4 && v1 - v0 > 2;
-            u1 = u1 < u0 ? u0 : u1;
-            v1 = v1 < v0 ? v0 : v1;
-            if (!p->textured) {
-                u0 = u1 = b->bar_u;
-                v0 = v1 = b->bar_v;
-            }
+            int u, v;
+            piece_texel(b, p, right, bottom, &u, &v);
             if (shaded) {
                 uint8_t light[4];
                 const uint8_t *src = board_light(b, xs[c], ys[c], light)
@@ -601,8 +609,8 @@ static bool add_piece(const Board *b, const Piece *p, const uint8_t bar[3], Buil
                                          : colours + (c < b->model->corners ? c : 0) * 4;
                 memcpy(face + 4 + TEXTURE_AT + 6 + QUAD * 2 + 2 + c * 4, src, 4);
             }
-            face[4 + TEXTURE_AT + 6 + c * 2] = (uint8_t)(right ? u1 : u0);
-            face[4 + TEXTURE_AT + 6 + c * 2 + 1] = (uint8_t)(bottom ? v1 : v0);
+            face[4 + TEXTURE_AT + 6 + c * 2] = (uint8_t)u;
+            face[4 + TEXTURE_AT + 6 + c * 2 + 1] = (uint8_t)v;
         }
         built->primitive_count++;
         return wo_buf_append(&built->primitives, face, size, error);
@@ -950,11 +958,49 @@ static void follow_curve(Layout *l, const Curve *c) {
     *l = out;
 }
 
+/* The board as the game draws it from a texture made for it at a level's load (runtime board_faces.c):
+ * its object, shape, layout and picture, then each corner of its faces as written, with its place on
+ * the board. One line each, in BOARDS.TXT beside the track's archive. */
+static bool list_board(const Board *b, int object, const WoJson *entry, const double *source,
+                       const Layout *layout, WoBuf *out, WoError *error) {
+    char line[256];
+    int n = snprintf(line, sizeof(line), "board %d %.6f %s %d %d %d %d %d %d %d %d\n", object, b->aspect,
+                     wo_json_str(entry, "mode", "fit"), (int)wo_json_int(entry, "stretch", 100),
+                     (int)wo_json_int(entry, "scale", 100), (int)wo_json_int(entry, "tiles", 0),
+                     (int)source[0], (int)source[1], (int)source[2], (int)source[3], layout->count * QUAD);
+    if (n <= 0 || (size_t)n >= sizeof(line)) {
+        return wo_fail(error, WO_ERR_INTERNAL, "A board's line is too long.");
+    }
+    if (!wo_buf_append(out, line, (size_t)n, error)) {
+        return false;
+    }
+    for (int i = 0; i < layout->count; i++) {
+        const Piece *p = &layout->pieces[i];
+        for (int c = 0; c < QUAD; c++) {
+            bool right = c & 1, bottom = c >> 1;
+            double x = right ? p->x1 : p->x0, y = bottom ? p->y1 : p->y0;
+            Vec at = board_point(b, x, y);
+            int u, v;
+            piece_texel(b, p, right, bottom, &u, &v);
+            n = snprintf(line, sizeof(line), "%d %d %d %.6f %.6f %d %d\n", (int)floor(at.x + 0.5),
+                         (int)floor(at.y + 0.5), (int)floor(at.z + 0.5), x, y, u, v);
+            if (n <= 0 || (size_t)n >= sizeof(line)) {
+                return wo_fail(error, WO_ERR_INTERNAL, "A board's corner is too long.");
+            }
+            if (!wo_buf_append(out, line, (size_t)n, error)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 /* Lay out one board of `object`: its faces are marked removed and the new
- * ones go into `built`. False only for lack of memory. */
-static bool lay_out_board(const uint8_t *data, Object *object, const WoJson *entry,
+ * ones go into `built`; boards drawn from a texture of their own are listed in
+ * `listed` (or not, when NULL). False only for lack of memory. */
+static bool lay_out_board(const uint8_t *data, Object *object, int index, const WoJson *entry,
                           const WoCmp *frames, const WoJson *shown, Built *built, size_t *changed,
-                          WoError *error) {
+                          WoBuf *listed, WoError *error) {
     const WoJson *faces = wo_json_get(entry, "faces");
     const WoJson *source_json = wo_json_get(entry, "source");
     int prims[64];
@@ -1108,6 +1154,10 @@ static bool lay_out_board(const uint8_t *data, Object *object, const WoJson *ent
             ok = add_piece(&b, &layout.pieces[i], bar, built, error);
         }
     }
+    /* Drawn from its own texture: a board with bars, all of them a texel of its picture. */
+    if (ok && listed && coloured && b.bar_u >= 0) {
+        ok = list_board(&b, index, entry, source, &layout, listed, error);
+    }
     wo_image_free(&picture);
     wo_image_free(&shown_picture);
     if (!ok) {
@@ -1123,7 +1173,7 @@ static bool lay_out_board(const uint8_t *data, Object *object, const WoJson *ent
 /* The object, laid out, appended to out. */
 static bool write_object(const uint8_t *data, Object *object, const WoJson *entries, int index,
                          const WoCmp *frames, const WoJson *shown, WoBuf *out, size_t *changed,
-                         WoError *error) {
+                         WoBuf *listed, WoError *error) {
     Built built = {{0}, {0}, 0, 0};
     uint8_t *copy = malloc(object->at + object->size);
     if (!copy) {
@@ -1141,7 +1191,7 @@ static bool write_object(const uint8_t *data, Object *object, const WoJson *entr
         } else if (wo_json_bool(entry, "routine", false)) {
             ok = lay_out_routine_board(copy, object, entry, &built, changed, error);
         } else {
-            ok = lay_out_board(data, object, entry, frames, shown, &built, changed, error);
+            ok = lay_out_board(data, object, index, entry, frames, shown, &built, changed, listed, error);
         }
     }
     size_t removed = 0;
@@ -1179,6 +1229,11 @@ static bool write_object(const uint8_t *data, Object *object, const WoJson *entr
 
 bool wo_billboards_apply(const WoJson *entries, const WoJson *shown, WoBuf *archive,
                          size_t *changed, WoError *error) {
+    return wo_billboards_apply_listed(entries, shown, archive, changed, NULL, error);
+}
+
+bool wo_billboards_apply_listed(const WoJson *entries, const WoJson *shown, WoBuf *archive,
+                                size_t *changed, WoBuf *listed, WoError *error) {
     size_t laid = 0;
     if (changed) {
         *changed = 0;
@@ -1218,7 +1273,7 @@ bool wo_billboards_apply(const WoJson *entries, const WoJson *shown, WoBuf *arch
             edited = wo_json_int(wo_json_at(entries, i), "object", -1) == index;
         }
         ok = edited ? write_object(prm, &object, entries, index, have_frames ? &frames : NULL,
-                                   shown, &rebuilt, &laid, error)
+                                   shown, &rebuilt, &laid, listed, error)
                     : wo_buf_append(&rebuilt, prm + at, object.size, error);
         at += object.size;
         object_free(&object);

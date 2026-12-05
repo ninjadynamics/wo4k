@@ -518,6 +518,7 @@ static const WoJson *plan_scenery(const WoJson *plan, const char *atlas) {
 
 typedef struct SceneryWads {
     char *game;
+    char *boards; /* BOARDS.TXT beside it: the boards the game draws from textures of their own */
     char *ps1;
     char *pc;
     char *adverts; /* the PlayStation's board pictures for the track, or NULL */
@@ -533,6 +534,7 @@ typedef struct SceneryWads {
 
 static void scenery_wads_free(SceneryWads *wads) {
     wo_free(wads->game);
+    wo_free(wads->boards);
     wo_free(wads->ps1);
     wo_free(wads->pc);
     wo_free(wads->adverts);
@@ -546,8 +548,10 @@ static bool scenery_wads(const char *game_root, const WoJson *entry, SceneryWads
     char *relative = wo_format(error, "%s/TRACK.WAD", track);
     char *ps1 = relative ? wo_format(error, "textures/ps1-source/%s", relative) : NULL;
     char *pc = ps1 ? wo_format(error, "textures/native-source/%s", relative) : NULL;
-    if (pc) {
+    char *listed = pc ? wo_format(error, "%s/BOARDS.TXT", track) : NULL;
+    if (listed) {
         wads->game = wo_path_child(game_root, relative, error);
+        wads->boards = wads->game ? wo_path_child(game_root, listed, error) : NULL;
         wads->ps1 = wads->game ? wo_path_child(game_root, ps1, error) : NULL;
         wads->pc = wads->ps1 ? wo_path_child(game_root, pc, error) : NULL;
     }
@@ -588,10 +592,11 @@ static bool scenery_wads(const char *game_root, const WoJson *entry, SceneryWads
             (WoBoardMove){(size_t)wo_json_int(move, "texture", -1),
                           (uint32_t)wo_json_int(move, "x", 0), (uint32_t)wo_json_int(move, "y", 0)};
     }
+    wo_free(listed);
     wo_free(pc);
     wo_free(ps1);
     wo_free(relative);
-    if (!wads->pc) {
+    if (!wads->pc || !wads->boards) {
         scenery_wads_free(wads);
         return false;
     }
@@ -603,7 +608,7 @@ static bool scenery_wads(const char *game_root, const WoJson *entry, SceneryWads
  * where that has the board and from the PlayStation's own advert where it
  * does not (wo_boards.h), its boards and its sky laid out as chosen
  * (wo_billboards.h, wo_sky.h). */
-static bool scenery_wanted(const SceneryWads *wads, WoBuf *out, WoError *error) {
+static bool scenery_wanted(const SceneryWads *wads, WoBuf *out, WoBuf *listed, WoError *error) {
     WoBuf ps1 = {0};
     WoBuf pc = {0};
     WoBuf adverts = {0};
@@ -616,7 +621,7 @@ static bool scenery_wanted(const SceneryWads *wads, WoBuf *out, WoError *error) 
               wo_boards_keep(ps1.data, ps1.len, pc.data, pc.len, adverts.data, adverts.len,
                              wads->pictures, wads->picture_count, &boarded, NULL, error) &&
               wo_boards_move(boarded.data, boarded.len, wads->moves, wads->move_count, out, error) &&
-              wo_billboards_apply(wads->billboards, wads->shown, out, NULL, error) &&
+              wo_billboards_apply_listed(wads->billboards, wads->shown, out, NULL, listed, error) &&
               wo_sky_apply(wads->sky, out, NULL, error);
     wo_buf_free(&boarded);
     wo_buf_free(&adverts);
@@ -633,20 +638,23 @@ bool wo_natives_scenery_unlaid(const char *game_root, const WoJson *entry, WoBuf
     }
     wads.billboards = NULL;
     wads.sky = NULL;
-    bool ok = wo_is_file(wads.ps1) ? scenery_wanted(&wads, out, error)
+    bool ok = wo_is_file(wads.ps1) ? scenery_wanted(&wads, out, NULL, error)
                                    : wo_fail(error, WO_ERR_NOT_FOUND, "No PlayStation archive.");
     scenery_wads_free(&wads);
     return ok;
 }
 
-/* That archive is the one in the game folder. */
+/* That archive is the one in the game folder, and its boards' list beside it. */
 static bool scenery_in_place(const SceneryWads *wads) {
-    WoBuf wanted = {0};
-    char hash[WO_SHA256_HEX_SIZE];
+    WoBuf wanted = {0}, listed = {0};
+    char hash[WO_SHA256_HEX_SIZE], listed_hash[WO_SHA256_HEX_SIZE];
     bool same = wo_is_file(wads->ps1) && wo_is_file(wads->game) &&
-                scenery_wanted(wads, &wanted, NULL) &&
-                wo_sha256_mem(wanted.data, wanted.len, hash, NULL) && file_is(wads->game, hash);
+                scenery_wanted(wads, &wanted, &listed, NULL) &&
+                wo_sha256_mem(wanted.data, wanted.len, hash, NULL) && file_is(wads->game, hash) &&
+                (listed.len ? wo_sha256_mem(listed.data, listed.len, listed_hash, NULL) && file_is(wads->boards, listed_hash)
+                            : !wo_is_file(wads->boards));
     wo_buf_free(&wanted);
+    wo_buf_free(&listed);
     return same;
 }
 
@@ -660,11 +668,14 @@ static bool install_scenery(const char *game_root, const WoJson *plan, WoError *
         }
         bool ok = true;
         if (wo_is_file(wads.ps1) && wo_is_file(wads.game) && !scenery_in_place(&wads)) {
-            WoBuf wanted = {0};
+            WoBuf wanted = {0}, listed = {0};
             ok = (wo_is_file(wads.pc) || wo_copy_file(wads.game, wads.pc, error)) &&
-                 scenery_wanted(&wads, &wanted, error) &&
-                 wo_write_file_atomic(wads.game, wanted.data, wanted.len, error);
+                 scenery_wanted(&wads, &wanted, &listed, error) &&
+                 wo_write_file_atomic(wads.game, wanted.data, wanted.len, error) &&
+                 (listed.len ? wo_write_file_atomic(wads.boards, listed.data, listed.len, error)
+                             : (!wo_is_file(wads.boards) || wo_delete_file(wads.boards, error)));
             wo_buf_free(&wanted);
+            wo_buf_free(&listed);
         }
         scenery_wads_free(&wads);
         if (!ok) {

@@ -1,6 +1,7 @@
 /* Boards laid out by choice: a board's faces are replaced by new ones over
  * the same rectangle (the picture at its own proportions, tiles, bars), and
  * a sprite takes a new width. */
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -151,6 +152,53 @@ static void test_fit(void) {
             }
         }
         wo_wad_free(&wad);
+        wo_buf_free(&made);
+    }
+    wo_json_free(entries);
+}
+
+/* Listed for the game to draw from a texture of its own (BOARDS.TXT): a board whose bars are a
+ * texel of its picture, its layout and every corner of its faces, each where it is written and with
+ * its place on the board; a board with plain bars is not listed. */
+static void test_listed(void) {
+    WoError error = {0};
+    WoJson *entries = parse("[{\"object\":0,\"faces\":[0],\"mode\":\"fit\",\"source\":[0,0,64,64],"
+                            "\"stretch\":100,\"scale\":100,\"tiles\":0,\"bars\":\"#ffffff\"}]");
+    for (int flat = 0; flat < 2; flat++) {
+        WoBuf made = {0}, listed = {0};
+        archive(&made, flat);
+        CHECK_OK(wo_billboards_apply_listed(entries, NULL, &made, NULL, &listed, &error), &error);
+        if (!flat) {
+            CHECK(listed.len == 0);
+        } else {
+            char text[4096];
+            size_t n = listed.len < sizeof(text) - 1 ? listed.len : sizeof(text) - 1;
+            memcpy(text, listed.data, n);
+            text[n] = 0;
+            int object = -1, stretch = 0, scale = 0, tiles = -1, sx = -1, sy = -1, sw = 0, sh = 0, corners = 0;
+            double aspect = 0;
+            char mode[16] = {0};
+            CHECK(sscanf(text, "board %d %lf %15s %d %d %d %d %d %d %d %d", &object, &aspect, mode, &stretch, &scale,
+                         &tiles, &sx, &sy, &sw, &sh, &corners) == 11);
+            CHECK(object == 0 && fabs(aspect - 4.0) < 0.05 && !strcmp(mode, "fit") && stretch == 100 &&
+                  scale == 100 && tiles == 0 && sw == 64 && sh == 64 && corners == 12);
+            const char *line = strchr(text, '\n');
+            int picture_left = 0, board_ends = 0, read = 0;
+            for (int k = 0; k < corners && line; k++) {
+                int x, y, z, u, v;
+                double bx, by;
+                line++;
+                if (sscanf(line, "%d %d %d %lf %lf %d %d", &x, &y, &z, &bx, &by, &u, &v) != 7) {
+                    break;
+                }
+                read++;
+                picture_left += x == 150 && fabs(bx - 1.5) < 0.01 && u == 1;
+                board_ends += fabs(bx) < 1e-6 || fabs(bx - aspect) < 1e-4;
+                line = strchr(line, '\n');
+            }
+            CHECK(read == 12 && picture_left == 2 && board_ends == 4);
+        }
+        wo_buf_free(&listed);
         wo_buf_free(&made);
     }
     wo_json_free(entries);
@@ -603,6 +651,7 @@ static void test_tiled_triangles(void) {
 
 int main(void) {
     RUN(test_fit);
+    RUN(test_listed);
     RUN(test_no_corner_on_an_edge);
     RUN(test_tile);
     RUN(test_sprite_and_others);
