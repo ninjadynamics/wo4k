@@ -12,7 +12,11 @@
 #define QUEUE_OWN 96u                 /* buffers */
 #define QUEUE_SPRITES (512u * 1024u)
 #define QUEUE_TURNING 30u             /* and one more: in place of a page's number (turning.c) */
-typedef struct QueueRun { const BYTE *entry; const LitVertex *from; const WORD *triangles; UINT count, base, points; WORD place; BYTE half, set; const float (*uv)[2]; } QueueRun; /* uv: each point's place on the page, else its own (a board's, board_faces.c) */
+typedef struct QueueRun { const BYTE *entry; const LitVertex *from; const WORD *triangles; UINT count, base, points; WORD place; BYTE half, set; const float (*uv)[2]; BYTE among; } QueueRun; /* uv: each point's place on the page, else its own (a board's, board_faces.c). among: the page it is drawn among, and one (0: its own) */
+/* A run's place in the order: its half, and the page it is drawn among. A board drawn from a page of its own
+ * (board_faces.c) or a picture that turns (turning.c) goes with the page it was on: drawn before what lies
+ * over it (its light, its glass, a screen's lines: entries after its own, on that page), not after. */
+#define QUEUE_BUCKET(r) ((UINT)(r).half * 32u + ((r).among ? (UINT)(r).among - 1u : (UINT)(r).set))
 static QueueRun *queue_run, *queue_sorted; /* a frame's, as they are dealt; a batch's */
 static BYTE *queue_sprites;
 static IDirect3DExecuteBuffer *queue_own[QUEUE_OWN];
@@ -241,8 +245,8 @@ static BOOL queue_batch(UINT first, UINT end, BOOL grouped) {
                     own_triangles = board_triangle[board->of]; all = board->outside;
                     for (UINT k = 0; k < BOARD_PAGES; at_triangle += board->inside[k++]) if (board->inside[k]) {
                         if (n >= QUEUE_RUNS) goto not;
-                        queue_sorted[n++] = (QueueRun){entry, from, board_triangle[at_triangle], board->inside[k], base, count, (WORD)own, (BYTE)half, (BYTE)(BOARD_SET + k), board_uv + board->uv};
-                        ++at[half * 32u + BOARD_SET + k];
+                        queue_sorted[n++] = (QueueRun){entry, from, board_triangle[at_triangle], board->inside[k], base, count, (WORD)own, (BYTE)half, (BYTE)(BOARD_SET + k), board_uv + board->uv, (BYTE)(s + 1u)};
+                        ++at[half * 32u + s];
                     }
                 }
                 if (turn) {
@@ -253,19 +257,19 @@ static BOOL queue_batch(UINT first, UINT end, BOOL grouped) {
                         if (n >= QUEUE_RUNS || (away && base + (k + 2u) * count + sprites > SCRATCH_PLACES)) goto not;
                         const UINT as = away ? QUEUE_TURNING + k : s;
                         if (away) turning = (k + 1u) * count;
-                        queue_sorted[n++] = (QueueRun){entry, from, turn_triangle[at_triangle], turn->inside[k], away ? base + count + sprites + k * count : base, count, (WORD)own, (BYTE)half, (BYTE)as, 0};
-                        ++at[half * 32u + as];
+                        queue_sorted[n++] = (QueueRun){entry, from, turn_triangle[at_triangle], turn->inside[k], away ? base + count + sprites + k * count : base, count, (WORD)own, (BYTE)half, (BYTE)as, 0, (BYTE)(s + 1u)};
+                        ++at[half * 32u + s];
                     }
                 }
                 if (all) {
                     if (n >= QUEUE_RUNS) goto not;
-                    queue_sorted[n++] = (QueueRun){entry, from, own_triangles, all, base, count, (WORD)own, (BYTE)half, (BYTE)s, 0};
+                    queue_sorted[n++] = (QueueRun){entry, from, own_triangles, all, base, count, (WORD)own, (BYTE)half, (BYTE)s, 0, 0};
                     ++at[half * 32u + s];
                 }
             }
             if (quads && of[s]) {
                 if (n >= QUEUE_RUNS) goto not;
-                queue_sorted[n++] = (QueueRun){entry, points, sprite[s], of[s], base + count, sprites, (WORD)theirs, (BYTE)half, (BYTE)s, 0};
+                queue_sorted[n++] = (QueueRun){entry, points, sprite[s], of[s], base + count, sprites, (WORD)theirs, (BYTE)half, (BYTE)s, 0, 0};
                 ++at[half * 32u + s];
             }
         }
@@ -274,7 +278,7 @@ static BOOL queue_batch(UINT first, UINT end, BOOL grouped) {
     if (!n || queue_runs + n * 2u + QUEUE_OWN > QUEUE_RUNS) goto not; /* (what is cut in two is two) */
     for (UINT i = 0, from = 0; i < 64; ++i) { UINT of = at[i]; at[i] = from; from += of; }
     static WORD order[QUEUE_RUNS];
-    for (UINT i = 0; i < n; ++i) order[at[queue_sorted[i].half * 32u + queue_sorted[i].set]++] = (WORD)i;
+    for (UINT i = 0; i < n; ++i) order[at[QUEUE_BUCKET(queue_sorted[i])]++] = (WORD)i;
     /* Dealt out. How many points a run has is not known before they are made: at most three to
      * a triangle, and no more than its entry has. */
     for (UINT i = 0; i < n;) {
